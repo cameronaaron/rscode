@@ -231,10 +231,15 @@ impl Workbench {
 
     /// The file's bytes, with its stat kept for the save conflict check: a file resolved without a tab needs it too.
     pub(super) fn read_bytes(&mut self, scheme: &str, path: &Path) -> std::io::Result<Vec<u8>> {
+        self.read_bytes_up_to(scheme, path, u64::MAX)
+    }
+
+    /// `read_bytes` of at most `limit` bytes.
+    pub(super) fn read_bytes_up_to(&mut self, scheme: &str, path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
         files::unc::check_unc_access(path)?;
         // Before the read: a write in between then fails the next save instead of being overwritten.
         let stat = stat(path);
-        let bytes = std::fs::read(path)?;
+        let bytes = read_up_to(path, limit)?;
         if let Some(stat) = stat {
             self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
         }
@@ -1203,6 +1208,15 @@ pub(super) fn stat(path: &Path) -> Option<Stat> {
 fn unc_save_path(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+}
+
+/// `std::fs::read` of at most `limit` bytes: a file can grow while it is read.
+pub(super) fn read_up_to(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(file.metadata().map_or(0, |metadata| metadata.len().min(limit)) as usize);
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn save_disk_path(path: &Path) -> Option<PathBuf> {

@@ -950,6 +950,14 @@ fn a_document_read_in_the_background_meets_the_workbench_as_it_is(cx: &mut TestA
     assert_eq!(answer.try_recv().unwrap(), Some(Ok(file_uri(&binary))));
     let other_casing = request(&dir.join("DATA.bin"), true, cx);
     assert!(matches!(other_casing, crate::commands::Outcome::Ready(Ok(uri)) if uri == file_uri(&binary)));
+    // With two casings open, the one asked for in the second is answered with the first, not looked up once more.
+    let casings = [dir.join("two.txt"), dir.join("TWO.txt")];
+    for path in &casings {
+        std::fs::write(path, "two").unwrap();
+        open_as_text(path, cx);
+    }
+    let answer = request(&casings[1], true, cx);
+    assert!(matches!(answer, crate::commands::Outcome::Ready(Ok(uri)) if uri == file_uri(&casings[0])));
 
     let stopped = dir.join("stopped.log");
     std::fs::write(&stopped, &text).unwrap();
@@ -1044,5 +1052,7 @@ fn a_file_changed_during_its_background_read_opens_as_it_is_then(cx: &mut TestAp
     });
     let error = error.expect("it answers in the end").unwrap_err();
     assert!(error.to_string().contains("Files above 50MB"), "{error}");
+    // The read has the limit too, for a file that grows after its size was checked.
+    assert_eq!(crate::workbench::text_files::read_up_to(&file, 3).unwrap(), [0; 3]);
     std::fs::remove_dir_all(dir).unwrap();
 }

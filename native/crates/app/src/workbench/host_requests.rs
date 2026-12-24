@@ -17,7 +17,7 @@ use super::Workbench;
 use super::auto_save::SaveReason;
 use super::bulk_text_edits::document_end;
 use super::snippet_controller::SnippetInsert;
-use super::text_files::{Stat, stat};
+use super::text_files::{Stat, read_up_to, stat};
 use super::model_events::Cursor;
 use crate::editor::Reveal;
 use crate::editor::{
@@ -38,6 +38,9 @@ type HostResult<T = Value> = Result<T, Value>;
 
 /// A file read in the background: its stat from before the read, and its text.
 type ReadDocument = (Option<Stat>, TextDocument);
+
+/// A larger file is over the sync limit in any encoding: a UTF-16 unit takes at most four bytes (GB18030).
+const MAX_SIZE: u64 = 4 * MODEL_SYNC_LIMIT as u64;
 
 /// The placeholder of a binary or too large file, which a workspace edit has not written to.
 fn shows_placeholder(editor: &OpenEditor) -> bool {
@@ -186,10 +189,8 @@ impl Workbench {
         const MAX_READS: usize = 3;
         let mut uri = if ignore_path_case { self.first_casing(&uri).unwrap_or(uri) } else { uri };
         let Some((scheme, mut path, size)) = self.large_file_to_read(&uri, &provider_content) else {
-            return Outcome::Ready(self.open_document_model(&uri, &options, &provider_content, ignore_path_case, true, None, cx));
+            return Outcome::Ready(self.open_document_model(&uri, &options, &provider_content, false, true, None, cx));
         };
-        // A UTF-16 unit takes at most four bytes (GB18030).
-        const MAX_SIZE: u64 = 4 * MODEL_SYNC_LIMIT as u64;
         if size > MAX_SIZE {
             return Outcome::Ready(Err(too_large(&scheme, &path)));
         }
@@ -208,7 +209,8 @@ impl Workbench {
                         if stat.is_some_and(|(_, size)| size > MAX_SIZE) {
                             return (stat, Err(too_large(&scheme, &path)));
                         }
-                        let bytes = std::fs::read(&path).map_err(|error| unreadable(&scheme, &path, error)).and_then(|bytes| match encoding::detect(&bytes).seems_binary {
+                        let bytes = read_up_to(&path, MAX_SIZE + 1).map_err(|error| unreadable(&scheme, &path, error)).and_then(|bytes| match encoding::detect(&bytes).seems_binary {
+                            _ if bytes.len() as u64 > MAX_SIZE => Err(too_large(&scheme, &path)),
                             true => Err(binary(&scheme, &path)),
                             false => {
                                 let detected = encoding_guess::detect_from_buffer(&bytes, auto_guess, candidates);
@@ -254,7 +256,7 @@ impl Workbench {
                         Err(too_large(&scheme, &path))
                     } else if changed || is_open {
                         // A text model opened meanwhile is the answer whatever the read gave; a file that never rests is read here.
-                        workbench.open_document_model(&uri, &options, &Value::Null, ignore_path_case, true, None, cx)
+                        workbench.open_document_model(casing.as_ref().unwrap_or(&uri), &options, &Value::Null, false, true, None, cx)
                     } else {
                         read.and_then(|(encoding, text)| {
                             let document = TextDocument::from_text(&scheme, &path, &text, encoding, None, &workbench.languages, &workbench.settings.lock().unwrap());
@@ -309,7 +311,11 @@ impl Workbench {
             }
             return Ok(document);
         }
-        let bytes = self.read_bytes(scheme, path).map_err(|error| unreadable(scheme, path, error))?;
+        let limit = if accept_text_only { MAX_SIZE + 1 } else { u64::MAX };
+        let bytes = self.read_bytes_up_to(scheme, path, limit).map_err(|error| unreadable(scheme, path, error))?;
+        if accept_text_only && bytes.len() as u64 > MAX_SIZE {
+            return Err(too_large(scheme, path));
+        }
         if accept_text_only && encoding::detect(&bytes).seems_binary {
             return Err(binary(scheme, path));
         }
