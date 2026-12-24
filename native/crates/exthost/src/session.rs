@@ -293,8 +293,6 @@ struct Forward {
     replies: std::sync::mpsc::Receiver<(u32, Result<Value, Value>)>,
     /// The ids of `ask_workbench` requests, counted down from `u32::MAX`, below which the host's ids never reach.
     asks: Vec<u32>,
-    /// Answers that came while the workbench's queue was being sent: they wait for the rest of it.
-    held: Vec<(u32, Result<Value, Value>)>,
 }
 
 impl Session {
@@ -450,7 +448,7 @@ impl Session {
     /// Hands the requests `path_of` gives `Path::Forwarded` to `send` instead of answering them here, and a copy of the
     /// `Path::Observed` ones; `pump` sends the answers that arrive on `replies`.
     pub fn forward(&mut self, path_of: PathOf, send: impl FnMut(ForwardedRequest) + Send + 'static, replies: std::sync::mpsc::Receiver<(u32, Result<Value, Value>)>) {
-        self.forward = Some(Forward { path_of, send: Box::new(send), replies, asks: Vec::new(), held: Vec::new() });
+        self.forward = Some(Forward { path_of, send: Box::new(send), replies, asks: Vec::new() });
     }
 
     /// Asks the workbench from this side (`send` with a request no host sent) and waits for the answer while
@@ -619,24 +617,14 @@ impl Session {
             self.flush_main_thread();
             timeout = timeout.min(Duration::from_millis(20));
         }
-        if self.waiting.busy
-            && let Some(outbox) = self.waiting.outbox.clone()
-            && let Ok(mut outbox) = outbox.try_lock()
-            && outbox.send_answers(self)
-        {
+        if self.waiting.busy && self.send_meanwhile() {
             timeout = timeout.min(Duration::from_millis(20));
         }
         if let Some(forward) = &mut self.forward {
-            let mut answered = std::mem::take(&mut forward.held);
-            answered.extend(forward.replies.try_iter());
+            let answered: Vec<_> = forward.replies.try_iter().collect();
             let asks = forward.asks.clone();
-            // What the workbench queued before answering reaches the host first (a notebook editor before its id). Inside
-            // a flush (a file system call of a queued message pumps) the rest of the queue is not sent yet: the answers wait.
-            if self.waiting.busy {
-                let (asked, held) = answered.into_iter().partition(|(req, _)| asks.contains(req));
-                answered = asked;
-                self.forward.as_mut().expect("matched above").held = held;
-            } else if !answered.is_empty() {
+            // What the workbench queued before answering reaches the host first (a notebook editor before its id).
+            if !answered.is_empty() {
                 self.flush_main_thread();
             }
             for (req, result) in answered {
@@ -649,10 +637,6 @@ impl Session {
                     Err(error) => CallResult::Err(Some(error)),
                 };
                 self.results.insert(req, result);
-            }
-            // Held answers go out on a later pump, which no message wakes.
-            if self.forward.as_ref().is_some_and(|forward| !forward.held.is_empty()) {
-                timeout = timeout.min(Duration::from_millis(20));
             }
         }
         let Some(incoming) = self.host.recv_timeout(timeout) else { return Ok(true) };
@@ -767,17 +751,29 @@ impl Session {
         self.extension_tests_req.is_none_or(|req| !self.results.contains_key(&req))
     }
 
-    /// Lets the workbench handler answer first; requests arriving while it calls the host wait for it.
+    /// Lets the workbench handler answer first. One that arrives while a handler calls the host is answered meanwhile,
+    /// unless it has to call the host itself.
     fn serve(&mut self, req: u32, rpc_id: u8, method: String, args: Vec<Arg>) {
-        if self.waiting.busy {
-            self.waiting.requests.push_back((req, rpc_id, method, args));
-            return;
-        }
         let proxy = proxy_name(rpc_id);
         let handled = match self.main_thread.take() {
+            // The handler that waits has it.
+            None if self.waiting.busy => {
+                let Some(meanwhile) = self.waiting.meanwhile.clone().filter(|meanwhile| !meanwhile.waits_its_turn(self, proxy, &method, &args)) else {
+                    self.waiting.requests.push_back((req, rpc_id, method, args));
+                    return;
+                };
+                let outer = self.waiting.serving.replace(req);
+                let handled = meanwhile.handle(self, proxy, &method, &args);
+                let deferred = std::mem::replace(&mut self.waiting.serving, outer).is_none();
+                meanwhile.send(self);
+                if deferred {
+                    return;
+                }
+                handled
+            }
             Some(mut main_thread) => {
                 self.waiting.busy = true;
-                self.waiting.outbox = main_thread.outbox();
+                self.waiting.meanwhile = main_thread.while_waiting();
                 self.waiting.serving = Some(req);
                 let handled = main_thread.handle(self, proxy, &method, &args);
                 let deferred = self.waiting.serving.take().is_none();
@@ -809,7 +805,9 @@ impl Session {
     }
 
     fn serve_next(&mut self) {
-        if let Some((req, rpc_id, method, args)) = self.waiting.requests.pop_front() {
+        if !self.waiting.busy
+            && let Some((req, rpc_id, method, args)) = self.waiting.requests.pop_front()
+        {
             self.serve(req, rpc_id, method, args);
         }
     }
@@ -827,14 +825,19 @@ impl Session {
         if polls { Duration::from_millis(20) } else { Duration::MAX }
     }
 
-    /// Sends what the workbench queued for the host; host requests arriving meanwhile wait, as in `serve`.
+    fn send_meanwhile(&mut self) -> bool {
+        self.waiting.meanwhile.clone().is_some_and(|meanwhile| meanwhile.send(self))
+    }
+
+    /// Sends what the workbench queued for the host. Inside a handler the queued work of this thread keeps its turn.
     pub fn flush_main_thread(&mut self) {
         if self.waiting.busy {
+            self.send_meanwhile();
             return;
         }
         if let Some(mut main_thread) = self.main_thread.take() {
             self.waiting.busy = true;
-            self.waiting.outbox = main_thread.outbox();
+            self.waiting.meanwhile = main_thread.while_waiting();
             main_thread.flush(self);
             self.waiting.busy = false;
             self.main_thread = Some(main_thread);
@@ -1193,30 +1196,36 @@ mod tests {
     /// A file system provider's `readFile` may await a save the workbench has answered meanwhile.
     #[test]
     fn a_deferred_answer_goes_out_while_a_handler_waits_for_the_host() {
-        use crate::main_thread::{Outbox, SharedOutbox};
+        use crate::main_thread::WhileWaiting;
         #[derive(Default)]
-        struct Saves(Vec<u32>);
-        impl Outbox for Saves {
-            fn send_answers(&mut self, session: &mut Session) -> bool {
-                for req in self.0.drain(..) {
+        struct Saves(std::sync::Mutex<Vec<u32>>);
+        impl WhileWaiting for Saves {
+            fn waits_its_turn(&self, _: &Session, _: &str, _: &str, _: &[Arg]) -> bool {
+                true
+            }
+            fn handle(&self, _: &mut Session, _: &'static str, _: &str, _: &[Arg]) -> Option<Result<Reply, Value>> {
+                unreachable!()
+            }
+            fn send(&self, session: &mut Session) -> bool {
+                for req in self.0.lock().unwrap().drain(..) {
                     session.reply(req, Ok(json!(true)));
                 }
                 false
             }
         }
         #[derive(Default)]
-        struct ReadsForOpen(std::sync::Arc<std::sync::Mutex<Saves>>);
+        struct ReadsForOpen(std::sync::Arc<Saves>);
         impl MainThread for ReadsForOpen {
             fn handle(&mut self, session: &mut Session, _: &str, method: &str, _: &[Arg]) -> Option<Result<Reply, Value>> {
                 if method == "$trySaveDocument" {
-                    self.0.lock().unwrap().0.push(session.defer_reply());
+                    self.0.0.lock().unwrap().push(session.defer_reply());
                     return None;
                 }
                 session.request("ExtHostFileSystem", "$readFile", Vec::new(), Some(Duration::from_secs(5))).expect("the provider heard of the save");
                 Some(Ok(Reply::Json(json!("opened"))))
             }
             fn flush(&mut self, _: &mut Session) {}
-            fn outbox(&self) -> Option<SharedOutbox> {
+            fn while_waiting(&self) -> Option<std::sync::Arc<dyn WhileWaiting>> {
                 Some(self.0.clone())
             }
         }
