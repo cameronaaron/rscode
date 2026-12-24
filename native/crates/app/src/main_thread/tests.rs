@@ -183,13 +183,20 @@ fn a_waiting_save_holds_back_no_other_request() {
     };
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut reader = FrameReader::default();
+    let mut host = peer.try_clone().unwrap();
+    let provide = std::cell::Cell::new(None);
     let mut answered = |count: usize| {
         let (mut chunk, mut replies) = (vec![0; 64 * 1024], Vec::new());
         while replies.len() < count {
             match reader.next_frame().unwrap() {
                 Some(frame) => {
-                    if let (FrameType::Regular, Ok(Message::ReplyOk { req, value: Reply::Json(value) })) = (frame.kind, rpc::decode(&frame.data)) {
-                        replies.push((req, value));
+                    if frame.kind != FrameType::Regular {
+                        continue;
+                    }
+                    match rpc::decode(&frame.data) {
+                        Ok(Message::ReplyOk { req, value: Reply::Json(value) }) => replies.push((req, value)),
+                        Ok(Message::Request { req, method, .. }) if method == "$provideTextDocumentContent" => provide.set(Some(req)),
+                        _ => {}
                     }
                 }
                 None => {
@@ -209,6 +216,26 @@ fn a_waiting_save_holds_back_no_other_request() {
     assert_eq!(answered(1), [(1, json!(true))], "the second save still waits");
     second.reply.send(Ok(json!(false))).unwrap();
     assert_eq!(answered(1), [(4, json!(false))]);
+
+    // A content provider that awaits a save before it answers: its document is opened by a handler that waits for it.
+    let mut send = |id, message| {
+        let mut bytes = Vec::new();
+        encode_frame(&Frame { kind: FrameType::Regular, id, ack: 0, data: rpc::encode(&message) }, &mut bytes);
+        host.write_all(&bytes).unwrap();
+    };
+    let request = |req, proxy, method: &str, args: Vec<serde_json::Value>| Message::Request { req, rpc_id: proxy_id(proxy), method: method.into(), args: args.into_iter().map(Arg::Json).collect(), cancellable: false };
+    send(5, request(5, "MainThreadDocumentContentProviders", "$registerTextContentProvider", vec![json!(1), json!("virtual")]));
+    send(6, request(6, "MainThreadDocuments", "$trySaveDocument", vec![json!({ "scheme": "file", "path": "/c.txt" })]));
+    send(7, request(7, "MainThreadDocuments", "$tryOpenDocument", vec![json!({ "scheme": "virtual", "path": "/d.txt" })]));
+    let save = next("$trySaveDocument");
+    next("hasModel").reply.send(Ok(json!(false))).unwrap();
+    save.reply.send(Ok(json!(true))).unwrap();
+    assert_eq!(answered(1), [(6, json!(true))], "the open still waits for its provider");
+    send(8, Message::ReplyOk { req: provide.get().expect("sent before the save's answer"), value: Reply::Json(json!("text")) });
+    let open = next("$tryOpenDocument");
+    assert_eq!(open.args[2], json!("text"));
+    open.reply.send(Ok(json!("opened"))).unwrap();
+    assert_eq!(answered(1), [(7, json!("opened"))]);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     session.join().unwrap();
 }

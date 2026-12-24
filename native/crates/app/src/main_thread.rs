@@ -10,7 +10,7 @@ use exthost::extension_management::WindowExtensions;
 use exthost::main_thread::{MainThread, Path, serialized_error};
 use exthost::main_thread_files::{Providers, resource};
 use exthost::rpc::{Arg, Reply};
-use exthost::session::{CallResult, ForwardedRequest, Session, URL_PROTOCOL};
+use exthost::session::{ForwardedRequest, Session, URL_PROTOCOL};
 use files::FileSystem;
 use futures::channel::mpsc::UnboundedSender;
 use futures::channel::oneshot;
@@ -160,7 +160,7 @@ impl MainThread for WorkbenchMainThread {
             saved.push((*req, result));
             false
         });
-        for message in self.messages.try_iter() {
+        while let Ok(message) = self.messages.try_recv() {
             if let Some(work) = message.files {
                 work.run(&mut Providers { session: &mut *session });
                 continue;
@@ -266,14 +266,29 @@ impl WorkbenchMainThread {
 
     /// `ResourceModelCollection.ensureResolvedTextModelContent`: the first provider of the scheme that gives a string;
     /// a provider that fails fails the open.
-    fn provide_text_content(&self, session: &mut Session, uri: &Value) -> Result<String, String> {
+    fn provide_text_content(&mut self, session: &mut Session, uri: &Value) -> Result<String, String> {
         for handle in self.content_providers.handles(uri["scheme"].as_str().unwrap_or_default()) {
             let args = vec![Arg::Json(handle), Arg::Json(uri.clone())];
-            match session.request("ExtHostDocumentContentProviders", "$provideTextDocumentContent", args, None) {
-                Ok(CallResult::Ok(Reply::Json(Value::String(text)))) => return Ok(text),
-                Ok(CallResult::Ok(_)) => {}
-                Ok(CallResult::Err(error)) => return Err(error.and_then(|error| error["message"].as_str().map(String::from)).unwrap_or_default()),
-                Err(error) => return Err(error.to_string()),
+            let req = session.send_request("ExtHostDocumentContentProviders", "$provideTextDocumentContent", args);
+            let result = loop {
+                if let Some(result) = session.take_result(req) {
+                    break result;
+                }
+                // The provider may await a save whose answer is still to come.
+                if !self.saves.is_empty() {
+                    self.flush(session);
+                }
+                let timeout = if self.saves.is_empty() { Duration::from_secs(60) } else { Duration::from_millis(20) };
+                match session.pump(timeout) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("extension host exited during $provideTextDocumentContent".into()),
+                    Err(error) => return Err(error.to_string()),
+                }
+            };
+            match result {
+                Ok(Value::String(text)) => return Ok(text),
+                Ok(_) => {}
+                Err(error) => return Err(error["message"].as_str().unwrap_or_default().to_string()),
             }
         }
         Err(format!("Unable to resolve text model content for resource {}", uri_text(uri)))
@@ -281,7 +296,7 @@ impl WorkbenchMainThread {
 
     /// `ITextModelService.createModelReference` for a resource the workbench has no model of: the text of the scheme's
     /// content provider, else the bytes of its file system provider, in the form `$tryOpenDocument` reads at 2.
-    fn resolve_text_content(&self, session: &mut Session, uri: &Value) -> Result<Value, Value> {
+    fn resolve_text_content(&mut self, session: &mut Session, uri: &Value) -> Result<Value, Value> {
         if self.has_content_provider(uri) {
             return self.provide_text_content(session, uri).map(Value::String).map_err(|detail| serialized_error(&format!("cannot open {}. Detail: {detail}", uri_text(uri))));
         }
