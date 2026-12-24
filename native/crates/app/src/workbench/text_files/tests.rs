@@ -432,36 +432,35 @@ fn save_as_over_a_placeholder_takes_the_text_model_of_another_group(cx: &mut Tes
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// `doSaveAsTextFile` deletes a binary target first: one that cannot be deleted keeps its bytes and its placeholder. One
-/// that does not read is not deleted.
-#[cfg(unix)]
+/// A Save As over a placeholder writes before the placeholder goes: a folder, or a file that changed since it was
+/// opened, stays with its placeholder. The next Save As replaces the changed file.
 #[gpui::test]
-fn save_as_over_a_placeholder_that_cannot_be_deleted_changes_nothing(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
-    let (dir, workbench, cx) = workbench_in("save-as-over-locked", "{}", cx);
-    let (source, folder) = (dir.join("a.txt"), dir.join("locked"));
-    let (target, bytes) = (folder.join("b.bin"), b"\0\0\0\x14ftypqt  ");
-    std::fs::create_dir(&folder).unwrap();
+fn save_as_over_a_placeholder_that_cannot_be_written_changes_nothing(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("save-as-over-changed", "{}", cx);
+    let (source, folder, target) = (dir.join("a.txt"), dir.join("folder"), dir.join("b.bin"));
     std::fs::write(&source, "one").unwrap();
-    std::fs::write(&target, bytes).unwrap();
-    let unread = dir.join("unread");
-    std::fs::create_dir(&unread).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&target, b"a\0\0\0b").unwrap();
     open(&workbench, &source, cx);
-    open(&workbench, &unread, cx);
-    assert!(!workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, unread.clone(), Default::default(), cx)));
-    assert!(unread.is_dir());
-    workbench.update(cx, |workbench, _| workbench.notifications.model.items.clear());
-    open(&workbench, &target, cx);
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
-    // Root deletes there all the same.
-    let enforced = std::fs::write(folder.join("probe"), "").is_err();
-    let saved = enforced && workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx));
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(!saved);
-    let shown = workbench.read_with(cx, |workbench, _| (workbench.editors.active().unwrap().document().open_error.clone(), workbench.notifications.model.items.len()));
-    assert_eq!(shown, (Some(crate::editor::OpenError::Binary(bytes.len() as u64)), usize::from(enforced)));
-    assert_eq!(active_text(&workbench, cx), (String::new(), false));
-    assert_eq!(std::fs::read(&target).unwrap(), bytes);
+    for path in [&folder, &target] {
+        open(&workbench, path, cx);
+        if path == &target {
+            std::fs::write(&target, b"newer\0\0\0").unwrap();
+            let later = std::time::SystemTime::now() + Duration::from_secs(10);
+            std::fs::File::options().write(true).open(&target).unwrap().set_modified(later).unwrap();
+        }
+        workbench.update(cx, |workbench, cx| {
+            workbench.notifications.model.items.clear();
+            assert!(!workbench.do_save_as("file", &source, path.clone(), Default::default(), cx));
+            assert!(workbench.editors.active().unwrap().document().open_error.is_some());
+            assert_eq!(workbench.notifications.model.items.len(), 1);
+        });
+        assert_eq!(active_text(&workbench, cx), (String::new(), false));
+    }
+    assert!(folder.is_dir());
+    assert_eq!(std::fs::read(&target).unwrap(), b"newer\0\0\0");
+    assert!(workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)));
+    assert_eq!((std::fs::read_to_string(&target).unwrap(), active_text(&workbench, cx)), ("one".to_owned(), ("one".to_owned(), false)));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
