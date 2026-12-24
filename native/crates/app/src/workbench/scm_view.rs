@@ -169,6 +169,9 @@ pub struct ScmView {
     collapsed: HashSet<(u64, u64)>,
     /// The selected row: provider, group, resource handle (`None` for the group row).
     pub selected: Option<(u64, u64, Option<u64>)>,
+    /// The Changes view row under the pointer, so its inline actions render only while hovered (`scm.css .actions
+    /// display: none` until `:hover`).
+    pub(super) hovered_row: Option<gpui::SharedString>,
     /// The handle the input box shows, so a provider switch reloads it.
     shown_input: Option<u64>,
     /// Collapsed tree-mode folders: provider, group and the folder relative to the root.
@@ -215,6 +218,7 @@ impl ScmView {
             preview_scroll_tops: Default::default(),
             collapsed: HashSet::new(),
             selected: None,
+            hovered_row: None,
             shown_input: None,
             collapsed_folders: HashSet::new(),
             focused: None,
@@ -480,6 +484,7 @@ impl Workbench {
         self.scm.shown_input = None;
         self.scm.preview_scroll_tops.borrow_mut().clear();
         self.scm.selected = None;
+        self.scm.hovered_row = None;
         self.scm.collapsed.clear();
         self.scm.collapsed_folders.clear();
         self.scm.collapsed_repositories.clear();
@@ -1090,6 +1095,7 @@ impl Workbench {
         }
         let root = super::host_requests::uri_parts(&provider.root_uri).map(|(_, path)| path).unwrap_or_default();
         let tree = frame.view_mode.tree;
+        let list_focused = self.scm.list_focus.is_focused(window);
         for group in provider.groups.iter().filter(|group| !(group.hide_when_empty && group.resources.is_empty())) {
             let selected = self.scm.selected == Some((provider.handle, group.handle, None));
             if rows.next_row_in_view() {
@@ -1119,7 +1125,7 @@ impl Workbench {
                             continue;
                         }
                         let context = rows.context(provider, Some(group), Some(resource));
-                        rows.push(row_depth, selected, ROW_HEIGHT, self.scm_resource_row(provider, group, resource, tree.then_some(*depth), level, frame, context, cx).into_any_element());
+                        rows.push(row_depth, selected, ROW_HEIGHT, self.scm_resource_row(provider, group, resource, tree.then_some(*depth), level, frame, list_focused, context, cx).into_any_element());
                     }
                 }
             }
@@ -1144,7 +1150,7 @@ impl Workbench {
             .rounded(px(4.))
             .cursor_pointer()
             .when(selected, |row| row.bg(self.color("list.inactiveSelectionBackground")))
-            .hover(|row| row.bg(self.color("list.hoverBackground")))
+            .when(!selected, |row| row.hover(|row| row.bg(self.color("list.hoverBackground"))))
             .on_click(cx.listener(move |workbench, _: &ClickEvent, _, cx| {
                 workbench.focus_scm_repository(Some(handle));
                 if !workbench.scm.collapsed_repositories.remove(&handle) {
@@ -1502,6 +1508,44 @@ impl Workbench {
         }
     }
 
+    /// scm.css `.actions`: `display: none` unless the row is hovered, selected with the list focused, or
+    /// `scm.alwaysShowActions` is on. Hidden actions take no width, so the status letter or bubble keeps the shared
+    /// 8px trailing gap; when shown the name truncates before the badge.
+    pub(super) fn scm_inline_actions_row(&self, shown: bool, actions: Div) -> Option<Div> {
+        (shown || self.setting("scm.alwaysShowActions") == json!(true)).then(|| div().flex_shrink_0().flex().child(actions))
+    }
+
+    /// Updates a row-hover slot and returns whether it changed.
+    pub(super) fn set_row_hover<T: PartialEq>(slot: &mut Option<T>, key: T, entered: bool) -> bool {
+        let next = if entered {
+            Some(key)
+        } else if slot.as_ref() == Some(&key) {
+            None
+        } else {
+            return false;
+        };
+        let changed = *slot != next;
+        if changed {
+            *slot = next;
+        }
+        changed
+    }
+
+    /// The part that currently shows `view`, following a view moved out of its default container.
+    pub(super) fn scm_view_part(&self, view: &'static str, fallback: PaneContainer) -> super::layout::Part {
+        let container = self.movable_view(view).map_or(fallback.container_id(), |view| self.view_container(&view));
+        self.container_location(&container)
+    }
+
+    /// `on_hover` of a Changes row: remembers the row under the pointer so its inline actions render.
+    pub(super) fn scm_row_hover(&mut self, row: gpui::SharedString, hovered: &bool, cx: &mut Context<Self>) {
+        if !Self::set_row_hover(&mut self.scm.hovered_row, row, *hovered) {
+            return;
+        }
+        let part = self.scm_view_part(SCM_CHANGES_VIEW, PaneContainer::Scm);
+        self.notify_parts(&[super::part_view::CachedPart::Grid(part)], cx);
+    }
+
     fn scm_group_row(&self, provider: &Provider, group: &Group, level: usize, tree_indent: f32, context: Rc<crate::contextkey::KeyContext>, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let foreground = self.foreground_or("sideBar.foreground");
         let collapsed = self.scm.collapsed.contains(&(provider.handle, group.handle));
@@ -1509,6 +1553,7 @@ impl Workbench {
         let actions = self.inline_actions(MenuId::ScmResourceGroupContext, None, &context, vec![Self::group_arg(provider, group)], foreground, cx).gap(px(2.));
         let key = (provider.handle, group.handle);
         let selected = self.scm.selected == Some((provider.handle, group.handle, None));
+        let list_focused = self.scm.list_focus.is_focused(window);
         // countBadge.css under fontRamp.css: 19px high, 10px text, 6px after the actions; scm.css 1.148.0: a box of
         // `padding-inline: calc((spacing-size160 - 1ch) / 2)` around tabular digits, with a circle at least 19px wide
         // centered on it (`::before`), which overflows the box of one digit; modernUI padding.css: a `spacing-size40`
@@ -1537,12 +1582,15 @@ impl Workbench {
             .text_color(self.color("badge.foreground"))
             .child(count);
         let id = gpui::SharedString::from(format!("scm-group-{}-{}", provider.handle, group.handle));
+        let hovered = self.scm.hovered_row.as_ref() == Some(&id);
+        let hover_id = id.clone();
         let menu_context = context.clone();
         let menu_args = vec![Self::group_arg(provider, group)];
         div()
             .id(id.clone())
             .debug_selector(|| id.to_string())
             .group(id.clone())
+            .on_hover(cx.listener(move |workbench, hovered: &bool, _, cx| workbench.scm_row_hover(hover_id.clone(), hovered, cx)))
             .h(px(ROW_HEIGHT))
             // abstractTree.ts `indentSize`: DefaultIndent (8) + level * tree_indent, plus twistie translateX(3px).
             .pl(px(INDENT + level as f32 * tree_indent + 3.))
@@ -1553,7 +1601,7 @@ impl Workbench {
             .rounded(px(4.))
             .cursor_pointer()
             .when(selected, |row| row.bg(self.color("list.inactiveSelectionBackground")))
-            .hover(|row| row.bg(self.color("list.hoverBackground")))
+            .when(!selected, |row| row.hover(|row| row.bg(self.color("list.hoverBackground"))))
             .on_click(cx.listener(move |workbench, _: &ClickEvent, _, cx| {
                 workbench.focus_scm_repository(Some(key.0));
                 workbench.scm.selected = Some((key.0, key.1, None));
@@ -1568,14 +1616,14 @@ impl Workbench {
             }))
             .child(self.icon(if collapsed { "chevron-right" } else { "chevron-down" }, TWISTIE, 16., foreground))
             .child(div().flex_1().min_w_0().ml(px(3.)).truncate().child(group.label.clone()))
-            .child(div().flex_shrink_0().invisible().group_hover(id, |actions| actions.visible()).child(actions))
+            .children(self.scm_inline_actions_row(hovered || (selected && list_focused), actions))
             .child(badge)
     }
 
     /// scmViewPane.ts `ResourceRenderer`: file icon, name, the folder as description, inline actions on hover and the
     /// decoration letter from the resource's tooltip and color (git's `letter` via its decoration provider).
     #[allow(clippy::too_many_arguments, reason = "provider, group, resource, tree depth, repo level, frame config and menu context")]
-    fn scm_resource_row(&self, provider: &Provider, group: &Group, resource: &Resource, tree_depth: Option<usize>, level: usize, frame: &ScmFrameConfig, context: Rc<crate::contextkey::KeyContext>, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn scm_resource_row(&self, provider: &Provider, group: &Group, resource: &Resource, tree_depth: Option<usize>, level: usize, frame: &ScmFrameConfig, list_focused: bool, context: Rc<crate::contextkey::KeyContext>, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let foreground = self.foreground_or("sideBar.foreground");
         let path = super::host_requests::uri_parts(&resource.uri).map(|(_, path)| path).unwrap_or_default();
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -1593,10 +1641,6 @@ impl Workbench {
             Some(tooltip) => format!("{} \u{2022} {tooltip}", crate::quick_input::path_label(&path, None)),
             None => crate::quick_input::path_label(&path, None),
         };
-        let letter = decoration.and_then(|decoration| {
-            let color = decoration.color.as_deref().and_then(|color| self.theme.color(color)).unwrap_or(foreground);
-            Some((decoration.letter?, color))
-        });
         let language = self.languages.language_of(&path, "").to_string();
         let icon = self.file_icons.as_ref().and_then(|icons| icons.file_icon(&path, &language, self.theme.kind, 13., ROW_HEIGHT, foreground));
         // scmViewPane.ts `shouldAlignSCMTreeIconsAndTwisties`: in list mode (or in tree mode when the file icon theme
@@ -1609,6 +1653,8 @@ impl Workbench {
         let key = (provider.handle, group.handle, Some(resource.handle));
         let selected = self.scm.selected == Some(key);
         let id = gpui::SharedString::from(format!("scm-resource-{}-{}-{}", provider.handle, group.handle, resource.handle));
+        let hovered = self.scm.hovered_row.as_ref() == Some(&id);
+        let hover_id = id.clone();
         let handles = (provider.handle, group.handle, resource.handle);
         let editor_command = resource.command.clone().filter(|command| matches!(command["id"].as_str(), Some("_workbench.open" | "_workbench.diff")));
         let label = div()
@@ -1623,6 +1669,7 @@ impl Workbench {
             .id(id.clone())
             .debug_selector(|| id.to_string())
             .group(id.clone())
+            .on_hover(cx.listener(move |workbench, hovered: &bool, _, cx| workbench.scm_row_hover(hover_id.clone(), hovered, cx)))
             .h(px(ROW_HEIGHT))
             .relative()
             .pr(px(8.))
@@ -1632,17 +1679,20 @@ impl Workbench {
             .cursor_pointer()
             .when(resource.faded, |row| row.opacity(0.7))
             .when(selected, |row| row.bg(self.color("list.inactiveSelectionBackground")))
-            .hover(|row| row.bg(self.color("list.hoverBackground")))
+            .when(!selected, |row| row.hover(|row| row.bg(self.color("list.hoverBackground"))))
             .on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
                 workbench.focus_scm_repository(Some(key.0));
                 workbench.scm.selected = Some(key);
-                // scmViewPane.ts `open`: `_workbench.open`/`_workbench.diff` arrive converted and run here; the ext host keeps only other commands.
-                if let Some(command) = editor_command.as_ref() {
-                    drop(workbench.run_dto_command(command, window, cx));
-                } else {
-                    // `ResourceTree.open`: a single click previews with the focus kept, a double click pins and focuses.
-                    let preserve_focus = event.click_count() < 2;
-                    drop(workbench.host.call("ExtHostSCM", "$executeResourceCommand", vec![json!(handles.0), json!(handles.1), json!(handles.2), json!(preserve_focus)]));
+                // workbench.list.openMode: in doubleClick mode a single click selects without opening the resource.
+                if workbench.setting("workbench.list.openMode").as_str() != Some("doubleClick") || event.click_count() >= 2 {
+                    // scmViewPane.ts `open`: `_workbench.open`/`_workbench.diff` arrive converted and run here; the ext host keeps only other commands.
+                    if let Some(command) = editor_command.as_ref() {
+                        drop(workbench.run_dto_command(command, window, cx));
+                    } else {
+                        // `ResourceTree.open`: a single click previews with the focus kept, a double click pins and focuses.
+                        let preserve_focus = event.click_count() < 2;
+                        drop(workbench.host.call("ExtHostSCM", "$executeResourceCommand", vec![json!(handles.0), json!(handles.1), json!(handles.2), json!(preserve_focus)]));
+                    }
                 }
                 cx.notify();
             }))
@@ -1662,24 +1712,30 @@ impl Workbench {
                 }
                 (None, true) => unreachable!("align_icons requires icon.is_some()"),
             })
-            .child(div().flex_shrink_0().invisible().group_hover(id, |actions| actions.visible()).child(actions))
-            // scm.css `.monaco-icon-label::after`: a centered 16px box 5px after the label, at fontRamp.css's 11px; 1.148.0
-            // `alignBadgeLastCharacter` centers only the last character there, the text before it on its left.
-            .children(letter.map(|(letter, color)| {
-                let badge = div()
-                    .debug_selector(move || format!("scm-resource-badge-{}-{}-{}", handles.0, handles.1, handles.2))
-                    .flex_none()
-                    .ml(px(5.))
-                    .flex()
-                    .text_size(px(11.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .opacity(0.75)
-                    .text_color(color);
-                match super::file_decorations::split_badge_last_character(&letter) {
-                    Some((prefix, last)) => badge.whitespace_nowrap().children((!prefix.is_empty()).then_some(prefix)).child(div().flex_none().w(px(16.)).flex().justify_center().child(last)),
-                    None => badge.min_w(px(16.)).justify_center().whitespace_nowrap().child(letter),
-                }
-            }))
+            .children(self.scm_inline_actions_row(hovered || (selected && list_focused), actions))
+            .children(self.scm_decoration_badge(decoration.as_ref(), foreground, Some(format!("scm-resource-badge-{}-{}-{}", handles.0, handles.1, handles.2))))
+    }
+
+    /// scm.css `.monaco-decoration-badge-content` and `.monaco-icon-label::after`: a folder's bubble dot and a
+    /// resource's status letters end at the row's 8px right padding (modernUI padding.css). The letters center their
+    /// last character in a 16px box (`alignBadgeLastCharacter: true`); the dot is as wide as its 11px glyph.
+    pub(super) fn scm_decoration_badge(&self, decoration: Option<&crate::decorations::Decoration>, foreground: Rgba, selector: Option<String>) -> Option<Div> {
+        let decoration = decoration?;
+        let color = decoration.color.as_deref().and_then(|color| self.theme.color(color)).unwrap_or(foreground);
+        let badge = if decoration.bubbled {
+            self.icon("circle-filled", 11., 11., color).flex_none().ml(px(5.)).opacity(0.4)
+        } else {
+            let letter = decoration.letter.clone()?;
+            let badge = div().flex_none().ml(px(5.)).h(px(16.)).flex().items_center().whitespace_nowrap().text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).opacity(0.75).text_color(color);
+            match super::file_decorations::split_badge_last_character(&letter) {
+                Some((prefix, last)) => badge.children((!prefix.is_empty()).then_some(prefix)).child(div().flex_none().w(px(16.)).flex().justify_center().child(last)),
+                None => badge.min_w(px(16.)).justify_center().child(letter),
+            }
+        };
+        Some(match selector {
+            Some(selector) => badge.debug_selector(move || selector),
+            None => badge,
+        })
     }
 
     /// The `inline` group of a menu as icon buttons (`createAndFillInActionBarActions` with `primaryGroup` inline or

@@ -743,16 +743,8 @@ fn workbench_open_shows_the_placeholder_of_a_binary_file(cx: &mut TestAppContext
     open(&workbench, vec![file_uri(&large)], cx).unwrap();
     assert_eq!(active(cx), ("large.txt".to_owned(), Some(crate::editor::OpenError::TooLarge(1024 * 1024 + 1)), String::new()));
 
-    // `workbench.editorLargeFileConfirmation` is the editor's: `openTextDocument` still gets the text (extHostDocuments.ts).
-    workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadDocuments", "$tryOpenDocument", &[file_uri(&large), json!({}), Value::Null], window, cx)).unwrap();
-    let (_, open_error, text) = active(cx);
-    assert_eq!((open_error, text.len()), (None, 1024 * 1024 + 1));
-
-    // One over the sync limit in any encoding is rejected by its size: these zeros would read as binary.
-    let huge = dir.join("huge.txt");
-    std::fs::File::create(&huge).unwrap().set_len(4 * crate::editor::MODEL_SYNC_LIMIT as u64 + 1).unwrap();
-    open(&workbench, vec![file_uri(&huge)], cx).unwrap();
-    let answer = workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadDocuments", "$tryOpenDocument", &[file_uri(&huge), json!({}), Value::Null], window, cx));
+    // Its placeholder has no text for the extension host.
+    let answer = workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadDocuments", "$tryOpenDocument", &[file_uri(&large), json!({}), Value::Null], window, cx));
     assert!(answer.unwrap_err().to_string().contains("Files above 50MB"));
 
     // A file that does not read is still an error for the caller.

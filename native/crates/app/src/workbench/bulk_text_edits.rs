@@ -48,13 +48,6 @@ impl Workbench {
                 None => resources.push((scheme, path, vec![edit])),
             }
         }
-        // An editor placeholder's empty document is not the file's text. Checked before anything opens.
-        // shortcut: a too large file is rejected too, upgrade by reading it in the background without the editor's limit.
-        for (scheme, path, _) in &resources {
-            if self.editors.model(scheme, path).is_some_and(|model| model.document().open_error.is_some()) {
-                return Err(serialized_error(&format!("Unable to resolve text model content for resource {}", uri_string(scheme, path))));
-            }
-        }
         let mut opened = false;
         for (scheme, path, _) in &resources {
             if self.editors.model(scheme, path).is_none() {

@@ -72,7 +72,7 @@ pub use comment::LineCommentKind;
 pub use lines_operations::CaseTransform;
 pub use cursor::{Position, Selection, column_from_visible};
 use folding::{FoldingMarkers, FoldingModel};
-pub use edit::{ContentChange, ContentChanged, CursorEdit, EditReason, History, Pasted, Replace, char_column, end_of, selections_after, text_between, utf16_column};
+pub use edit::{ContentChange, ContentChanged, CursorEdit, EditReason, History, Pasted, Replace, char_column, end_of, selections_after, text_between, utf16_column, valid_position};
 pub use multicursor::{ANNOUNCES_CURSOR_CHANGE, ColumnSelectData, Reveal};
 pub use snippet::{SnippetText, expand as expand_snippet};
 pub use view::{LINE_HEIGHT, Scrollbar, VERTICAL_SCROLLBAR_WIDTH, VerticalReveal, Viewport};
@@ -577,16 +577,21 @@ pub fn word_definition_source<'a>(languages: &'a Languages, language: &str) -> (
     languages.rules(language).and_then(|rules| rules.word_pattern_source.as_ref()).map_or((in_place_replace::DEFAULT_WORD_REGEXP_SOURCE, ""), |(pattern, flags)| (pattern, flags))
 }
 
-/// `_wordenize` (textModelSync.impl.ts): the char ranges of the matches of `pattern` in `line`, up to the first
-/// empty one.
+/// `pattern_word_bytes` in chars.
 pub fn pattern_words(pattern: &onig::Regex, line: &str) -> Vec<Range<usize>> {
+    pattern_word_bytes(pattern, line).into_iter().map(|word| line[..word.start].chars().count()..line[..word.end].chars().count()).collect()
+}
+
+/// `_wordenize` (textModelSync.impl.ts): the byte ranges of the matches of `pattern` in `line`, up to the first
+/// empty one.
+pub fn pattern_word_bytes(pattern: &onig::Regex, line: &str) -> Vec<Range<usize>> {
     // Not `find_iter`: it skips the empty match right after a word, where `exec` returns it.
     let mut words = Vec::new();
     let mut region = onig::Region::new();
     let mut from = 0;
     while pattern.search_with_options(line, from, line.len(), onig::SearchOptions::SEARCH_OPTION_NONE, Some(&mut region)).is_some() {
         let Some((start, end)) = region.pos(0).filter(|(start, end)| start < end) else { break };
-        words.push(line[..start].chars().count()..line[..end].chars().count());
+        words.push(start..end);
         from = end;
     }
     words
@@ -767,7 +772,7 @@ pub fn column_at_visible(line: &str, target: f32, tab_size: usize) -> usize {
 }
 
 /// textModel.ts `_MODEL_SYNC_LIMIT`: 50 MB of UTF-16 units, the line ends counted.
-pub(crate) const MODEL_SYNC_LIMIT: usize = 50 * 1024 * 1024;
+const MODEL_SYNC_LIMIT: usize = 50 * 1024 * 1024;
 
 /// textModel.ts `_isTooLargeForSyncing`: the text is over `MODEL_SYNC_LIMIT`. A UTF-16 length is at most the UTF-8
 /// one, so only a long text needs counting.
@@ -969,7 +974,8 @@ impl TextModel {
 
     /// The replaces made since `version`, as (start, end, new end), or `None` when the log no longer reaches back.
     pub(crate) fn edits_since(&self, version: u32) -> Option<impl Iterator<Item = (Position, Position, Position)> + '_> {
-        let logged = version == self.version_id || self.edits.first().is_some_and(|(first, ..)| *first <= version);
+        // A full log can have lost the first edits of its oldest version: one action makes all its edits in one version.
+        let logged = version == self.version_id || self.edits.first().is_some_and(|(first, ..)| *first < version || *first == version && self.edits.len() < edit::MAX_LOGGED_EDITS);
         logged.then(|| self.edits.iter().filter(move |(edit_version, ..)| *edit_version >= version).map(|&(_, start, end, new_end, _)| (start, end, new_end)))
     }
 }
@@ -1506,19 +1512,19 @@ impl EditorGroup {
     /// The text Open Anyway gave the file in one group, unsaved edits included, shown over its placeholders too. False
     /// when no editor has the file's text.
     pub fn resolve_placeholder_from_open(&mut self, scheme: &str, path: &Path) -> bool {
-        let open = self.model(scheme, path).filter(|editor| editor.document().open_error.is_none());
-        let Some(model) = open.map(|editor| editor.model.clone()) else { return false };
+        let open = self.all_editors().find(|editor| editor.document().is(scheme, path) && editor.document().open_error.is_none()).map(|editor| editor.model.clone());
+        let Some(model) = open else { return false };
         self.show_over_placeholders(model);
         true
     }
 
-    /// An editor with text of its own keeps its model.
+    /// An editor with text of its own, or a placeholder a workspace edit wrote to, keeps its model.
     fn show_over_placeholders(&mut self, model: SharedModel) {
         let (scheme, path) = {
             let model = model.borrow();
             (model.document.scheme.clone(), model.document.path.clone())
         };
-        let is_placeholder = |editor: &OpenEditor| editor.document().is(&scheme, &path) && editor.document().open_error.is_some();
+        let is_placeholder = |editor: &OpenEditor| editor.document().is(&scheme, &path) && editor.document().open_error.is_some() && !editor.is_dirty();
         for editor in self.all_editors_mut().filter(|editor| is_placeholder(editor)) {
             *editor = OpenEditor { sticky: editor.sticky, last_active: editor.last_active, ..OpenEditor::of_model(model.clone(), editor.preview, editor.model_id) };
         }
@@ -1581,22 +1587,13 @@ impl EditorGroup {
         }
     }
 
-    /// The model of `scheme`/`path`, in an editor of any group or not; the active group's editor first. An editor
-    /// placeholder has no model upstream, so one answers only when no editor has the file's text.
+    /// The model of `scheme`/`path`, in an editor of any group or not; the active group's editor first.
     pub fn model(&self, scheme: &str, path: &Path) -> Option<&OpenEditor> {
-        let mut placeholder = None;
-        for editor in self.all_editors().filter(|editor| editor.document().is(scheme, path)) {
-            if editor.document().open_error.is_none() {
-                return Some(editor);
-            }
-            placeholder = placeholder.or(Some(editor));
-        }
-        placeholder
+        self.all_editors().find(|editor| editor.document().is(scheme, path))
     }
 
     pub fn model_mut(&mut self, scheme: &str, path: &Path) -> Option<&mut OpenEditor> {
-        let placeholder = self.model(scheme, path)?.document().open_error.is_some();
-        self.all_editors_mut().find(|editor| editor.document().is(scheme, path) && editor.document().open_error.is_some() == placeholder)
+        self.all_editors_mut().find(|editor| editor.document().is(scheme, path))
     }
 
     /// The tabs of every group, the active group's first; `editors` holds the active group's alone.

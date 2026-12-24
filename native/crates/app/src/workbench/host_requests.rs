@@ -169,12 +169,10 @@ impl Workbench {
         };
         let unreadable = |error: std::io::Error| serialized_error(&format!("cannot open {}. Detail: Unable to read file '{}' ({error})", uri_string(scheme, path), path.display()));
         let requested = options["encoding"].as_str();
-        // A placeholder with an edit is not replaced.
-        if accept_text_only && self.editors.model(scheme, path).is_some_and(|model| matches!(model.document().open_error, Some(OpenError::Binary(_) | OpenError::TooLarge(_))) && !model.is_dirty()) {
-            // A UTF-16 unit takes at most four bytes (GB18030), so a longer file is over the sync limit: not worth reading.
-            if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 4 * crate::editor::MODEL_SYNC_LIMIT as u64) {
-                return Err(too_large());
-            }
+        // Open Anyway gives one group a text model of its own, and a workspace edit can reach a placeholder's: neither is replaced.
+        let is_placeholder = |editor: &OpenEditor| matches!(editor.document().open_error, Some(OpenError::Binary(_))) && !editor.is_dirty();
+        let is_open = |placeholder: bool| self.editors.all_editors().any(|editor| editor.document().is(scheme, path) && is_placeholder(editor) == placeholder);
+        if accept_text_only && is_open(true) && !is_open(false) {
             // `files_changed` leaves a placeholder alone: the file may be text by now.
             let bytes = self.read_bytes(scheme, path).map_err(unreadable)?;
             if encoding::detect(&bytes).seems_binary {
@@ -189,7 +187,8 @@ impl Workbench {
             cx.notify();
         }
         if let Some(model) = self.editors.model_mut(scheme, path) {
-            if model.document().too_large_for_syncing {
+            // shortcut: a placeholder of a file under the sync limit is rejected too, upgrade by reading it in the background (#1721).
+            if model.document().too_large_for_syncing || matches!(model.document().open_error, Some(OpenError::TooLarge(_))) {
                 return Err(too_large());
             }
             model.text_model_mut().add_host_reference(Instant::now());

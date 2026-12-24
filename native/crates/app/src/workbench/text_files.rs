@@ -253,12 +253,6 @@ impl Workbench {
         if files::unc::check_unc_access(path).is_err() {
             return empty(OpenError::Failed);
         }
-        // A placeholder keeps the stat too, for a Save As over it. The text another group has keeps its own.
-        if self.editors.model(scheme, path).is_none_or(|model| model.document().open_error.is_some())
-            && let Some(stat) = stat(path)
-        {
-            self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
-        }
         if let Ok(metadata) = std::fs::metadata(path)
             && !unlimited
             && metadata.len() as f64 > limit_mb * 1024. * 1024.
@@ -318,12 +312,6 @@ impl Workbench {
             let _ = sender.send(false);
             return receiver;
         };
-        // An editor placeholder has no text model upstream, so `save` finds nothing to write: its empty document is not
-        // the file's text.
-        if model.document().open_error.is_some() {
-            let _ = sender.send(false);
-            return receiver;
-        }
         if !options.force && !model.is_dirty() {
             let _ = sender.send(true);
             return receiver;
@@ -534,22 +522,6 @@ impl Workbench {
         }
     }
 
-    /// `show_save_error` for a Save As over an editor placeholder, without the actions: they save or revert the target's
-    /// model, and a placeholder has none. After a conflict the next Save As replaces the file.
-    fn show_placeholder_save_error(&mut self, target: &Path, error: SaveError) {
-        let name = target.file_name().unwrap_or(target.as_os_str()).to_string_lossy();
-        let generic = |reason: &str| crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#genericSaveError", "Failed to save '{0}': {1}", &[&name, &reason]);
-        let message = match error {
-            SaveError::ModifiedSince => {
-                self.text_files.stats.remove(&("file".to_string(), target.to_path_buf()));
-                crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#staleSaveError", "Failed to save '{0}': The content of the file is newer. Please compare your version with the file contents or overwrite the content of the file with your changes.", &[&name])
-            }
-            SaveError::WriteLocked { .. } | SaveError::PermissionDenied => generic(&std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string()),
-            SaveError::Other(reason) => generic(&reason),
-        };
-        self.notify_error(message);
-    }
-
     /// `onFileSavedOrReverted`: the model's save error message closes.
     fn close_save_error(&mut self, uri: &str, cx: &mut Context<Self>) {
         let Some(key) = self.text_files.save_errors.remove(uri) else { return };
@@ -580,10 +552,6 @@ impl Workbench {
     pub(super) fn save_as(&mut self, scheme: String, path: PathBuf, options: SaveOptions, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
         if scheme == super::webview_panels::WEBVIEW_PANEL_SCHEME {
             return self.save_custom_document_as(&path, cx);
-        }
-        // shortcut: Save As of an editor placeholder does nothing, upgrade by copying the file as `doSaveAs` does.
-        if self.editors.model(&scheme, &path).is_some_and(|model| model.document().open_error.is_some()) {
-            return saved_already(false);
         }
         let (sender, receiver) = oneshot::channel();
         let suggested = self.suggest_save_path(&scheme, &path);
@@ -756,9 +724,6 @@ impl Workbench {
     /// takes the source editor's place with its cursors and scroll.
     pub(super) fn do_save_as(&mut self, scheme: &str, path: &Path, target: PathBuf, options: SaveOptions, cx: &mut Context<Self>) -> bool {
         let Some(source) = self.editors.model(scheme, path) else { return false };
-        if source.document().open_error.is_some() {
-            return false;
-        }
         let text = source.document().lines.join(source.document().eol);
         let (encoding, language, indentation, eol) = (source.document().encoding.clone(), source.document().language_id.clone(), source.document().indentation, source.document().eol);
         let (selections, scroll) = (source.selections.clone(), source.scroll);
@@ -771,26 +736,7 @@ impl Workbench {
                 Ok(document) => drop(self.editors.open_model(document)),
                 Err(error) => {
                     self.show_save_error("file", &target, SaveError::Other(error.to_string()));
-                    cx.notify();
                     return false;
-                }
-            }
-            self.editors_changed(cx);
-        } else if self.editors.all_editors().any(|editor| editor.document().is("file", &target) && editor.document().open_error.is_some()) {
-            // `doSaveAsTextFile` takes the text model another group has, else deletes the binary or too large target and
-            // resolves it again as an empty text file. Here the text is written over that target before its placeholder
-            // goes, so a write that fails leaves both as they were.
-            if !self.editors.resolve_placeholder_from_open("file", &target) {
-                let bytes = self.editors.model(scheme, path).expect("found above").saved_bytes();
-                let written = self.write_text_file("file", &target, &language, &bytes, &options);
-                let resolved = written.and_then(|()| self.read_document("file", &target).map_err(|error| SaveError::Other(error.to_string())));
-                match resolved {
-                    Ok(document) => self.editors.resolve_placeholder(document),
-                    Err(error) => {
-                        self.show_placeholder_save_error(&target, error);
-                        cx.notify();
-                        return false;
-                    }
                 }
             }
             self.editors_changed(cx);
@@ -1080,7 +1026,9 @@ impl Workbench {
             }
         }
         // FileUserDataProvider.handleFileChanges: a disk change reaches the `vscode-userdata` model of the path too.
-        let resources = changes.into_iter().flat_map(|change| ["file", files::user_data::SCHEME].map(|scheme| (scheme, change.clone())));
+        // Read once: a branch switch changes thousands of files, few of them open.
+        let open: HashSet<PathBuf> = self.editors.all_editors().map(|model| model.document().path.clone()).collect();
+        let resources = changes.into_iter().filter(|change| open.contains(&change.path)).flat_map(|change| ["file", files::user_data::SCHEME].map(|scheme| (scheme, change.clone())));
         for (scheme, change) in resources {
             let Some(model) = self.editors.model(scheme, &change.path) else { continue };
             // editorPlaceholder.ts: a missing file's placeholder reopens once the file is there; other placeholders keep no model.

@@ -863,7 +863,7 @@ impl Workbench {
             // hoverColorPickerParticipant.ts `computeAsync`: the color decoration at the anchor.
             let position = Position::new(anchor.line, anchor.start);
             if self.color_hover_allowed(editor, source)
-                && let Some(data) = self.color_data_at(editor, position).cloned()
+                && let Some(data) = self.color_data_at(editor, position)
             {
                 color_hover = Some((data.start, data.end, self.create_color_hover(editor, &data, cx)));
             }
