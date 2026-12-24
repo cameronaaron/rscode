@@ -1132,6 +1132,52 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn save_as_workbench(cx: &mut gpui::Context<Workbench>) -> Workbench {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx)
+    }
+
+    /// A folder with the files, each with its text and the same modification time.
+    fn save_as_folder(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("code-gpui-media-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+            std::fs::File::options().write(true).open(dir.join(file)).unwrap().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).unwrap();
+        }
+        dir
+    }
+
+    /// The name each tab of the group shows, the group's active tab, and whether the group is the active one.
+    fn group_names(workbench: &Workbench, group: u32) -> (Vec<String>, Option<usize>, bool) {
+        let (tabs, active) = workbench.editors.group_tabs(group);
+        let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        let shown = |editor: &crate::editor::OpenEditor| match workbench.webview_panels.panels.iter().find(|panel| panel.shows(editor)) {
+            Some(panel) => name(Path::new(&panel.media.as_ref().unwrap().resource.path)),
+            None => name(&editor.document().path),
+        };
+        (tabs.iter().map(shown).collect(), active, workbench.editors.id == group)
+    }
+
+    /// With several windows open the copy replaces the preview in the window that shows it.
+    #[gpui::test]
+    fn save_as_replaces_the_preview_in_its_own_window(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-window", &[("a.png", "image")]);
+        let other = cx.add_window(|_, cx| save_as_workbench(cx));
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+        });
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.png")));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| assert_eq!(group_names(workbench, workbench.editors.id).0, ["b.png"]));
+        other.read_with(cx, |other, _| assert!(other.editors.editors.is_empty())).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// mediaPreview.contribution.ts registers without `singlePerResource`: opening an image previewed in another
     /// group gives the active group a preview of its own.
     #[gpui::test]
