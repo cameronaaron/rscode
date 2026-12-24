@@ -754,8 +754,23 @@ impl Workbench {
             self.editors_changed(cx);
         } else if self.editors.all_editors().any(|editor| editor.document().is("file", &target) && editor.document().open_error.is_some()) {
             // `doSaveAsTextFile` takes the text model another group has, else deletes the binary or too large target and
-            // resolves it again as an empty text file.
+            // resolves it again as an empty text file. A target that does not read is an error, and one that stays keeps
+            // its placeholder.
             if !self.editors.resolve_placeholder_from_open("file", &target) {
+                let unread = self.editors.model("file", &target).is_some_and(|model| matches!(model.document().open_error, Some(OpenError::Failed | OpenError::Info(_))));
+                if unread {
+                    self.notify_error(format!("Unable to read file '{}'", target.display()));
+                    cx.notify();
+                    return false;
+                }
+                let deleted = files::unc::check_unc_access(&target).and_then(|()| std::fs::remove_file(&target));
+                if let Err(error) = deleted
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    self.notify_error(format!("Unable to delete file '{}' ({error})", target.display()));
+                    cx.notify();
+                    return false;
+                }
                 let document = TextDocument::from_text("file", &target, "", encoding.clone(), None, &self.languages, &self.settings.lock().unwrap());
                 self.editors.resolve_placeholder(document);
             }
@@ -884,22 +899,7 @@ impl Workbench {
             }
             return Ok(());
         }
-        if self.editors.model(scheme, path).is_none() {
-            return Ok(());
-        }
-        // Without a stat the text was neither read from the file nor written to it, as after a Save As over a
-        // placeholder that failed: a file that does not open as text gets its placeholder back.
-        if !self.text_files.stats.contains_key(&(scheme.to_string(), path.to_path_buf())) {
-            let document = self.read_file_editor_document(scheme, path, false, false);
-            if matches!(document.open_error, Some(OpenError::Binary(_) | OpenError::TooLarge(_))) {
-                self.editors.restore_placeholder(document);
-                self.editors_changed(cx);
-                self.close_save_error(&uri_string(scheme, path), cx);
-                cx.notify();
-                return Ok(());
-            }
-        }
-        let model = self.editors.model(scheme, path).expect("found above");
+        let Some(model) = self.editors.model(scheme, path) else { return Ok(()) };
         let (was_dirty, encoding) = (model.is_dirty(), model.document().encoding.clone());
         let sent = match files::unc::check_unc_access(path).and_then(|()| std::fs::read(path)) {
             Ok(bytes) => {

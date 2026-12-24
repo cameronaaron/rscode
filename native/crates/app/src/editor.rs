@@ -1519,17 +1519,6 @@ impl EditorGroup {
         }
     }
 
-    /// Text that never reached its file goes: every editor of the file shows `placeholder` again.
-    pub fn restore_placeholder(&mut self, placeholder: TextDocument) {
-        let placeholder = OpenEditor::new(placeholder, false, 0, self.undo_redo.clone());
-        let undo_key = placeholder.undo_key();
-        self.undo_redo.borrow_mut().remove_elements(&undo_key);
-        let (scheme, path) = (&placeholder.document().scheme.clone(), &placeholder.document().path.clone());
-        for editor in self.all_editors_mut().filter(|editor| editor.document().is(scheme, path)) {
-            *editor = OpenEditor { sticky: editor.sticky, last_active: editor.last_active, ..OpenEditor::of_model(placeholder.model.clone(), editor.preview, editor.model_id) };
-        }
-    }
-
     /// `replaceEditors`: the editor at `index` shows `model`, in the old editor's place in the tabs and the recency order.
     pub fn replace_model(&mut self, index: usize, model: SharedModel) {
         self.next_model_id += 1;
