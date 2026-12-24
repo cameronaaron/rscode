@@ -3,7 +3,7 @@
 //! `suggestSavePath`), Save without Formatting, revert, and models following their file on disk
 //! (textFileEditorModelManager.ts and textFileEditorModel.ts `onDidFilesChange`, editorService.ts watchers).
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ use super::text_input::SavePhase;
 use crate::commands::Outcome;
 use crate::editor::model_service::compute_edits;
 use crate::editor::view_state::{self, ViewStates};
-use crate::editor::{EditReason, OpenEditor, OpenError, SharedModel, TextDocument, on_disk, uri_string};
+use crate::editor::{EditReason, OpenEditor, OpenError, TextDocument, TextModel, on_disk, uri_string};
 use crate::host_sync::FileJob;
 use crate::languages::{BINARY_TEXT_FILE_MODE, PLAINTEXT};
 use crate::notifications::{Action, Notification, Run, Severity};
@@ -726,7 +726,7 @@ impl Workbench {
         let Some(source) = self.editors.model(scheme, path) else { return saved_already(false) };
         let text = source.document().lines.join(source.document().eol);
         let (encoding, language, indentation, eol) = (source.document().encoding.clone(), source.document().language_id.clone(), source.document().indentation, source.document().eol);
-        let source = SavedSource { scheme: scheme.to_string(), path: path.to_path_buf(), model: source.model.clone(), version: source.alternative_version_id(), group: self.editors.id };
+        let source = SavedSource { scheme: scheme.to_string(), path: path.to_path_buf(), model: Rc::downgrade(&source.model), version: source.alternative_version_id(), group: self.editors.id };
         if self.editors.model("file", &target).is_none() {
             let document = match target.exists() {
                 true => self.read_document("file", &target),
@@ -750,12 +750,13 @@ impl Workbench {
         if language != PLAINTEXT && target_language == PLAINTEXT {
             self.set_model_language("file", &target, &language, cx);
         }
+        let target_model = Rc::downgrade(&self.editors.model("file", &target).expect("opened above").model);
         let mut saved = self.save_model_with("file".into(), target.clone(), SaveReason::Explicit, SaveOptions { force: true, ..options }, cx);
         if let Ok(Some(saved)) = saved.try_recv() {
             // The text of a Save As that still waits is gone from the target.
             self.text_files.save_as_targets.remove(&target);
             if saved {
-                self.show_saved_as(&source, &target, cx);
+                self.show_saved_as(&source, self.editors.id, &target, cx);
                 self.editors_changed(cx);
             }
             return saved_already(saved);
@@ -773,11 +774,15 @@ impl Workbench {
                     return false;
                 }
                 targets.remove(&target);
+                // Closed and opened again meanwhile, the target has the file's text, and that was written.
+                if !workbench.editors.model("file", &target).is_some_and(|editor| is_model(editor, &target_model)) {
+                    return false;
+                }
                 if saved {
-                    let shows_source = |group: &u32| workbench.editors.group_tabs(*group).0.iter().any(|editor| Rc::ptr_eq(&editor.model, &source.model));
+                    let shows_source = |group: &u32| workbench.editors.group_tabs(*group).0.iter().any(|editor| is_model(editor, &source.model));
                     let groups = workbench.groups_in_grid_order();
                     let group = std::iter::once(source.group).filter(|group| groups.contains(group)).chain(groups.iter().copied()).find(shows_source);
-                    workbench.with_group(group.unwrap_or(workbench.editors.id), |workbench| workbench.show_saved_as(&source, &target, cx));
+                    workbench.show_saved_as(&source, group.unwrap_or(workbench.editors.id), &target, cx);
                     workbench.editors_changed(cx);
                 }
                 saved
@@ -789,16 +794,18 @@ impl Workbench {
     }
 
     /// The end of `doSaveAsTextFile` and of editorService.ts `save`: the source reverts and the target takes its
-    /// editor's place in the active group, unless the source was edited or either was closed while the target was saved.
-    fn show_saved_as(&mut self, SavedSource { scheme, path, model, version, .. }: &SavedSource, target: &Path, cx: &mut Context<Self>) {
-        let is_source = |editor: &&OpenEditor| Rc::ptr_eq(&editor.model, model) && editor.alternative_version_id() == *version;
-        let Some(source) = self.editors.model(scheme, path).filter(is_source) else { return };
+    /// editor's place in `group`, unless the source was edited or either was closed while the target was saved.
+    fn show_saved_as(&mut self, SavedSource { scheme, path, model, version, .. }: &SavedSource, group: u32, target: &Path, cx: &mut Context<Self>) {
+        let is_source = |editor: &&OpenEditor| is_model(editor, model) && editor.alternative_version_id() == *version;
+        let tabs = self.editors.group_tabs(group).0;
         // `replace_editor_with_model` finds no target that only another group shows (#1726).
-        if !self.editors.editors.iter().chain(&self.editors.models).any(|editor| editor.document().is("file", target)) {
+        if !tabs.iter().chain(&self.editors.models).any(|editor| editor.document().is("file", target)) {
             return;
         }
+        let source_index = tabs.iter().position(|editor| editor.document().is(scheme, path));
+        let Some(source) = source_index.map(|index| &tabs[index]).or_else(|| self.editors.model(scheme, path)).filter(is_source) else { return };
         let (selections, scroll) = (source.selections.clone(), source.scroll);
-        let source_index = self.editors.editors.iter().position(|editor| editor.document().is(scheme, path));
+        // The host hears of the revert with the group that has the focus as the active one.
         match scheme.as_str() {
             "untitled" => {
                 self.revert_untitled(path, cx);
@@ -810,17 +817,18 @@ impl Workbench {
                 }
             }
         }
-        if let Some(source_index) = source_index {
+        let Some(source_index) = source_index else { return };
+        self.with_group(group, |workbench| {
             // `replaceEditors` with `inactive: !this.isActive(editor)`: another tab picked meanwhile stays in front.
-            let shown = self.editors.active().filter(|active| !active.document().is(scheme, path)).map(|active| active.model_id);
-            self.replace_editor_with_model(source_index, target);
-            let editor = self.editors.active_mut().expect("just shown");
+            let shown = workbench.editors.active().filter(|active| !active.document().is(scheme, path)).map(|active| active.model_id);
+            workbench.replace_editor_with_model(source_index, target);
+            let editor = workbench.editors.active_mut().expect("just shown");
             editor.set_selections(selections);
             editor.scroll = scroll;
-            if let Some(shown) = shown.and_then(|shown| self.editors.editors.iter().position(|editor| editor.model_id == shown)) {
-                self.editors.activate(shown);
+            if let Some(shown) = shown.and_then(|shown| workbench.editors.editors.iter().position(|editor| editor.model_id == shown)) {
+                workbench.editors.activate(shown);
             }
-        }
+        });
     }
 
     /// `replaceEditors`: the editor at `index` closes and `target`'s editor shows in its place, the one already open
@@ -1248,13 +1256,18 @@ pub(super) fn stat(path: &Path) -> Option<Stat> {
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
-/// The editor a Save As started from, as it was then.
+/// The editor a Save As started from, as it was then. The model is not kept: closing its last editor disposes it,
+/// which ties its undo history to its text (`EditorGroup::keep_or_dispose`).
 struct SavedSource {
     scheme: String,
     path: PathBuf,
-    model: SharedModel,
+    model: Weak<RefCell<TextModel>>,
     version: u32,
     group: u32,
+}
+
+fn is_model(editor: &OpenEditor, model: &Weak<RefCell<TextModel>>) -> bool {
+    std::ptr::eq(Rc::as_ptr(&editor.model), model.as_ptr())
 }
 
 fn unc_save_path(path: &Path) -> bool {
