@@ -682,6 +682,48 @@ fn a_waiting_save_as_closes_only_its_own_draft(cx: &mut TestAppContext) {
     assert!(active.into_iter().all(|group| group == first_group), "the host heard of no other active group: {models:?}");
 }
 
+/// editorService.ts `save`: a saved untitled editor is replaced in every group, a file's only in the group it was saved
+/// from, so a view of it in another group stays when that one closes meanwhile.
+#[gpui::test]
+fn save_as_replaces_an_untitled_editor_in_every_group_and_a_file_s_in_its_own(cx: &mut TestAppContext) {
+    let mut s = untitled("save-as-split", r#"{ "editor.formatOnSave": true }"#, cx);
+    s.workbench.update(s.cx, |workbench, _| workbench.language_features.register("$registerDocumentFormattingSupport", vec![json!(1), json!("*"), json!({ "value": "a.b" }), json!("B")]));
+    fn save_as(s: &mut Untitled, scheme: &str, source: &Path, target: &Path, meanwhile: &[&str]) {
+        let mut saved = s.workbench.update(s.cx, |workbench, cx| workbench.save_as_to(scheme.into(), source.to_path_buf(), target.to_path_buf(), super::SaveOptions::default(), cx));
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv(), Ok(None), "the formatter still runs");
+        for command in meanwhile {
+            s.run(command, vec![]);
+        }
+        for request in s.host.try_iter().filter(|message| message.method == "$provideDocumentFormattingEdits").collect::<Vec<_>>() {
+            let _ = request.reply.unwrap().send(Ok(json!([])));
+        }
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv(), Ok(Some(true)));
+    }
+    fn tabs(s: &mut Untitled) -> Vec<Vec<(PathBuf, String)>> {
+        s.read(|workbench| workbench.groups_in_grid_order().into_iter().map(|group| workbench.editors.group_tabs(group).0.iter().map(|tab| (tab.document().path.clone(), tab.document().lines.concat())).collect()).collect())
+    }
+    s.new_untitled_file(None);
+    let draft = s.read(|workbench| workbench.editors.active().unwrap().document().path.clone());
+    s.set_value(draft.to_str().unwrap(), "a=1");
+    s.run("workbench.action.splitEditor", vec![]);
+    let (first, second) = (s.dir.join("first.txt"), s.dir.join("second.txt"));
+    save_as(&mut s, "untitled", &draft, &first, &[]);
+    assert_eq!(tabs(&mut s), vec![vec![(first.clone(), "a=1".to_owned())]; 2]);
+    let models = s.read(|workbench| workbench.editors.all_editors().filter(|editor| editor.document().path == first).map(|editor| std::rc::Rc::as_ptr(&editor.model)).collect::<std::collections::HashSet<_>>());
+    assert_eq!(models.len(), 1, "both groups show one model");
+
+    // The second group's view of the file closes, another file keeps the group; the first group's view stays.
+    let other = s.dir.join("other.txt");
+    std::fs::write(&other, "other").unwrap();
+    s.open_file(&other);
+    s.run("workbench.action.previousEditorInGroup", vec![]);
+    save_as(&mut s, "file", &first, &second, &["workbench.action.closeActiveEditor"]);
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "a=1");
+    assert_eq!(tabs(&mut s), [vec![(first, "a=1".to_owned())], vec![(other, "other".to_owned())]]);
+}
+
 /// modelService.ts `_onWillDispose`: a file closed while its Save As waits is disposed as any other, so it does not
 /// undo its old edits in the text another program wrote before it opens again.
 #[gpui::test]

@@ -756,7 +756,7 @@ impl Workbench {
             // The text of a Save As that still waits is gone from the target.
             self.text_files.save_as_targets.remove(&target);
             if saved {
-                self.show_saved_as(&source, self.editors.id, &target, cx);
+                self.show_saved_as(&source, &target, cx);
                 self.editors_changed(cx);
             }
             return saved_already(saved);
@@ -779,10 +779,7 @@ impl Workbench {
                     return false;
                 }
                 if saved {
-                    let shows_source = |group: &u32| workbench.editors.group_tabs(*group).0.iter().any(|editor| is_model(editor, &source.model));
-                    let groups = workbench.groups_in_grid_order();
-                    let group = std::iter::once(source.group).filter(|group| groups.contains(group)).chain(groups.iter().copied()).find(shows_source);
-                    workbench.show_saved_as(&source, group.unwrap_or(workbench.editors.id), &target, cx);
+                    workbench.show_saved_as(&source, &target, cx);
                     workbench.editors_changed(cx);
                 }
                 saved
@@ -794,17 +791,23 @@ impl Workbench {
     }
 
     /// The end of `doSaveAsTextFile` and of editorService.ts `save`: the source reverts and the target takes its
-    /// editor's place in `group`, unless the source was edited or either was closed while the target was saved.
-    fn show_saved_as(&mut self, SavedSource { scheme, path, model, version, .. }: &SavedSource, group: u32, target: &Path, cx: &mut Context<Self>) {
-        let is_source = |editor: &&OpenEditor| is_model(editor, model) && editor.alternative_version_id() == *version;
-        let tabs = self.editors.group_tabs(group).0;
-        // `replace_editor_with_model` finds no target that only another group shows (#1726).
-        if !tabs.iter().chain(&self.editors.models).any(|editor| editor.document().is("file", target)) {
+    /// editor's place, unless the source was edited or closed while the target was saved. An untitled editor is replaced
+    /// in every group, another only in the group it was saved from.
+    fn show_saved_as(&mut self, SavedSource { scheme, path, model, version, group }: &SavedSource, target: &Path, cx: &mut Context<Self>) {
+        if !self.editors.all_editors().any(|editor| is_model(editor, model) && editor.alternative_version_id() == *version) {
             return;
         }
-        let source_index = tabs.iter().position(|editor| editor.document().is(scheme, path));
-        let Some(source) = source_index.map(|index| &tabs[index]).or_else(|| self.editors.model(scheme, path)).filter(is_source) else { return };
-        let (selections, scroll) = (source.selections.clone(), source.scroll);
+        let mut groups = self.groups_in_grid_order();
+        if scheme != "untitled" {
+            groups.retain(|id| id == group);
+        }
+        let tab_of = |id: u32| self.editors.group_tabs(id).0.iter().position(|editor| is_model(editor, model)).map(|index| (id, index));
+        let tabs: Vec<(u32, usize)> = groups.into_iter().filter_map(tab_of).collect();
+        // `viewState: editorPane?.getViewState()`: that of the editor it was saved from, in each group.
+        let view_state = tabs.iter().find(|(id, _)| id == group).or(tabs.first()).map(|&(id, index)| {
+            let editor = &self.editors.group_tabs(id).0[index];
+            (editor.selections.clone(), editor.scroll)
+        });
         // The host hears of the revert with the group that has the focus as the active one.
         match scheme.as_str() {
             "untitled" => {
@@ -817,18 +820,20 @@ impl Workbench {
                 }
             }
         }
-        let Some(source_index) = source_index else { return };
-        self.with_group(group, |workbench| {
-            // `replaceEditors` with `inactive: !this.isActive(editor)`: another tab picked meanwhile stays in front.
-            let shown = workbench.editors.active().filter(|active| !active.document().is(scheme, path)).map(|active| active.model_id);
-            workbench.replace_editor_with_model(source_index, target);
-            let editor = workbench.editors.active_mut().expect("just shown");
-            editor.set_selections(selections);
-            editor.scroll = scroll;
-            if let Some(shown) = shown.and_then(|shown| workbench.editors.editors.iter().position(|editor| editor.model_id == shown)) {
-                workbench.editors.activate(shown);
-            }
-        });
+        let Some((selections, scroll)) = view_state else { return };
+        for (group, index) in tabs {
+            self.with_group(group, |workbench| {
+                // `replaceEditors` with `inactive: !this.isActive(editor)`: another tab picked meanwhile stays in front.
+                let shown = workbench.editors.active().filter(|active| !active.document().is(scheme, path)).map(|active| active.model_id);
+                workbench.replace_editor_with_model(index, target);
+                let editor = workbench.editors.active_mut().expect("just shown");
+                editor.set_selections(selections.clone());
+                editor.scroll = scroll;
+                if let Some(shown) = shown.and_then(|shown| workbench.editors.editors.iter().position(|editor| editor.model_id == shown)) {
+                    workbench.editors.activate(shown);
+                }
+            });
+        }
     }
 
     /// `replaceEditors`: the editor at `index` closes and `target`'s editor shows in its place, the one already open
@@ -843,9 +848,18 @@ impl Workbench {
             }
             None => {
                 self.editors.activate(index);
-                let model = self.editors.models.iter().position(|model| model.document().is("file", target)).expect("opened by the save");
-                self.editors.show_model(model, false);
-                self.editors.close(index);
+                match self.editors.models.iter().position(|model| model.document().is("file", target)) {
+                    Some(model) => {
+                        self.editors.show_model(model, false);
+                        self.editors.close(index);
+                    }
+                    // Only another group shows it: one model for both.
+                    None => {
+                        let model = self.editors.model("file", target).expect("opened by the save").model.clone();
+                        self.editors.replace_model(index, model);
+                        self.editors.pin(index);
+                    }
+                }
             }
         }
     }
