@@ -241,7 +241,8 @@ impl Workbench {
                     let is_open = workbench.has_text_model(&scheme, &path) || casing.as_ref().and_then(|uri| uri_parts(uri).ok()).is_some_and(|(scheme, path)| workbench.has_text_model(scheme, &path));
                     // The file watcher skips a file without a model, so a file that changed is read again, as is one whose
                     // placeholder opened meanwhile in another casing.
-                    let changed = casing.is_some() || stat(&path) != read_stat;
+                    let disk_stat = stat(&path);
+                    let changed = casing.is_some() || disk_stat != read_stat;
                     if changed && !is_open && reads < MAX_READS {
                         if let Some(casing) = casing {
                             path = uri_parts(&casing).expect("an open file").1;
@@ -249,7 +250,9 @@ impl Workbench {
                         }
                         return None;
                     }
-                    let opened = if changed || is_open {
+                    let opened = if !is_open && disk_stat.is_some_and(|(_, size)| size > MAX_SIZE) {
+                        Err(too_large(&scheme, &path))
+                    } else if changed || is_open {
                         // A text model opened meanwhile is the answer whatever the read gave; a file that never rests is read here.
                         workbench.open_document_model(&uri, &options, &Value::Null, ignore_path_case, true, None, cx)
                     } else {

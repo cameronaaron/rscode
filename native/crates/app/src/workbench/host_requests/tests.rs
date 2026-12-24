@@ -1030,5 +1030,19 @@ fn a_file_changed_during_its_background_read_opens_as_it_is_then(cx: &mut TestAp
     };
     assert_eq!(opened, Ok(file_uri(&file)));
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &file).unwrap().document().lines[0].clone()), last);
+
+    // One that keeps growing past the limit on its size alone is not read at all: these zeros would seem binary.
+    let file = dir.join("growing.log");
+    std::fs::write(&file, &old).unwrap();
+    let args = vec![file_uri(&file), json!({}), Value::Null, json!(false)];
+    let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadDocuments", method: "$tryOpenDocument".into(), args }, window, cx));
+    let crate::commands::Outcome::Pending(mut answer) = outcome else { panic!("read in the background") };
+    let error = (1..1000).find_map(|step| {
+        std::fs::File::create(&file).unwrap().set_len(4 * 50 * 1024 * 1024 + step).unwrap();
+        cx.executor().tick();
+        answer.try_recv().unwrap()
+    });
+    let error = error.expect("it answers in the end").unwrap_err();
+    assert!(error.to_string().contains("Files above 50MB"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }
