@@ -726,7 +726,7 @@ impl Workbench {
         let Some(source) = self.editors.model(scheme, path) else { return saved_already(false) };
         let text = source.document().lines.join(source.document().eol);
         let (encoding, language, indentation, eol) = (source.document().encoding.clone(), source.document().language_id.clone(), source.document().indentation, source.document().eol);
-        let source = SavedSource { scheme: scheme.to_string(), path: path.to_path_buf(), model: Rc::downgrade(&source.model), version: source.alternative_version_id(), group: self.editors.id };
+        let source = SavedSource { scheme: scheme.to_string(), path: path.to_path_buf(), model: Rc::downgrade(&source.model), version: source.alternative_version_id(), group: self.editors.id, tab: self.editors.editors.iter().find(|editor| editor.document().is(scheme, path)).map(|editor| editor.model_id) };
         if self.editors.model("file", &target).is_none() {
             let document = match target.exists() {
                 true => self.read_document("file", &target),
@@ -793,16 +793,18 @@ impl Workbench {
     /// The end of `doSaveAsTextFile` and of editorService.ts `save`: the source reverts and the target takes its
     /// editor's place, unless the source was edited or closed while the target was saved. An untitled editor is replaced
     /// in every group, another only in the group it was saved from.
-    fn show_saved_as(&mut self, SavedSource { scheme, path, model, version, group }: &SavedSource, target: &Path, cx: &mut Context<Self>) {
+    fn show_saved_as(&mut self, SavedSource { scheme, path, model, version, group, tab }: &SavedSource, target: &Path, cx: &mut Context<Self>) {
         if !self.editors.all_editors().any(|editor| is_model(editor, model) && editor.alternative_version_id() == *version) {
             return;
         }
-        let mut groups = self.groups_in_grid_order();
-        if scheme != "untitled" {
-            groups.retain(|id| id == group);
+        let untitled = scheme == "untitled";
+        let is_source = |id: u32, editor: &OpenEditor| is_model(editor, model) && (untitled || (id == *group && Some(editor.model_id) == *tab));
+        let tab_of = |id: u32| self.editors.group_tabs(id).0.iter().position(|editor| is_source(id, editor)).map(|index| (id, index));
+        let tabs: Vec<(u32, usize)> = self.groups_in_grid_order().into_iter().filter_map(tab_of).collect();
+        // A file's tab that closed or moved to another group meanwhile is not replaced, so a view of it keeps the edits.
+        if !untitled && tabs.is_empty() {
+            return;
         }
-        let tab_of = |id: u32| self.editors.group_tabs(id).0.iter().position(|editor| is_model(editor, model)).map(|index| (id, index));
-        let tabs: Vec<(u32, usize)> = groups.into_iter().filter_map(tab_of).collect();
         // `viewState: editorPane?.getViewState()`: that of the editor it was saved from, in each group.
         let view_state = tabs.iter().find(|(id, _)| id == group).or(tabs.first()).map(|&(id, index)| {
             let editor = &self.editors.group_tabs(id).0[index];
@@ -1278,6 +1280,8 @@ struct SavedSource {
     model: Weak<RefCell<TextModel>>,
     version: u32,
     group: u32,
+    /// Its tab in `group`.
+    tab: Option<u32>,
 }
 
 fn is_model(editor: &OpenEditor, model: &Weak<RefCell<TextModel>>) -> bool {
