@@ -900,7 +900,7 @@ fn open_document_reads_a_large_file_in_the_background(cx: &mut TestAppContext) {
 }
 
 /// What happens to a file while it is read in the background: a text model opened meanwhile is the answer, in any
-/// casing and when the read fails; a file that changed is read again; a host that is gone opens nothing.
+/// casing and when the read fails; a host that is gone opens nothing.
 #[gpui::test]
 fn a_document_read_in_the_background_meets_the_workbench_as_it_is(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("background-meanwhile", cx);
@@ -939,16 +939,6 @@ fn a_document_read_in_the_background_meets_the_workbench_as_it_is(cx: &mut TestA
     assert!(answer.try_recv().unwrap().unwrap().is_err());
     assert_eq!(line(&stopped, cx), None);
 
-    let (changed, deleted) = (dir.join("changed.log"), dir.join("deleted.log"));
-    std::fs::write(&changed, "changed\n").unwrap();
-    let mut finish = |path: &Path| {
-        let read = Ok((Some((std::time::SystemTime::UNIX_EPOCH, 1)), "utf8".to_owned(), text.clone()));
-        workbench.update(cx, |workbench, cx| workbench.open_document_read(&file_uri(path), &json!({}), false, read, cx))
-    };
-    assert_eq!(finish(&changed), Ok(file_uri(&changed)));
-    assert!(finish(&deleted).unwrap_err().to_string().contains("Unable to read file"));
-    assert_eq!((line(&changed, cx), line(&deleted, cx)), (Some("changed".to_owned()), None));
-
     // The model goes when its reference expires, without another call of the host.
     workbench.update(cx, |workbench, _| workbench.host_model_release = None);
     let mut answer = ask(&stopped, cx);
@@ -956,5 +946,42 @@ fn a_document_read_in_the_background_meets_the_workbench_as_it_is(cx: &mut TestA
     cx.run_until_parked();
     assert_eq!(answer.try_recv().unwrap(), Some(Ok(file_uri(&stopped))));
     assert!(workbench.read_with(cx, |workbench, _| workbench.host_model_release.is_some()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A file replaced or deleted at any point of its background read answers as it is by then: with its new text in its
+/// new encoding, or with the error of a binary or missing file.
+#[gpui::test]
+fn a_file_changed_during_its_background_read_opens_as_it_is_then(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("background-changed", cx);
+    let old = "old\n".repeat(400_000);
+    let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain("new\n".repeat(300_000).encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    for (name, replacement, expected) in [("utf16", Some(utf16), Some("new")), ("binary", Some(vec![0; 2 * 1024 * 1024]), None), ("deleted", None, None)] {
+        let mut changed_during_read = 0;
+        for steps in 0.. {
+            let file = dir.join(format!("{name}-{steps}.log"));
+            std::fs::write(&file, &old).unwrap();
+            let args = vec![file_uri(&file), json!({}), Value::Null, json!(false)];
+            let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadDocuments", method: "$tryOpenDocument".into(), args }, window, cx));
+            let crate::commands::Outcome::Pending(mut answer) = outcome else { panic!("read in the background") };
+            for _ in 0..steps {
+                cx.executor().tick();
+            }
+            if answer.try_recv().unwrap().is_some() {
+                break;
+            }
+            changed_during_read += 1;
+            match &replacement {
+                Some(bytes) => std::fs::write(&file, bytes).unwrap(),
+                None => std::fs::remove_file(&file).unwrap(),
+            }
+            cx.run_until_parked();
+            let opened = answer.try_recv().unwrap().expect("answered");
+            assert_eq!(opened.is_ok(), expected.is_some(), "{name} after {steps} steps: {opened:?}");
+            let line = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &file).map(|model| model.document().lines[0].clone()));
+            assert_eq!(line.as_deref(), expected, "{name} after {steps} steps");
+        }
+        assert!(changed_during_read > 2, "{name}: {changed_during_read} points of the read");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

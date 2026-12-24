@@ -1084,7 +1084,7 @@ impl Workbench {
 
     /// `resolveFromFile` after a change on disk: a file with the stat the model last saw is not read again
     /// (`FILE_NOT_MODIFIED_SINCE`), else its text replaces the model's as `updateModel` does and the model is clean.
-    pub(super) fn reload_model(&mut self, scheme: &str, path: &Path, cx: &mut Context<Self>) {
+    fn reload_model(&mut self, scheme: &str, path: &Path, cx: &mut Context<Self>) {
         let Some(disk) = stat(path) else { return };
         let key = (scheme.to_string(), path.to_path_buf());
         if self.text_files.stats.get(&key) == Some(&disk) {
