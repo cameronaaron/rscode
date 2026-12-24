@@ -857,6 +857,17 @@ mod tests {
         assert!(!assistive_app_value(Some(&NSArray::<NSObject>::new())));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_accessibility_setter_takes_a_value_without_bool_value() {
+        use objc2_foundation::{NSObject, NSString};
+        let (application, value) = (NSObject::new(), NSObject::new());
+        let value = objc2::rc::Retained::as_ptr(&value).cast_mut().cast();
+        // SAFETY: the objects live through the call, and the setter sends `application` nothing for AXManualAccessibility.
+        unsafe { set_accessibility_value(&application, objc2::sel!(accessibilitySetValue:forAttribute:), value, &NSString::from_str("AXManualAccessibility")) };
+        assert!(!ASSISTIVE_APP_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
     fn lines(count: usize) -> Vec<String> {
         (0..count).map(|line| format!("line {line}")).collect()
     }
