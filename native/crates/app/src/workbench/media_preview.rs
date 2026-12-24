@@ -275,7 +275,7 @@ impl Workbench {
                 let read = workbench.update(cx, |workbench, _| workbench.host.read_file(media));
                 match read {
                     Ok(read) => match read.await {
-                        Ok(Ok(bytes)) => cx.background_executor().spawn(async move { std::fs::write(copy, bytes).map_err(|error| error.to_string()) }).await,
+                        Ok(Ok(bytes)) => cx.background_executor().spawn(async move { files::disk::write_over(&copy, &bytes).map_err(|error| error.to_string()) }).await,
                         Ok(Err(error)) => Err(error.to_string()),
                         Err(_) => Err("Canceled".to_owned()),
                     },
