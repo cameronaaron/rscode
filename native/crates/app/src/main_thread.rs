@@ -53,6 +53,8 @@ pub struct WorkbenchMainThread {
     /// Host calls the workbench made with `HostSync::call`, waiting for their answer, and whether a dropped receiver
     /// still has to cancel the request.
     pub waiting: Vec<PendingCall>,
+    /// The host's saves the workbench has not answered yet, by their `req`.
+    pub saves: Vec<(u32, Receiver<Result<Value, Value>>)>,
     pub content_providers: ContentProviders,
     pub extensions: WindowExtensions,
 }
@@ -127,7 +129,7 @@ impl MainThread for WorkbenchMainThread {
                 Err(error) => Err(serialized_error(&format!("cannot open {}. Detail: {error}", uri_text(&args[0])))),
             },
             ("$trySaveDocument", true) => self.save_through_provider(session, &args[0]),
-            ("$trySaveDocument", false) => self.ask_while_pumping(session, proxy, method, args),
+            ("$trySaveDocument", false) => return self.save(session, proxy, method, args),
             ("$tryOpenDocument", false) if self.has_content_provider(&args[0]) && self.ask("workbench", "hasModel", vec![args[0].clone()]) == Ok(json!(false)) => {
                 match self.provide_text_content(session, &args[0]) {
                     Ok(text) => {
@@ -143,10 +145,21 @@ impl MainThread for WorkbenchMainThread {
     }
 
     fn polls(&self) -> bool {
-        self.waiting.iter().any(|call| call.cancellable)
+        !self.saves.is_empty() || self.waiting.iter().any(|call| call.cancellable)
     }
 
     fn flush(&mut self, session: &mut Session) {
+        // Taken before the messages and sent after them: what the workbench queued before it answered goes first.
+        let mut saved = Vec::new();
+        self.saves.retain(|(req, answer)| {
+            let result = match answer.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => Err(serialized_error("Canceled")),
+            };
+            saved.push((*req, result));
+            false
+        });
         for message in self.messages.try_iter() {
             if let Some(work) = message.files {
                 work.run(&mut Providers { session: &mut *session });
@@ -201,6 +214,9 @@ impl MainThread for WorkbenchMainThread {
                 None => session.forget_result(req),
             }
         }
+        for (req, result) in saved {
+            session.reply(req, result);
+        }
         let mut still_waiting = Vec::new();
         for mut call in self.waiting.drain(..) {
             match session.take_result(call.req) {
@@ -233,27 +249,15 @@ impl WorkbenchMainThread {
         receiver.recv().unwrap_or_else(|_| Err(serialized_error("Canceled")))
     }
 
-    /// `ask` for an answer that waits on the workbench's dialogs and host calls (a save's dialogs and format on save):
-    /// the workbench's calls go out and their answers come in meanwhile, and the host's own requests are answered: a
-    /// formatter may need one, such as `$tryOpenDocument`, before it answers.
-    fn ask_while_pumping(&mut self, session: &mut Session, proxy: &'static str, method: &str, args: Vec<Value>) -> Result<Value, Value> {
-        let (reply, receiver) = channel();
-        let request = HostRequest { proxy, method: method.to_string(), args, reply };
-        if self.requests.unbounded_send(request).is_err() {
-            return Err(serialized_error("Canceled"));
+    /// `$trySaveDocument` is async upstream: the save waits on the workbench's dialogs and host calls (format on save),
+    /// which may need other requests of the host answered first. `flush` sends the answer.
+    fn save(&mut self, session: &mut Session, proxy: &'static str, method: &str, args: Vec<Value>) -> Option<Result<Reply, Value>> {
+        let (reply, answer) = channel();
+        if self.requests.unbounded_send(HostRequest { proxy, method: method.to_string(), args, reply }).is_err() {
+            return Some(Err(serialized_error("Canceled")));
         }
-        loop {
-            match receiver.try_recv() {
-                Ok(result) => return result,
-                Err(TryRecvError::Disconnected) => return Err(serialized_error("Canceled")),
-                Err(TryRecvError::Empty) => {}
-            }
-            self.flush(session);
-            if !matches!(session.pump(Duration::from_millis(20)), Ok(true)) {
-                return Err(serialized_error("Canceled"));
-            }
-            session.serve_waiting(self);
-        }
+        self.saves.push((session.defer_reply(), answer));
+        None
     }
 
     fn has_content_provider(&self, uri: &Value) -> bool {

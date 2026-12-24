@@ -360,8 +360,7 @@ pub fn serve_main_thread_requests(mut requests: UnboundedReceiver<HostRequest>, 
             let request = ForwardedRequest { req: 0, proxy, method, args };
             let result = match workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(request, window, cx)) {
                 Ok(Outcome::Ready(result)) => result,
-                // A save waits on its dialogs and formatter, which may need the answer to another request; the session sends
-                // it meanwhile (main_thread.rs `ask_while_pumping`).
+                // A save waits on its dialogs and formatter, which may need the answer to another request.
                 Ok(Outcome::Pending(pending)) => {
                     cx.background_executor()
                         .spawn(async move {
