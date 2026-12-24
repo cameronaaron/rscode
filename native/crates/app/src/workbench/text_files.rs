@@ -1214,7 +1214,8 @@ fn unc_save_path(path: &Path) -> bool {
 pub(super) fn read_up_to(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::with_capacity(file.metadata().map_or(0, |metadata| metadata.len().min(limit)) as usize);
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(file.metadata().map_or(0, |metadata| metadata.len().min(limit)) as usize)?;
     file.take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
 }

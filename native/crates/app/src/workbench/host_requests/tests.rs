@@ -1054,5 +1054,23 @@ fn a_file_changed_during_its_background_read_opens_as_it_is_then(cx: &mut TestAp
     assert!(error.to_string().contains("Files above 50MB"), "{error}");
     // The read has the limit too, for a file that grows after its size was checked.
     assert_eq!(crate::workbench::text_files::read_up_to(&file, 3).unwrap(), [0; 3]);
+    // A size no memory holds is an error, as of `std::fs::read`; not every file system has such files.
+    if std::fs::File::create(&file).unwrap().set_len(1 << 50).is_ok() {
+        assert_eq!(crate::workbench::text_files::read_up_to(&file, u64::MAX).unwrap_err().kind(), std::io::ErrorKind::OutOfMemory);
+    }
+
+    // One that keeps changing but was rejected by every read is not read on the main thread, which would keep its stat.
+    let file = dir.join("restless-binary.log");
+    std::fs::write(&file, &binary).unwrap();
+    let args = vec![file_uri(&file), json!({}), Value::Null, json!(false)];
+    let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadDocuments", method: "$tryOpenDocument".into(), args }, window, cx));
+    let crate::commands::Outcome::Pending(mut answer) = outcome else { panic!("read in the background") };
+    let opened = (1..1000).find_map(|step| {
+        std::fs::File::create(&file).unwrap().set_len(binary.len() as u64 + step).unwrap();
+        cx.executor().tick();
+        answer.try_recv().unwrap()
+    });
+    opened.expect("it answers in the end").unwrap_err();
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.text_files.stats.contains_key(&("file".to_string(), file.clone()))));
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -254,8 +254,9 @@ impl Workbench {
                     }
                     let opened = if !is_open && disk_stat.is_some_and(|(_, size)| size > MAX_SIZE) {
                         Err(too_large(&scheme, &path))
-                    } else if changed || is_open {
-                        // A text model opened meanwhile is the answer whatever the read gave; a file that never rests is read here.
+                    } else if is_open || changed && read.is_ok() {
+                        // A text model opened meanwhile is the answer whatever the read gave. A file that never rests is
+                        // read here, unless the last read rejected it.
                         workbench.open_document_model(casing.as_ref().unwrap_or(&uri), &options, &Value::Null, false, true, None, cx)
                     } else {
                         read.and_then(|(encoding, text)| {
