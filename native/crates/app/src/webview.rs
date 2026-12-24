@@ -546,6 +546,13 @@ pub fn mime_type(path: &Path) -> &'static str {
         "wmv" => "video/x-ms-wmv",
         "woff" => "application/font-woff",
         "woff2" => "font/woff2",
+        // Not in upstream's table: the audio and video types media_preview.rs adds.
+        "3gp" => "video/3gpp",
+        "aif" | "aiff" => "audio/aiff",
+        "caf" => "audio/x-caf",
+        "flac" => "audio/flac",
+        "m4a" | "m4b" => "audio/mp4",
+        "m4v" => "video/x-m4v",
         _ => "application/unknown",
     }
 }
