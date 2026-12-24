@@ -521,7 +521,7 @@ fn save_as_over_a_file_open_in_another_group(cx: &mut TestAppContext) {
     open(&workbench, &target, cx);
     crate::workbench::editor_groups::tests::move_active_editor_to_another_group(&workbench, cx);
     open(&workbench, &source, cx);
-    assert!(workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)));
+    assert_eq!(workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)).try_recv(), Ok(Some(true)));
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "one");
     type_text(&workbench, "new ", cx);
     let tabs = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().filter(|tab| tab.document().scheme == "file").map(|tab| (tab.document().path.clone(), tab.document().lines.concat(), tab.preview)).collect::<Vec<_>>());
