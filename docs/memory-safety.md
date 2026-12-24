@@ -41,6 +41,7 @@ Every file of `native/crates` that has `unsafe` code, with what it calls and the
 | `app/src/cli.rs` | Win32 console: attach, handles, screen buffer | NUL-terminated strings and local structs that live for the call. |
 | `app/src/clipboard.rs` | AppKit pasteboard name constants | The constants are set before `main`. |
 | `app/src/diagnostics.rs` | libc `getloadavg`, `getifaddrs`; `GlobalMemoryStatusEx`, `GetAdaptersAddresses` | Fixed-size buffers. The interface list is read before `freeifaddrs`, and a macOS link address only inside the `sa_len` bytes of its record; the adapter list lies in a buffer of the size the first call asked for, read while it lives. |
+| `app/src/diagnostics/tests.rs` | macOS link address records given to `link_mac` | Each record is a vector that states its own length in `sa_len` and lives through the call. |
 | `app/src/dialog.rs` | The `NSView` behind a GPUI window handle | The view lives as long as the window. |
 | `app/src/dialog/linux.rs` | GTK dialog destroy, an X display query | The dialog and the display are the port's own and are not used after. |
 | `app/src/dialog/windows.rs` | `TaskDialogIndirect` | Strings and the button array outlive the modal call. |
