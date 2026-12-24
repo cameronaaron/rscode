@@ -474,7 +474,7 @@ impl Session {
         result
     }
 
-    /// Answers a forwarded request; an error is a `SerializedError`.
+    /// Answers a forwarded or deferred request; an error is a `SerializedError`.
     pub fn reply(&mut self, req: u32, result: Result<Value, Value>) {
         let message = match result {
             Ok(Value::Null) => Message::ReplyOk { req, value: Reply::Empty },
@@ -764,46 +764,46 @@ impl Session {
         let handled = match self.main_thread.take() {
             Some(mut main_thread) => {
                 self.waiting.busy = true;
+                self.waiting.serving = Some(req);
                 let handled = main_thread.handle(self, proxy, &method, &args);
+                let deferred = self.waiting.serving.take().is_none();
                 main_thread.flush(self);
                 self.waiting.busy = false;
                 self.main_thread = Some(main_thread);
+                if deferred {
+                    return self.serve_next();
+                }
                 handled
             }
             None => None,
         };
-        self.answer(req, proxy, &method, &args, handled);
-        if let Some((req, rpc_id, method, args)) = self.waiting.requests.pop_front() {
-            self.serve(req, rpc_id, method, args);
-        }
-    }
-
-    /// Serves the requests that wait for `main_thread` while it waits itself, for an answer that may need theirs.
-    pub fn serve_waiting(&mut self, main_thread: &mut dyn MainThread) {
-        while let Some((req, rpc_id, method, args)) = self.waiting.requests.pop_front() {
-            let proxy = proxy_name(rpc_id);
-            let handled = main_thread.handle(self, proxy, &method, &args);
-            main_thread.flush(self);
-            self.answer(req, proxy, &method, &args, handled);
-        }
-    }
-
-    /// Replies with the workbench handler's answer, or the session's own when it left the request to it.
-    fn answer(&mut self, req: u32, proxy: &'static str, method: &str, args: &[Arg], handled: Option<Result<Reply, Value>>) {
         let message = match handled {
             Some(Ok(value)) => Message::ReplyOk { req, value },
             Some(Err(error)) => Message::ReplyErr { req, error: Some(error) },
             None if proxy == "MainThreadLocalization" => {
                 let values: Vec<Value> = args.iter().map(|arg| if let Arg::Json(value) = arg { value.clone() } else { Value::Null }).collect();
-                match crate::language_packs::serve_localization(method, &values) {
+                match crate::language_packs::serve_localization(&method, &values) {
                     Ok(Value::Null) => Message::ReplyOk { req, value: Reply::Empty },
                     Ok(value) => Message::ReplyOk { req, value: Reply::Json(value) },
                     Err(error) => Message::ReplyErr { req, error: Some(error) },
                 }
             }
-            None => Message::ReplyOk { req, value: self.handle_host_request(proxy, method, args) },
+            None => Message::ReplyOk { req, value: self.handle_host_request(proxy, &method, &args) },
         };
         self.host.send(rpc::encode(&message));
+        self.serve_next();
+    }
+
+    fn serve_next(&mut self) {
+        if let Some((req, rpc_id, method, args)) = self.waiting.requests.pop_front() {
+            self.serve(req, rpc_id, method, args);
+        }
+    }
+
+    /// For a workbench handler whose answer takes long: it sends the answer with `reply` and the `req` this returns, and
+    /// the host's other requests are served meanwhile.
+    pub fn defer_reply(&mut self) -> u32 {
+        self.waiting.serving.take().expect("the handler answers a request")
     }
 
     /// How long the session's own loop waits for its host: until a message or a `Waker` comes, or 20 ms while host
@@ -824,9 +824,7 @@ impl Session {
             self.waiting.busy = false;
             self.main_thread = Some(main_thread);
         }
-        if let Some((req, rpc_id, method, args)) = self.waiting.requests.pop_front() {
-            self.serve(req, rpc_id, method, args);
-        }
+        self.serve_next();
     }
 
     /// Host console, errors and logger lines go to stderr, the port's log.

@@ -24,7 +24,7 @@ pub enum Path {
 pub type PathOf = fn(proxy: &str, method: &str) -> Option<Path>;
 
 pub trait MainThread: Send {
-    /// Answers a host request, or `None` to leave it to the session. `Err` is a `SerializedError`.
+    /// Answers a host request, or `None` to leave it to the session or after `Session::defer_reply`. `Err` is a `SerializedError`.
     /// The handler may call the host through `session` while it works (a file system provider read).
     fn handle(&mut self, session: &mut Session, proxy: &'static str, method: &str, args: &[Arg]) -> Option<Result<Reply, Value>>;
 
@@ -42,6 +42,8 @@ pub trait MainThread: Send {
 #[derive(Default)]
 pub(crate) struct Waiting {
     pub busy: bool,
+    /// The request the handler answers now, taken when it answers later (`Session::defer_reply`).
+    pub serving: Option<u32>,
     pub requests: VecDeque<(u32, u8, String, Vec<Arg>)>,
 }
 
