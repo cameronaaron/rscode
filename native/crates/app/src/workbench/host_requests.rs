@@ -245,20 +245,21 @@ impl Workbench {
                     // placeholder opened meanwhile in another casing.
                     let disk_stat = stat(&path);
                     let changed = casing.is_some() || disk_stat != read_stat;
+                    if let Some(casing) = casing {
+                        path = uri_parts(&casing).expect("an open file").1;
+                        uri = casing;
+                    }
                     if changed && !is_open && reads < MAX_READS {
-                        if let Some(casing) = casing {
-                            path = uri_parts(&casing).expect("an open file").1;
-                            uri = casing;
-                        }
                         return None;
                     }
                     let opened = if !is_open && disk_stat.is_some_and(|(_, size)| size > MAX_SIZE) {
                         Err(too_large(&scheme, &path))
-                    } else if is_open || changed && read.is_ok() {
-                        // A text model opened meanwhile is the answer whatever the read gave. A file that never rests is
-                        // read here, unless the last read rejected it.
-                        workbench.open_document_model(casing.as_ref().unwrap_or(&uri), &options, &Value::Null, false, true, None, cx)
+                    } else if is_open {
+                        // A text model opened meanwhile is the answer whatever the read gave.
+                        workbench.open_document_model(&uri, &options, &Value::Null, false, true, None, cx)
                     } else {
+                        // A file that never rests opens as it was at the last read. It keeps the stat from before that read,
+                        // so a save finds the file changed.
                         read.and_then(|(encoding, text)| {
                             let document = TextDocument::from_text(&scheme, &path, &text, encoding, None, &workbench.languages, &workbench.settings.lock().unwrap());
                             workbench.open_document_model(&uri, &options, &Value::Null, false, true, Some((read_stat, document)), cx)

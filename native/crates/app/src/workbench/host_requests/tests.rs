@@ -1020,7 +1020,8 @@ fn a_file_changed_during_its_background_read_opens_as_it_is_then(cx: &mut TestAp
         assert!(changed_during_read > 1, "{name}: {changed_during_read} points of the read");
     }
 
-    // It changes at every point: after a few reads it opens as it is, not as an older read did.
+    // It changes at every point: after a few reads it opens as the last one found it, not read again on the main thread.
+    // Its stat is from before that read, so a save is a conflict.
     let file = dir.join("restless.log");
     std::fs::write(&file, &old).unwrap();
     let args = vec![file_uri(&file), json!({}), Value::Null, json!(false)];
@@ -1037,7 +1038,9 @@ fn a_file_changed_during_its_background_read_opens_as_it_is_then(cx: &mut TestAp
         cx.executor().tick();
     };
     assert_eq!(opened, Ok(file_uri(&file)));
-    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &file).unwrap().document().lines[0].clone()), last);
+    let (line, read_stat) = workbench.read_with(cx, |workbench, _| (workbench.editors.model("file", &file).unwrap().document().lines[0].clone(), workbench.text_files.stats[&("file".to_string(), file.clone())]));
+    assert!(line.starts_with('+') && line.len() < last.len(), "{} of {}", line.len(), last.len());
+    assert_ne!(Some(read_stat), crate::workbench::text_files::stat(&file));
 
     // One that keeps growing past the limit on its size alone is not read at all: these zeros would seem binary.
     let file = dir.join("growing.log");
