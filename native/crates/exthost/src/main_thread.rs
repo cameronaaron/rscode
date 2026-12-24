@@ -2,7 +2,7 @@
 //! clipboard), while `Session` keeps the ones it can answer alone.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -38,29 +38,36 @@ pub trait MainThread: Send {
         false
     }
 
-    /// Its deferred answers, which go out while a handler or `flush` itself waits for the host: a file system or content
-    /// provider may await one.
-    fn outbox(&self) -> Option<SharedOutbox> {
+    /// Takes over while a handler or `flush` itself waits for the host.
+    fn while_waiting(&self) -> Option<Arc<dyn WhileWaiting>> {
         None
     }
 }
 
-pub type SharedOutbox = Arc<Mutex<dyn Outbox>>;
+/// Upstream's main thread is async: while it awaits the host it goes on answering it. A file system or content provider
+/// may await such an answer before it gives its own.
+pub trait WhileWaiting: Send + Sync {
+    /// Whether the request itself has to wait for the host, with no limit. It is served after the handler that waits now:
+    /// nested in it, it would hold that handler's answer back.
+    fn waits_its_turn(&self, session: &Session, proxy: &str, method: &str, args: &[Arg]) -> bool;
 
-pub trait Outbox: Send {
-    /// Sends the answers that are ready, after what the workbench queued before them. Never waits for the host. Returns
-    /// whether answers are still to come.
-    fn send_answers(&mut self, session: &mut Session) -> bool;
+    /// `MainThread::handle` of a request that arrives meanwhile.
+    fn handle(&self, session: &mut Session, proxy: &'static str, method: &str, args: &[Arg]) -> Option<Result<Reply, Value>>;
+
+    /// Sends what the workbench queued for the host and the answers that are ready. Never waits for the host. Returns
+    /// whether to look again without a wake, as `MainThread::polls`.
+    fn send(&self, session: &mut Session) -> bool;
 }
 
-/// Host requests that arrived while the main thread handler was calling the host; served once it returns.
+/// What goes on while the main thread handler is calling the host.
 #[derive(Default)]
 pub(crate) struct Waiting {
     pub busy: bool,
-    /// The outbox of the handler that is busy.
-    pub outbox: Option<SharedOutbox>,
+    /// Of the handler that is busy.
+    pub meanwhile: Option<Arc<dyn WhileWaiting>>,
     /// The request the handler answers now, taken when it answers later (`Session::defer_reply`).
     pub serving: Option<u32>,
+    /// Requests that wait their turn, served once the handler returns.
     pub requests: VecDeque<(u32, u8, String, Vec<Arg>)>,
 }
 

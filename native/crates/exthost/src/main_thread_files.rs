@@ -177,6 +177,16 @@ fn files(session: &mut Session) -> &mut MainThreadFiles {
     session.files.as_mut().expect("main_thread_files::serve runs only with files")
 }
 
+/// Whether an extension serves the scheme's files: a read of one waits for the host.
+pub fn host_serves(session: &Session, scheme: &str) -> bool {
+    scheme == DEBUG_MEMORY_SCHEME || session.files.as_ref().is_some_and(|main_thread| main_thread.providers.contains_key(scheme))
+}
+
+/// Whether `capabilities` of the scheme can wait for an extension that is to serve it.
+pub fn host_activates(session: &Session, scheme: &str) -> bool {
+    !host_serves(session, scheme) && session.files.as_ref().is_some_and(|main_thread| main_thread.activation_schemes.contains(scheme))
+}
+
 fn call(session: &mut Session, method: &str, args: &[Arg]) -> Result<Reply, FileError> {
     let json = |index: usize| match args.get(index) {
         Some(Arg::Json(value)) => value.clone(),

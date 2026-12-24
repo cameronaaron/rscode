@@ -9,8 +9,8 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use exthost::extension_management::WindowExtensions;
-use exthost::main_thread::{MainThread, Outbox, Path, SharedOutbox, serialized_error};
-use exthost::main_thread_files::{Providers, resource};
+use exthost::main_thread::{MainThread, Path, WhileWaiting, serialized_error};
+use exthost::main_thread_files::{Providers, host_activates, host_serves, resource};
 use exthost::rpc::{Arg, Reply};
 use exthost::session::{CallResult, ForwardedRequest, Session, URL_PROTOCOL};
 use files::FileSystem;
@@ -49,14 +49,32 @@ pub struct PendingCall {
 }
 
 pub struct WorkbenchMainThread {
-    pub requests: UnboundedSender<HostRequest>,
-    pub outbox: Arc<Mutex<WorkbenchOutbox>>,
-    pub content_providers: ContentProviders,
-    pub extensions: WindowExtensions,
+    pub host_requests: Arc<HostRequests>,
+    extensions: WindowExtensions,
 }
 
-impl MainThread for WorkbenchMainThread {
-    fn handle(&mut self, session: &mut Session, proxy: &'static str, method: &str, args: &[Arg]) -> Option<Result<Reply, Value>> {
+/// Answers the host's requests, also those that arrive while an answer waits for the host.
+pub struct HostRequests {
+    requests: UnboundedSender<HostRequest>,
+    pub outbox: Mutex<WorkbenchOutbox>,
+    content_providers: Mutex<ContentProviders>,
+}
+
+impl WhileWaiting for HostRequests {
+    fn waits_its_turn(&self, session: &Session, proxy: &str, method: &str, args: &[Arg]) -> bool {
+        let Some(Arg::Json(uri)) = args.first() else { return false };
+        let scheme = uri["scheme"].as_str().unwrap_or_default();
+        match (proxy, method) {
+            ("MainThreadDocuments", "$tryOpenDocument") => {
+                host_serves(session, scheme) || host_activates(session, scheme) || self.has_content_provider(uri) && self.ask("workbench", "hasModel", vec![uri.clone()]) == Ok(json!(false))
+            }
+            ("MainThreadDocuments", "$trySaveDocument") => host_serves(session, scheme) || host_activates(session, scheme),
+            ("MainThreadWindow", "$asExternalUri") => host_activates(session, scheme),
+            _ => false,
+        }
+    }
+
+    fn handle(&self, session: &mut Session, proxy: &'static str, method: &str, args: &[Arg]) -> Option<Result<Reply, Value>> {
         let mut args: Vec<Value> = args
             .iter()
             .map(|arg| match arg {
@@ -71,11 +89,11 @@ impl MainThread for WorkbenchMainThread {
         }
         match (proxy, method) {
             ("MainThreadDocumentContentProviders", "$registerTextContentProvider") => {
-                self.content_providers.register(args[0].clone(), args[1].as_str().unwrap_or_default().to_string());
+                self.content_providers.lock().unwrap().register(args[0].clone(), args[1].as_str().unwrap_or_default().to_string());
                 return Some(Ok(Reply::Empty));
             }
             ("MainThreadDocumentContentProviders", "$unregisterTextContentProvider") => {
-                self.content_providers.unregister(&args[0]);
+                self.content_providers.lock().unwrap().unregister(&args[0]);
                 return Some(Ok(Reply::Empty));
             }
             ("MainThreadWindow", "$asExternalUri") => return Some(as_external_uri(session, &args[0])),
@@ -140,18 +158,27 @@ impl MainThread for WorkbenchMainThread {
         Some(result.map(|value| if value.is_null() { Reply::Empty } else { Reply::Json(value) }))
     }
 
-    fn polls(&self) -> bool {
-        let outbox = self.outbox.lock().unwrap();
-        !outbox.saves.is_empty() || outbox.waiting.iter().any(|call| call.cancellable)
+    fn send(&self, session: &mut Session) -> bool {
+        self.outbox.lock().unwrap().send_past_work(session)
+    }
+}
+
+impl MainThread for WorkbenchMainThread {
+    fn handle(&mut self, session: &mut Session, proxy: &'static str, method: &str, args: &[Arg]) -> Option<Result<Reply, Value>> {
+        self.host_requests.handle(session, proxy, method, args)
     }
 
-    fn outbox(&self) -> Option<SharedOutbox> {
-        Some(self.outbox.clone())
+    fn polls(&self) -> bool {
+        self.host_requests.outbox.lock().unwrap().polls()
+    }
+
+    fn while_waiting(&self) -> Option<Arc<dyn WhileWaiting>> {
+        Some(self.host_requests.clone())
     }
 
     fn flush(&mut self, session: &mut Session) {
-        // Unlocked while a message's work waits for the host, so that `send_answers` runs meanwhile.
-        while let Some(message) = { let mut outbox = self.outbox.lock().unwrap(); outbox.send_up_to_work(session) } {
+        // Unlocked while a message's work waits for the host, so that `send_past_work` runs meanwhile.
+        while let Some(message) = { let mut outbox = self.host_requests.outbox.lock().unwrap(); outbox.send_up_to_work(session) } {
             if let Some(work) = message.files {
                 work.run(&mut Providers { session: &mut *session });
             } else if let Some((job, reply)) = message.extensions {
@@ -160,11 +187,11 @@ impl MainThread for WorkbenchMainThread {
                 session.host.terminate();
             } else {
                 assert_eq!(message.method, "resolveTextContent");
-                let content = self.resolve_text_content(session, &message.args[0]);
+                let content = self.host_requests.resolve_text_content(session, &message.args[0]);
                 drop(message.reply.expect("resolveTextContent waits for its answer").send(content));
             }
         }
-        self.outbox.lock().unwrap().take_results(session);
+        self.host_requests.outbox.lock().unwrap().take_results(session);
     }
 }
 
@@ -174,7 +201,7 @@ pub struct WorkbenchOutbox {
     /// Where the host's forwarded requests go too, so an activation's result stays behind the `$registerCommand` calls
     /// the host made before it.
     pub events: UnboundedSender<HostEvent>,
-    /// Messages `send_answers` left for `flush`: their work runs on the session thread, one after the other.
+    /// Messages `send_past_work` left for `flush`: their work runs on the session thread, one after the other.
     work: VecDeque<HostMessage>,
     /// Host calls the workbench made with `HostSync::call`, waiting for their answer, and whether a dropped receiver
     /// still has to cancel the request.
@@ -185,13 +212,18 @@ pub struct WorkbenchOutbox {
     answered: Vec<(u32, Result<Value, Value>)>,
 }
 
-impl Outbox for WorkbenchOutbox {
-    /// Upstream sends the host's messages while a file operation or a content provider is awaited. The port does so only
-    /// while a save is not answered, since the provider may await it, and the save a formatter's result.
-    fn send_answers(&mut self, session: &mut Session) -> bool {
-        if self.saves.is_empty() && self.answered.is_empty() {
-            return false;
-        }
+impl WorkbenchOutbox {
+    pub fn new(messages: Receiver<HostMessage>, events: UnboundedSender<HostEvent>) -> Mutex<Self> {
+        Mutex::new(Self { messages, events, work: VecDeque::new(), waiting: Vec::new(), saves: Vec::new(), answered: Vec::new() })
+    }
+
+    fn polls(&self) -> bool {
+        !self.saves.is_empty() || self.waiting.iter().any(|call| call.cancellable)
+    }
+
+    /// Sends the messages and the answers while the session thread waits for the host, as upstream does while it awaits a
+    /// file operation or a content provider. The provider may await an answer, and the answer a message's result.
+    fn send_past_work(&mut self, session: &mut Session) -> bool {
         self.take_answers();
         while let Ok(message) = self.messages.try_recv() {
             match runs_here(&message) {
@@ -201,18 +233,7 @@ impl Outbox for WorkbenchOutbox {
         }
         self.reply_answered(session);
         self.take_results(session);
-        !self.saves.is_empty()
-    }
-}
-
-/// Work of the session thread that may wait for the host, not a message to it.
-fn runs_here(message: &HostMessage) -> bool {
-    message.files.is_some() || message.extensions.is_some() || message.proxy == "workbench" && message.method != "setWorkspaceFolders"
-}
-
-impl WorkbenchOutbox {
-    pub fn new(messages: Receiver<HostMessage>, events: UnboundedSender<HostEvent>) -> Arc<Mutex<Self>> {
-        Arc::new(Mutex::new(Self { messages, events, work: VecDeque::new(), waiting: Vec::new(), saves: Vec::new(), answered: Vec::new() }))
+        self.polls()
     }
 
     /// Before the messages are taken: what the workbench queued before it answered goes first.
@@ -308,7 +329,18 @@ impl WorkbenchOutbox {
     }
 }
 
+/// Work of the session thread that may wait for the host, not a message to it.
+fn runs_here(message: &HostMessage) -> bool {
+    message.files.is_some() || message.extensions.is_some() || message.proxy == "workbench" && message.method != "setWorkspaceFolders"
+}
+
 impl WorkbenchMainThread {
+    pub fn new(requests: UnboundedSender<HostRequest>, outbox: Mutex<WorkbenchOutbox>, extensions: WindowExtensions) -> Self {
+        Self { host_requests: Arc::new(HostRequests { requests, outbox, content_providers: Default::default() }), extensions }
+    }
+}
+
+impl HostRequests {
     /// Runs one request on the GPUI thread and waits for its answer.
     fn ask(&self, proxy: &'static str, method: &str, args: Vec<Value>) -> Result<Value, Value> {
         let (reply, receiver) = channel();
@@ -322,7 +354,7 @@ impl WorkbenchMainThread {
 
     /// `$trySaveDocument` is async upstream: the save waits on the workbench's dialogs and host calls (format on save),
     /// which may need other requests of the host answered first. `flush` sends the answer.
-    fn save(&mut self, session: &mut Session, proxy: &'static str, method: &str, args: Vec<Value>) -> Option<Result<Reply, Value>> {
+    fn save(&self, session: &mut Session, proxy: &'static str, method: &str, args: Vec<Value>) -> Option<Result<Reply, Value>> {
         let (reply, answer) = channel();
         if self.requests.unbounded_send(HostRequest { proxy, method: method.to_string(), args, reply }).is_err() {
             return Some(Err(serialized_error("Canceled")));
@@ -332,13 +364,14 @@ impl WorkbenchMainThread {
     }
 
     fn has_content_provider(&self, uri: &Value) -> bool {
-        self.content_providers.has(uri["scheme"].as_str().unwrap_or_default())
+        self.content_providers.lock().unwrap().has(uri["scheme"].as_str().unwrap_or_default())
     }
 
     /// `ResourceModelCollection.ensureResolvedTextModelContent`: the first provider of the scheme that gives a string;
     /// a provider that fails fails the open.
     fn provide_text_content(&self, session: &mut Session, uri: &Value) -> Result<String, String> {
-        for handle in self.content_providers.handles(uri["scheme"].as_str().unwrap_or_default()) {
+        let handles = self.content_providers.lock().unwrap().handles(uri["scheme"].as_str().unwrap_or_default());
+        for handle in handles {
             let args = vec![Arg::Json(handle), Arg::Json(uri.clone())];
             match session.request("ExtHostDocumentContentProviders", "$provideTextDocumentContent", args, None) {
                 Ok(CallResult::Ok(Reply::Json(Value::String(text)))) => return Ok(text),

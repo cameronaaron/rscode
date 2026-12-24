@@ -47,6 +47,8 @@ A method of a proxy `route` claims whole and that has no arm answers `Unknown me
 
 **Trap:** on path 2 the session thread blocks until the main thread answers (`app/src/main_thread.rs::ask`). A handler there must be short and must not wait for an answer from the host: the thread that reads the host is the one that waits. A save is the one exception. It runs format on save and dialogs, so `app/src/main_thread.rs::save` defers the reply (`exthost/src/session.rs::defer_reply`) and the session goes on until the main thread answers.
 
+A handler that needs a provider first (`$tryOpenDocument` of a content or file system provider's document, a save through one) waits for the host on the session thread, and the provider may await the workbench before it answers. So `exthost/src/main_thread.rs::WhileWaiting` answers the requests that arrive meanwhile, and the workbench's messages, results and answers go out. Two things keep their turn: a request that has to wait for a provider itself, and the queued work of the session thread (file operations, extension installs).
+
 ## Calls the port makes
 
 `app/src/host_sync.rs::HostSync` is the workbench's only door to the host.

@@ -82,7 +82,7 @@ impl Workbench {
         let (main_thread_sender, main_thread_requests) = unbounded::<HostRequest>();
         let user = self.extensions_viewlet.user.as_ref().expect("the user extensions are set at startup").clone_for_profile();
         let extensions = WindowExtensions { builtins: self.extensions_viewlet.builtins.clone(), user, running: self.extensions.clone(), proposed_api: self.proposed_api.clone() };
-        let main_thread = WorkbenchMainThread { requests: main_thread_sender, outbox: WorkbenchOutbox::new(messages, request_sender), content_providers: Default::default(), extensions };
+        let main_thread = WorkbenchMainThread::new(main_thread_sender, WorkbenchOutbox::new(messages, request_sender), extensions);
         let window_state = WindowState {
             launch,
             app_root: self.app_root.clone(),
@@ -248,7 +248,7 @@ fn run_extension_host(
             MainThreadSecretState::in_memory()
         }),
     });
-    let workbench_requests = main_thread.outbox.lock().unwrap().events.clone();
+    let workbench_requests = main_thread.host_requests.outbox.lock().unwrap().events.clone();
     session.forward(main_thread_commands::path, move |request| {
         let _ = workbench_requests.unbounded_send(HostEvent::Request(request));
     }, workbench_replies);
