@@ -514,6 +514,12 @@ impl Workbench {
                 self.leave_locked_group(scheme, path);
             }
         }
+        // A placeholder that is open already, in any group, becomes the file's text too.
+        let is_placeholder = |editor: &OpenEditor| matches!(editor.document().open_error, Some(OpenError::Binary(_) | OpenError::TooLarge(_))) && !editor.is_dirty();
+        if !placeholder && self.editors.all_editors().any(|editor| editor.document().is(scheme, path) && is_placeholder(editor)) {
+            let document = self.read_document(scheme, path).map_err(|error| serialized_error(&format!("Unable to read file '{}' ({error})", path.display())))?;
+            self.editors.resolve_placeholder(document);
+        }
         let pinned = options["pinned"] == json!(true);
         if let Some(index) = self.editors.editors.iter().position(|editor| editor.document().matches_tab_resource(scheme, path)) {
             self.editors.activate(index);

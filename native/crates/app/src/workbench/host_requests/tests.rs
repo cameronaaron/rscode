@@ -731,6 +731,18 @@ fn workbench_open_shows_the_placeholder_of_a_binary_file(cx: &mut TestAppContext
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.open_link(link, Default::default(), window, cx)));
     assert_eq!(active(cx), placeholder("link.mov"));
 
+    // A file over `workbench.editorLargeFileConfirmation` (textFileEditor.ts `ensureLimits`).
+    let large = dir.join("large.txt");
+    std::fs::write(&large, vec![b'a'; 1024 * 1024 + 1]).unwrap();
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    std::fs::write(dir.join("User/settings.json"), r#"{ "workbench.editorLargeFileConfirmation": 1 }"#).unwrap();
+    workbench.update(cx, |workbench, _| {
+        let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+        workbench.settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+    });
+    open(&workbench, vec![file_uri(&large)], cx).unwrap();
+    assert_eq!(active(cx), ("large.txt".to_owned(), Some(crate::editor::OpenError::TooLarge(1024 * 1024 + 1)), String::new()));
+
     // A file that does not read is still an error for the caller.
     assert!(open(&workbench, vec![file_uri(&dir.join("gone.mov"))], cx).unwrap_err().to_string().contains("Unable to read file"));
     std::fs::remove_dir_all(dir).unwrap();
