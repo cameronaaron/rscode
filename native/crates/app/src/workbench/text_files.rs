@@ -229,6 +229,13 @@ impl Workbench {
         Ok(TextDocument::from_bytes(scheme, path, &bytes, None, &self.languages, &self.settings.lock().unwrap()))
     }
 
+    /// `read_document`, or None when the file seems binary.
+    pub(super) fn read_text_document(&mut self, scheme: &str, path: &Path) -> std::io::Result<Option<TextDocument>> {
+        let bytes = self.read_bytes(scheme, path)?;
+        let is_text = !encoding::detect(&bytes).seems_binary;
+        Ok(is_text.then(|| TextDocument::from_bytes(scheme, path, &bytes, None, &self.languages, &self.settings.lock().unwrap())))
+    }
+
     /// The file's bytes, with its stat kept for the save conflict check: a file resolved without a tab needs it too.
     pub(super) fn read_bytes(&mut self, scheme: &str, path: &Path) -> std::io::Result<Vec<u8>> {
         files::unc::check_unc_access(path)?;

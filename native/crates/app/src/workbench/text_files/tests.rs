@@ -448,6 +448,42 @@ fn a_workspace_edit_of_a_placeholder_is_rejected(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The limit of `workbench.editorLargeFileConfirmation` is the editor's: a workspace edit reads the file over it, in
+/// every group that shows the page. One that is binary is rejected, before another file opens.
+#[gpui::test]
+fn a_workspace_edit_of_a_too_large_file_edits_its_text(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("edit-large", r#"{ "workbench.editorLargeFileConfirmation": 0.001 }"#, cx);
+    let (large, binary, other) = (dir.join("large.txt"), dir.join("large.bin"), dir.join("other.txt"));
+    let text = "line\n".repeat(1000);
+    std::fs::write(&large, &text).unwrap();
+    std::fs::write(&binary, [b'a', 0, 0, 0].repeat(1000)).unwrap();
+    std::fs::write(&other, "one").unwrap();
+    open(&workbench, &binary, cx);
+    open(&workbench, &large, cx);
+    run(&workbench, "workbench.action.splitEditorRight", Vec::new(), cx);
+    let range = json!({ "startLineNumber": 2, "startColumn": 1, "endLineNumber": 2, "endColumn": 1 });
+    let edit = |path: &Path| json!({ "resource": { "scheme": "file", "path": path.to_string_lossy() }, "textEdit": { "range": range, "text": "new " } });
+    let apply = |edits: serde_json::Value, cx: &mut VisualTestContext| {
+        let applied = workbench.update(cx, |workbench, cx| workbench.apply_workspace_text_edits(&edits, &json!([]), files::operations::new_undo_group(), None, cx));
+        cx.run_until_parked();
+        applied
+    };
+    assert!(apply(json!([edit(&other), edit(&large), edit(&binary)]), cx).is_err());
+    let open_errors = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.all_editors().filter(|editor| editor.document().open_error.is_some()).count());
+    assert_eq!(open_errors(cx), 3, "nothing changed");
+    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &other).is_none()));
+
+    apply(json!([edit(&large)]), cx).unwrap();
+    let edited = text.replacen("\nline", "\nnew line", 1);
+    assert_eq!(active_text(&workbench, cx), (edited.clone(), true));
+    assert_eq!(open_errors(cx), 1, "only the binary file's page is left");
+    run(&workbench, "workbench.action.files.save", Vec::new(), cx);
+    assert_eq!(std::fs::read_to_string(&large).unwrap(), edited);
+    run(&workbench, "undo", Vec::new(), cx);
+    assert_eq!(active_text(&workbench, cx), (text, true));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// One group shows the target's placeholder, the other its text after Open Anyway, edited since. That text is the
 /// file's model: another encoding does not read over it, and `doSaveAsTextFile` takes it, so its edits undo.
 #[gpui::test]

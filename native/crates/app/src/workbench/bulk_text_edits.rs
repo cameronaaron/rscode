@@ -12,7 +12,7 @@ use super::Workbench;
 use super::format::more_minimal_edits;
 use super::host_requests::{range, snippet_edits, uri_parts};
 use crate::editor::edit_stack::{ModelResource, MultiModelEditStackElement, SingleModelEditStackElement, UndoElement};
-use crate::editor::{EditReason, Position, SharedModel, TextDocument, expand_snippet, uri_string};
+use crate::editor::{EditReason, OpenError, Position, SharedModel, TextDocument, expand_snippet, uri_string};
 use crate::local_history;
 
 impl Workbench {
@@ -48,22 +48,28 @@ impl Workbench {
                 None => resources.push((scheme, path, vec![edit])),
             }
         }
-        // An editor placeholder's empty document is not the file's text. Checked before anything opens.
-        // shortcut: a too large file is rejected too, upgrade by reading it in the background without the editor's limit.
+        // An editor placeholder's empty document is not the file's text. The limit of a too large one is the editor's, not
+        // the text model's: its text takes the place of the placeholder. Nothing opens before every file is read.
+        let mut read = Vec::new();
         for (scheme, path, _) in &resources {
-            if self.editors.model(scheme, path).is_some_and(|model| model.document().open_error.is_some()) {
-                return Err(serialized_error(&format!("Unable to resolve text model content for resource {}", uri_string(scheme, path))));
+            let rejected = || serialized_error(&format!("Unable to resolve text model content for resource {}", uri_string(scheme, path)));
+            match self.editors.model(scheme, path).map(|model| model.document().open_error.clone()) {
+                Some(None) => {}
+                Some(Some(OpenError::TooLarge(_))) if crate::editor::on_disk(scheme) => {
+                    let document = self.read_text_document(scheme, path).map_err(|error| read_error(path, &error))?;
+                    read.push((document.ok_or_else(rejected)?, true));
+                }
+                Some(Some(_)) => return Err(rejected()),
+                None => read.push((self.resolve_document(scheme, path, provider_files)?, false)),
             }
         }
-        let mut opened = false;
-        for (scheme, path, _) in &resources {
-            if self.editors.model(scheme, path).is_none() {
-                let document = self.resolve_document(scheme, path, provider_files)?;
-                self.editors.open_model(document);
-                opened = true;
+        if !read.is_empty() {
+            for (document, placeholder) in read {
+                match placeholder {
+                    true => self.editors.resolve_placeholder(document),
+                    false => _ = self.editors.open_model(document),
+                }
             }
-        }
-        if opened {
             self.editors_changed(cx);
         }
         for (scheme, path, group) in &resources {
@@ -177,7 +183,7 @@ impl Workbench {
     /// `ITextModelService.createModelReference`: a file from disk, or what the session read from an extension's provider.
     pub(super) fn resolve_document(&mut self, scheme: &str, path: &Path, provider_files: &Value) -> Result<TextDocument, Value> {
         if crate::editor::on_disk(scheme) {
-            return self.read_document(scheme, path).map_err(|error| serialized_error(&format!("Unable to read file '{}' ({error})", path.display())));
+            return self.read_document(scheme, path).map_err(|error| read_error(path, &error));
         }
         let settings = self.settings.lock().unwrap();
         if scheme == "untitled" {
@@ -349,6 +355,10 @@ impl Workbench {
         }
         true
     }
+}
+
+fn read_error(path: &Path, error: &std::io::Error) -> Value {
+    serialized_error(&format!("Unable to read file '{}' ({error})", path.display()))
 }
 
 pub(super) fn document_end(lines: &[String]) -> Position {
