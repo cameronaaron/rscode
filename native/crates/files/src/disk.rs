@@ -160,20 +160,34 @@ fn validate_move_copy(from: &Path, to: &Path, copy: bool, overwrite: bool) -> Re
 /// and the file it points to stays. A target that is the source, under this name or another one (a link, another case),
 /// stays as it is.
 pub fn copy_over(source: &Path, target: &Path) -> std::io::Result<()> {
-    for path in [source, target] {
-        crate::unc::check_unc_access(path).map_err(|error| std::io::Error::new(error.kind(), crate::unc::provider_message(&error)))?;
-    }
+    check_access(source)?;
+    check_access(target)?;
     // A target that does not open is another file, or none.
     if same_file::is_same_file(source, target).unwrap_or(false) {
         return Ok(());
     }
     // The source has to open before the target goes.
     std::fs::File::open(source)?;
-    match std::fs::remove_file(target) {
-        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
+    delete_target(target)?;
     std::fs::copy(source, target).map(drop)
+}
+
+/// `copy_over` of another provider's file, by its bytes.
+pub fn write_over(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    check_access(target)?;
+    delete_target(target)?;
+    std::fs::write(target, bytes)
+}
+
+fn check_access(path: &Path) -> std::io::Result<()> {
+    crate::unc::check_unc_access(path).map_err(|error| std::io::Error::new(error.kind(), crate::unc::provider_message(&error)))
+}
+
+fn delete_target(target: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(target) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// pfs.ts `copy` with `preserveSymlinks`: links are recreated, not followed.
@@ -432,6 +446,11 @@ mod tests {
             copy_over(&source, &link).unwrap();
             assert!(!link.is_symlink(), "{}", points_to.display());
             assert_eq!(std::fs::read(&link).unwrap(), b"image");
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(points_to, &link).unwrap();
+            write_over(&link, b"bytes").unwrap();
+            assert!(!link.is_symlink(), "{}", points_to.display());
+            assert_eq!(std::fs::read(&link).unwrap(), b"bytes");
         }
         assert_eq!(std::fs::read(&linked).unwrap(), b"linked");
         assert!(!dir.join("missing.png").exists());
@@ -448,7 +467,7 @@ mod tests {
         std::fs::write(&file, "image").unwrap();
         let unc = Path::new(r"\\server\share\a.png");
         crate::unc::restrict_unc_access_on_this_thread(Some(&[]));
-        let errors = [copy_over(&file, unc), copy_over(unc, &file)].map(|copied| copied.unwrap_err());
+        let errors = [copy_over(&file, unc), copy_over(unc, &file), write_over(unc, b"image")].map(|copied| copied.unwrap_err());
         crate::unc::restrict_unc_access_on_this_thread(None);
         for error in errors {
             assert_eq!(error.kind(), ErrorKind::PermissionDenied);
