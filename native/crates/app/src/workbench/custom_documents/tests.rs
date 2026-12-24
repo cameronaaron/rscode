@@ -951,3 +951,24 @@ fn open_uri_waits_for_a_custom_text_editor_in_the_modal_group(cx: &mut TestAppCo
     });
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `saveCustomEditorAs` of a read-only document copies its file: `fileService.copy` does nothing when the target is the
+/// file itself, which the save dialog suggests.
+#[gpui::test]
+fn save_as_of_a_read_only_document_onto_its_file_keeps_it(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    let (file, copy) = (dir.join("folder/a.bin"), dir.join("folder/b.bin"));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.open_with_resolver(&resource(&dir), Some(VIEW_TYPE), json!({ "pinned": true }), window, cx)));
+    cx.run_until_parked();
+    answer(next(&receiver, "$createCustomDocument"), json!({ "editable": false }), cx);
+    answer(next(&receiver, "$resolveCustomEditor"), Value::Null, cx);
+    for target in [&file, &copy] {
+        run(&workbench, "workbench.action.files.saveAs", cx);
+        cx.simulate_new_path_selection(|_| Some(target.clone()));
+        cx.run_until_parked();
+        assert_eq!((std::fs::read(&file).unwrap(), std::fs::read(target).unwrap()), (b"a".to_vec(), b"a".to_vec()), "{}", target.display());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

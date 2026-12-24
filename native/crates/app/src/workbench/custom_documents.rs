@@ -252,7 +252,7 @@ impl Workbench {
                     }
                 }
                 // A read-only document's file is copied over.
-                false => std::fs::copy(&source, &target).is_ok(),
+                false => cx.background_executor().spawn(async move { files::disk::copy_over(&source, &target) }).await.is_ok(),
             };
             let _ = workbench.update(cx, |workbench, cx| {
                 if saved && let Some(index) = workbench.custom_document_index(&resource, &view_type) {
