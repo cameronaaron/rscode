@@ -253,12 +253,6 @@ impl Workbench {
         if files::unc::check_unc_access(path).is_err() {
             return empty(OpenError::Failed);
         }
-        // A placeholder keeps the stat too, for a Save As over it. The text another group has keeps its own.
-        if self.editors.model(scheme, path).is_none_or(|model| model.document().open_error.is_some())
-            && let Some(stat) = stat(path)
-        {
-            self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
-        }
         if let Ok(metadata) = std::fs::metadata(path)
             && !unlimited
             && metadata.len() as f64 > limit_mb * 1024. * 1024.
@@ -532,22 +526,6 @@ impl Workbench {
         }
     }
 
-    /// `show_save_error` for a Save As over an editor placeholder, without the actions: they save or revert the target's
-    /// model, and a placeholder has none. After a conflict the next Save As replaces the file.
-    fn show_placeholder_save_error(&mut self, target: &Path, error: SaveError) {
-        let name = target.file_name().unwrap_or(target.as_os_str()).to_string_lossy();
-        let generic = |reason: &str| crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#genericSaveError", "Failed to save '{0}': {1}", &[&name, &reason]);
-        let message = match error {
-            SaveError::ModifiedSince => {
-                self.text_files.stats.remove(&("file".to_string(), target.to_path_buf()));
-                crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#staleSaveError", "Failed to save '{0}': The content of the file is newer. Please compare your version with the file contents or overwrite the content of the file with your changes.", &[&name])
-            }
-            SaveError::WriteLocked { .. } | SaveError::PermissionDenied => generic(&std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string()),
-            SaveError::Other(reason) => generic(&reason),
-        };
-        self.notify_error(message);
-    }
-
     /// `onFileSavedOrReverted`: the model's save error message closes.
     fn close_save_error(&mut self, uri: &str, cx: &mut Context<Self>) {
         let Some(key) = self.text_files.save_errors.remove(uri) else { return };
@@ -775,21 +753,19 @@ impl Workbench {
             }
             self.editors_changed(cx);
         } else if self.editors.all_editors().any(|editor| editor.document().is("file", &target) && editor.document().open_error.is_some()) {
-            // `doSaveAsTextFile` takes the text model another group has, else deletes the binary or too large target and
-            // resolves it again as an empty text file. Here the text is written over that target before its placeholder
-            // goes, so a write that fails leaves both as they were.
+            // `doSaveAsTextFile` takes the text model another group has.
+            // shortcut: a binary or too large target open as a placeholder is refused, upgrade by replacing it so that a
+            // failed save keeps its bytes (upstream deletes it first).
             if !self.editors.resolve_placeholder_from_open("file", &target) {
-                let bytes = self.editors.model(scheme, path).expect("found above").saved_bytes();
-                let written = self.write_text_file("file", &target, &language, &bytes, &options);
-                let resolved = written.and_then(|()| self.read_document("file", &target).map_err(|error| SaveError::Other(error.to_string())));
-                match resolved {
-                    Ok(document) => self.editors.resolve_placeholder(document),
-                    Err(error) => {
-                        self.show_placeholder_save_error(&target, error);
-                        cx.notify();
-                        return false;
-                    }
+                if target.exists() {
+                    let error = self.editors.model("file", &target).and_then(|model| model.document().open_error.clone()).expect("a placeholder");
+                    let name = target.file_name().unwrap_or(target.as_os_str()).to_string_lossy();
+                    self.notify_error(crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#genericSaveError", "Failed to save '{0}': {1}", &[&name, &super::editor_placeholder::label(&error)]));
+                    cx.notify();
+                    return false;
                 }
+                let document = TextDocument::from_text("file", &target, "", encoding.clone(), None, &self.languages, &self.settings.lock().unwrap());
+                self.editors.resolve_placeholder(document);
             }
             self.editors_changed(cx);
         }
