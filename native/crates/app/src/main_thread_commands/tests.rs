@@ -79,3 +79,21 @@ fn an_unknown_method_of_a_routed_proxy_answers_an_error(cx: &mut TestAppContext)
     let answer = workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadStatusBar", "$bar", &[], window, cx));
     assert_eq!(answer, Err(exthost::main_thread::serialized_error("Unknown method $bar on actor MainThreadStatusBar")));
 }
+
+/// The session opens a document without its provider when `hasModel` says it is open, so the question itself releases no
+/// document whose reference has expired. The next open does.
+#[gpui::test]
+fn asking_for_a_model_does_not_release_it(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let (sender, _receiver) = std::sync::mpsc::channel();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(sender), cx));
+    let ask = |proxy, method: &str, args: &[Value], cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request(proxy, method, args, window, cx).unwrap());
+    let open = |path: &str, cx: &mut VisualTestContext| ask("MainThreadDocuments", "$tryOpenDocument", &[crate::editor::uri_value("virtual", Path::new(path)), json!({}), json!("text"), json!(false)], cx);
+    open("/a.txt", cx);
+    workbench.update(cx, |workbench, _| workbench.editors.model_mut("virtual", Path::new("/a.txt")).unwrap().text_model_mut().host_reference = None);
+    let has_model = |cx: &mut VisualTestContext| ask("workbench", "hasModel", &[crate::editor::uri_value("virtual", Path::new("/a.txt"))], cx);
+    assert_eq!((has_model(cx), has_model(cx)), (json!(true), json!(true)));
+    open("/b.txt", cx);
+    assert_eq!(has_model(cx), json!(false));
+}
