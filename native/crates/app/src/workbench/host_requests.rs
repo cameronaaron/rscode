@@ -2,6 +2,7 @@
 //! mainThreadEditor.ts. `main_thread_commands.rs::route` names them; they arrive through `main_thread.rs`.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Instant;
 
 use config::configuration::Overrides;
@@ -470,20 +471,28 @@ impl Workbench {
             Some(model) if !model.is_dirty() => return Ok(json!(true)),
             Some(_) => self.run_save_participants(scheme, path, SaveReason::Explicit, super::text_input::SavePhase::All, cx),
         }
-        Ok(json!(self.editors.model(scheme, path).expect("participants keep the model").saved_bytes()))
+        let model = self.editors.model(scheme, path).expect("participants keep the model");
+        self.text_files.provider_saves.insert((scheme.to_string(), path.to_path_buf()), (Rc::downgrade(&model.model), model.alternative_version_id()));
+        Ok(json!(model.saved_bytes()))
     }
 
-    /// Second half: the provider wrote the bytes, so the model is clean.
+    /// Second half, textFileEditorModel.ts `handleSaveSuccess`: the provider wrote the bytes, so the model is clean unless
+    /// it changed meanwhile.
     pub(crate) fn provider_saved(&mut self, uri: &Value, cx: &mut Context<Self>) -> HostResult {
         let (scheme, ref path) = uri_parts(uri)?;
+        let written = self.text_files.provider_saves.remove(&(scheme.to_string(), path.to_path_buf()));
         let Some(model) = self.editors.model_mut(scheme, path) else { return Ok(json!(false)) };
-        model.mark_saved();
+        // A model opened again meanwhile is not the one that was written.
+        let Some((_, version)) = written.filter(|(written, _)| written.ptr_eq(&Rc::downgrade(&model.model))) else { return Ok(json!(true)) };
+        let was_dirty = model.is_dirty();
+        model.mark_saved_at(version);
+        let became_clean = was_dirty && !model.is_dirty();
         // The next save compares with the version the provider wrote.
         if let Some(stat) = on_disk(scheme).then(|| super::text_files::stat(path)).flatten() {
             self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
         }
         let model = self.editors.model(scheme, path).expect("just saved");
-        self.host.send_saved(&self.editors, model, true);
+        self.host.send_saved(&self.editors, model, became_clean);
         cx.notify();
         Ok(json!(true))
     }

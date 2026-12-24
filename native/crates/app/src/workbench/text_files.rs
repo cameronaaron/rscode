@@ -103,6 +103,8 @@ pub(super) struct TextFiles {
     /// Latest `reload_provider_model` generation per `(scheme, path)`, so an older in-flight
     /// `resolveTextContent` reply cannot overwrite a newer reload or a reopened model.
     provider_reload_generations: HashMap<(String, PathBuf), u64>,
+    /// The model and the version whose bytes a provider is writing.
+    pub(super) provider_saves: HashMap<(String, PathBuf), (Weak<RefCell<TextModel>>, u32)>,
     next_provider_reload: u64,
     /// The model the group's code editor showed at the last editors change (`onDidChangeModel`).
     shown_model: Option<u32>,
