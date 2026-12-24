@@ -898,3 +898,63 @@ fn open_document_reads_a_large_file_in_the_background(cx: &mut TestAppContext) {
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &file).unwrap().document().lines[0].clone()), "unsaved line");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// What happens to a file while it is read in the background: a text model opened meanwhile is the answer, in any
+/// casing and when the read fails; a file that changed is read again; a host that is gone opens nothing.
+#[gpui::test]
+fn a_document_read_in_the_background_meets_the_workbench_as_it_is(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("background-meanwhile", cx);
+    let request = |path: &Path, ignore_path_case: bool, cx: &mut VisualTestContext| {
+        let args = vec![file_uri(path), json!({}), Value::Null, json!(ignore_path_case)];
+        workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadDocuments", method: "$tryOpenDocument".into(), args }, window, cx))
+    };
+    let ask = |path: &Path, cx: &mut VisualTestContext| match request(path, false, cx) {
+        crate::commands::Outcome::Pending(answer) => answer,
+        crate::commands::Outcome::Ready(answer) => panic!("read in the background: {answer:?}"),
+    };
+    let open_as_text = |path: &Path, cx: &mut VisualTestContext| {
+        workbench.update(cx, |workbench, cx| {
+            let document = workbench.read_file_editor_document("file", path, false, true);
+            workbench.editors.open(document, false);
+            workbench.editors_changed(cx);
+        })
+    };
+    let line = |path: &Path, cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.model("file", path).map(|model| model.document().lines[0].clone()));
+    let text = "line\n".repeat(300_000);
+
+    let binary = dir.join("data.bin");
+    std::fs::write(&binary, vec![0; 2 * 1024 * 1024]).unwrap();
+    let mut answer = ask(&binary, cx);
+    open_as_text(&binary, cx);
+    cx.run_until_parked();
+    assert_eq!(answer.try_recv().unwrap(), Some(Ok(file_uri(&binary))));
+    let other_casing = request(&dir.join("DATA.bin"), true, cx);
+    assert!(matches!(other_casing, crate::commands::Outcome::Ready(Ok(uri)) if uri == file_uri(&binary)));
+
+    let stopped = dir.join("stopped.log");
+    std::fs::write(&stopped, &text).unwrap();
+    let mut answer = ask(&stopped, cx);
+    workbench.update(cx, |workbench, _| workbench.extension_host_starts += 1);
+    cx.run_until_parked();
+    assert!(answer.try_recv().unwrap().unwrap().is_err());
+    assert_eq!(line(&stopped, cx), None);
+
+    let (changed, deleted) = (dir.join("changed.log"), dir.join("deleted.log"));
+    std::fs::write(&changed, "changed\n").unwrap();
+    let mut finish = |path: &Path| {
+        let read = Ok((Some((std::time::SystemTime::UNIX_EPOCH, 1)), "utf8".to_owned(), text.clone()));
+        workbench.update(cx, |workbench, cx| workbench.open_document_read(&file_uri(path), &json!({}), false, read, cx))
+    };
+    assert_eq!(finish(&changed), Ok(file_uri(&changed)));
+    assert!(finish(&deleted).unwrap_err().to_string().contains("Unable to read file"));
+    assert_eq!((line(&changed, cx), line(&deleted, cx)), (Some("changed".to_owned()), None));
+
+    // The model goes when its reference expires, without another call of the host.
+    workbench.update(cx, |workbench, _| workbench.host_model_release = None);
+    let mut answer = ask(&stopped, cx);
+    workbench.update(cx, |workbench, _| workbench.host_model_release = None);
+    cx.run_until_parked();
+    assert_eq!(answer.try_recv().unwrap(), Some(Ok(file_uri(&stopped))));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.host_model_release.is_some()));
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -43,6 +43,10 @@ fn shows_placeholder(editor: &OpenEditor) -> bool {
     matches!(editor.document().open_error, Some(OpenError::Binary(_) | OpenError::TooLarge(_))) && !editor.is_dirty()
 }
 
+fn canceled() -> Value {
+    serialized_error("Canceled")
+}
+
 fn too_large(scheme: &str, path: &Path) -> Value {
     serialized_error(&format!("cannot open {}. Detail: Files above 50MB cannot be synchronized with extensions.", uri_string(scheme, path)))
 }
@@ -178,6 +182,7 @@ impl Workbench {
     /// binary (textFileEditorModel.ts `acceptTextOnly`). The diff editors keep such a file open as text. A large file
     /// is read and decoded in the background, and one that is over the sync limit by its size alone is not read.
     pub(crate) fn try_open_text_document(&mut self, uri: Value, options: Value, provider_content: Value, ignore_path_case: bool, cx: &mut Context<Self>) -> Outcome {
+        let uri = if ignore_path_case { self.first_casing(&uri).unwrap_or(uri) } else { uri };
         let Some((scheme, path, size)) = self.large_file_to_read(&uri, &provider_content) else {
             return Outcome::Ready(self.open_document_model(&uri, &options, &provider_content, ignore_path_case, true, None, cx));
         };
@@ -185,10 +190,10 @@ impl Workbench {
         if size > 4 * MODEL_SYNC_LIMIT as u64 {
             return Outcome::Ready(Err(too_large(&scheme, &path)));
         }
+        let host = self.extension_host_starts;
         let (sender, receiver) = futures::channel::oneshot::channel();
         cx.spawn(async move |workbench, cx| {
-            let opened = async {
-                let canceled = |_| serialized_error("Canceled");
+            let read = async {
                 let (stat, bytes) = cx.background_executor().spawn({
                     let path = path.clone();
                     // As `read_bytes`: the stat from before the read.
@@ -200,33 +205,67 @@ impl Workbench {
                 }
                 let encoding = workbench
                     .update(cx, |workbench, _| TextDocument::encoding_of(&scheme, &path, &bytes, options["encoding"].as_str(), &workbench.languages, &workbench.settings.lock().unwrap()))
-                    .map_err(canceled)?;
+                    .map_err(|_| canceled())?;
                 let text = cx.background_executor().spawn({
                     let encoding = encoding.clone();
                     async move { Some(encoding::decode(&bytes, &encoding)).filter(|text| !too_large_for_syncing(text)) }
                 }).await;
-                let text = text.ok_or_else(|| too_large(&scheme, &path))?;
-                workbench
-                    .update(cx, |workbench, cx| {
-                        let document = TextDocument::from_text(&scheme, &path, &text, encoding, None, &workbench.languages, &workbench.settings.lock().unwrap());
-                        workbench.open_document_model(&uri, &options, &provider_content, ignore_path_case, true, Some((stat, document)), cx)
-                    })
-                    .map_err(canceled)?
+                Ok((stat, encoding, text.ok_or_else(|| too_large(&scheme, &path))?))
             }
             .await;
-            let _ = sender.send(opened);
+            let opened = workbench.update(cx, |workbench, cx| {
+                // The host that asked is gone, with the references it held.
+                if !workbench.is_current_host(host) {
+                    return Err(canceled());
+                }
+                let opened = workbench.open_document_read(&uri, &options, ignore_path_case, read, cx);
+                // `handle_host_request` did this before the model had its reference.
+                workbench.release_host_models(cx);
+                opened
+            });
+            let _ = sender.send(opened.unwrap_or_else(|_| Err(canceled())));
         })
         .detach();
         Outcome::Pending(receiver)
+    }
+
+    /// The end of `try_open_text_document` for a file `read` in the background: a text model opened meanwhile is the
+    /// answer whatever the read gave, and a file changed meanwhile is read again, as the file watcher skips a file
+    /// without a model.
+    fn open_document_read(&mut self, uri: &Value, options: &Value, ignore_path_case: bool, read: HostResult<(Option<Stat>, String, String)>, cx: &mut Context<Self>) -> HostResult {
+        let first_casing = if ignore_path_case { self.first_casing(uri) } else { None };
+        let uri = first_casing.as_ref().unwrap_or(uri);
+        let (scheme, ref path) = uri_parts(uri)?;
+        if self.has_text_model(scheme, path) {
+            return self.open_document_model(uri, options, &Value::Null, false, true, None, cx);
+        }
+        let (read_stat, encoding, text) = read?;
+        if stat(path).is_none() {
+            return Err(unreadable(scheme, path, std::io::ErrorKind::NotFound.into()));
+        }
+        let document = TextDocument::from_text(scheme, path, &text, encoding, None, &self.languages, &self.settings.lock().unwrap());
+        let opened = self.open_document_model(uri, options, &Value::Null, false, true, Some((read_stat, document)), cx)?;
+        self.reload_model(scheme, path, cx);
+        Ok(opened)
+    }
+
+    /// uriIdentityService.ts `asCanonicalUri` where the provider ignores path case: the casing opened first wins.
+    fn first_casing(&self, uri: &Value) -> Option<Value> {
+        let (scheme, path) = uri_parts(uri).ok()?;
+        let lowercase = path.to_string_lossy().to_lowercase();
+        self.editors.all_editors().map(|model| model.document()).find(|document| document.scheme == scheme && document.path != path && document.path.to_string_lossy().to_lowercase() == lowercase).map(|document| document.uri())
+    }
+
+    /// An open model, which is not read again, unlike the empty one of a placeholder.
+    fn has_text_model(&self, scheme: &str, path: &Path) -> bool {
+        self.editors.all_editors().any(|editor| editor.document().is(scheme, path) && !shows_placeholder(editor))
     }
 
     /// The file `open_document_model` would read for `uri`, with its size, when that takes long.
     fn large_file_to_read(&self, uri: &Value, provider_content: &Value) -> Option<(String, PathBuf, u64)> {
         const LARGE: u64 = 1024 * 1024;
         let (scheme, path) = uri_parts(uri).ok()?;
-        // An open model is not read again, except behind a placeholder.
-        let has_model = |editor: &OpenEditor| !shows_placeholder(editor);
-        if !on_disk(scheme) || !provider_content.is_null() || self.editors.all_editors().any(|editor| editor.document().is(scheme, &path) && has_model(editor)) {
+        if !on_disk(scheme) || !provider_content.is_null() || self.has_text_model(scheme, &path) {
             return None;
         }
         files::unc::check_unc_access(&path).ok()?;
@@ -251,18 +290,13 @@ impl Workbench {
 
     fn open_document_model(&mut self, uri: &Value, options: &Value, provider_content: &Value, ignore_path_case: bool, accept_text_only: bool, mut read: Option<ReadDocument>, cx: &mut Context<Self>) -> HostResult {
         let (scheme, ref path) = uri_parts(uri)?;
-        // uriIdentityService.ts `asCanonicalUri`: where the provider ignores path case, the casing opened first wins.
-        if ignore_path_case {
-            let lowercase = path.to_string_lossy().to_lowercase();
-            let first_casing = self.editors.all_editors().map(|model| model.document()).find(|document| document.scheme == scheme && document.path != *path && document.path.to_string_lossy().to_lowercase() == lowercase).map(|document| document.uri());
-            if let Some(uri) = first_casing {
-                return self.open_document_model(&uri, options, provider_content, false, accept_text_only, None, cx);
-            }
+        if ignore_path_case && let Some(uri) = self.first_casing(uri) {
+            return self.open_document_model(&uri, options, provider_content, false, accept_text_only, None, cx);
         }
         let requested = options["encoding"].as_str();
         // Open Anyway gives one group a text model of its own, and a workspace edit can reach a placeholder's: neither is replaced.
-        let is_open = |placeholder: bool| self.editors.all_editors().any(|editor| editor.document().is(scheme, path) && shows_placeholder(editor) == placeholder);
-        if accept_text_only && is_open(true) && !is_open(false) {
+        let is_placeholder = self.editors.all_editors().any(|editor| editor.document().is(scheme, path) && shows_placeholder(editor));
+        if accept_text_only && is_placeholder && !self.has_text_model(scheme, path) {
             // `files_changed` leaves a placeholder alone: the file may be text by now.
             let document = self.disk_document(scheme, path, requested, true, read.take())?;
             if document.too_large_for_syncing {
