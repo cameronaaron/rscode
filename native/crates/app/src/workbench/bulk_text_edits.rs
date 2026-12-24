@@ -12,7 +12,7 @@ use super::Workbench;
 use super::format::more_minimal_edits;
 use super::host_requests::{range, snippet_edits, uri_parts};
 use crate::editor::edit_stack::{ModelResource, MultiModelEditStackElement, SingleModelEditStackElement, UndoElement};
-use crate::editor::{EditReason, Position, SharedModel, TextDocument, expand_snippet, uri_string};
+use crate::editor::{EditReason, Position, SharedModel, TextDocument, expand_snippet, on_disk, uri_string};
 use crate::local_history;
 
 impl Workbench {
@@ -53,6 +53,15 @@ impl Workbench {
             if self.editors.model(scheme, path).is_none() {
                 let document = self.resolve_document(scheme, path, provider_files)?;
                 self.editors.open_model(document);
+                opened = true;
+            } else if on_disk(scheme) && self.editors.model(scheme, path).is_some_and(|model| model.document().open_error.is_some()) {
+                // An editor placeholder's empty document is not the file's text: the file resolves without the editor's
+                // size limit, and one that is binary or does not read rejects the edit.
+                let document = self.read_file_editor_document(scheme, path, true, false);
+                if document.open_error.is_some() {
+                    return Err(serialized_error(&format!("Unable to resolve text model content for resource {}", uri_string(scheme, path))));
+                }
+                self.editors.resolve_placeholder(document);
                 opened = true;
             }
         }
@@ -169,7 +178,7 @@ impl Workbench {
 
     /// `ITextModelService.createModelReference`: a file from disk, or what the session read from an extension's provider.
     pub(super) fn resolve_document(&mut self, scheme: &str, path: &Path, provider_files: &Value) -> Result<TextDocument, Value> {
-        if crate::editor::on_disk(scheme) {
+        if on_disk(scheme) {
             return self.read_document(scheme, path).map_err(|error| serialized_error(&format!("Unable to read file '{}' ({error})", path.display())));
         }
         let settings = self.settings.lock().unwrap();
