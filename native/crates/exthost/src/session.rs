@@ -619,6 +619,13 @@ impl Session {
             self.flush_main_thread();
             timeout = timeout.min(Duration::from_millis(20));
         }
+        if self.waiting.busy
+            && let Some(outbox) = self.waiting.outbox.clone()
+            && let Ok(mut outbox) = outbox.try_lock()
+            && outbox.send_answers(self)
+        {
+            timeout = timeout.min(Duration::from_millis(20));
+        }
         if let Some(forward) = &mut self.forward {
             let mut answered = std::mem::take(&mut forward.held);
             answered.extend(forward.replies.try_iter());
@@ -770,6 +777,7 @@ impl Session {
         let handled = match self.main_thread.take() {
             Some(mut main_thread) => {
                 self.waiting.busy = true;
+                self.waiting.outbox = main_thread.outbox();
                 self.waiting.serving = Some(req);
                 let handled = main_thread.handle(self, proxy, &method, &args);
                 let deferred = self.waiting.serving.take().is_none();
@@ -826,6 +834,7 @@ impl Session {
         }
         if let Some(mut main_thread) = self.main_thread.take() {
             self.waiting.busy = true;
+            self.waiting.outbox = main_thread.outbox();
             main_thread.flush(self);
             self.waiting.busy = false;
             self.main_thread = Some(main_thread);
@@ -1179,6 +1188,77 @@ mod tests {
             }
         });
         session.request("ExtHostExtensionService", "$startExtensionHost", Vec::new(), Some(Duration::from_secs(5))).expect("the save is answered");
+    }
+
+    /// A file system provider's `readFile` may await a save the workbench has answered meanwhile.
+    #[test]
+    fn a_deferred_answer_goes_out_while_a_handler_waits_for_the_host() {
+        use crate::main_thread::{Outbox, SharedOutbox};
+        #[derive(Default)]
+        struct Saves(Vec<u32>);
+        impl Outbox for Saves {
+            fn send_answers(&mut self, session: &mut Session) -> bool {
+                for req in self.0.drain(..) {
+                    session.reply(req, Ok(json!(true)));
+                }
+                false
+            }
+        }
+        #[derive(Default)]
+        struct ReadsForOpen(std::sync::Arc<std::sync::Mutex<Saves>>);
+        impl MainThread for ReadsForOpen {
+            fn handle(&mut self, session: &mut Session, _: &str, method: &str, _: &[Arg]) -> Option<Result<Reply, Value>> {
+                if method == "$trySaveDocument" {
+                    self.0.lock().unwrap().0.push(session.defer_reply());
+                    return None;
+                }
+                session.request("ExtHostFileSystem", "$readFile", Vec::new(), Some(Duration::from_secs(5))).expect("the provider heard of the save");
+                Some(Ok(Reply::Json(json!("opened"))))
+            }
+            fn flush(&mut self, _: &mut Session) {}
+            fn outbox(&self) -> Option<SharedOutbox> {
+                Some(self.0.clone())
+            }
+        }
+
+        let (host, mut peer) = ExtensionHost::silent(crate::Inbox::default());
+        let mut session = Session::new(host);
+        session.main_thread = Some(Box::new(ReadsForOpen::default()));
+        let mut send = {
+            let (mut peer, mut id) = (peer.try_clone().unwrap(), 0);
+            move |message| {
+                id += 1;
+                let mut bytes = Vec::new();
+                crate::frame::encode_frame(&crate::frame::Frame { kind: crate::frame::FrameType::Regular, id, ack: 0, data: rpc::encode(&message) }, &mut bytes);
+                std::io::Write::write_all(&mut peer, &bytes).unwrap();
+            }
+        };
+        for (req, method) in [(1, "$trySaveDocument"), (2, "$tryOpenDocument")] {
+            send(Message::Request { req, rpc_id: crate::proxy_id("MainThreadDocuments"), method: method.into(), args: Vec::new(), cancellable: false });
+        }
+        let provider = std::thread::spawn(move || {
+            let (mut reader, mut chunk, mut read_file) = (crate::frame::FrameReader::default(), vec![0; 64 * 1024], None);
+            loop {
+                while let Some(frame) = reader.next_frame().unwrap() {
+                    if frame.kind != crate::frame::FrameType::Regular {
+                        continue;
+                    }
+                    match rpc::decode(&frame.data) {
+                        Ok(Message::Request { req, .. }) => read_file = Some(req),
+                        Ok(Message::ReplyOk { req: 1, .. }) => send(Message::ReplyOk { req: read_file.expect("the read waits"), value: Reply::Empty }),
+                        Ok(Message::ReplyOk { req: 2, .. }) => return,
+                        _ => {}
+                    }
+                }
+                let read = std::io::Read::read(&mut peer, &mut chunk).unwrap();
+                assert!(read > 0, "the session ended");
+                reader.push(&chunk[..read]);
+            }
+        });
+        for _ in 0..2 {
+            session.pump(Duration::from_secs(5)).unwrap();
+        }
+        provider.join().unwrap();
     }
 
     // Issue 116: the reply to every model change the workbench sent stayed in `results`.

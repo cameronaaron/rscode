@@ -2,6 +2,7 @@
 //! clipboard), while `Session` keeps the ones it can answer alone.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
@@ -36,12 +37,28 @@ pub trait MainThread: Send {
     fn polls(&self) -> bool {
         false
     }
+
+    /// Its deferred answers, which go out while a handler or `flush` itself waits for the host: a file system or content
+    /// provider may await one.
+    fn outbox(&self) -> Option<SharedOutbox> {
+        None
+    }
+}
+
+pub type SharedOutbox = Arc<Mutex<dyn Outbox>>;
+
+pub trait Outbox: Send {
+    /// Sends the answers that are ready, after what the workbench queued before them. Never waits for the host. Returns
+    /// whether answers are still to come.
+    fn send_answers(&mut self, session: &mut Session) -> bool;
 }
 
 /// Host requests that arrived while the main thread handler was calling the host; served once it returns.
 #[derive(Default)]
 pub(crate) struct Waiting {
     pub busy: bool,
+    /// The outbox of the handler that is busy.
+    pub outbox: Option<SharedOutbox>,
     /// The request the handler answers now, taken when it answers later (`Session::defer_reply`).
     pub serving: Option<u32>,
     pub requests: VecDeque<(u32, u8, String, Vec<Arg>)>,

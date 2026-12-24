@@ -9,7 +9,7 @@ use exthost::session::Session;
 use exthost::{ExtensionHost, Inbox, proxy_id};
 use serde_json::json;
 
-use super::WorkbenchMainThread;
+use super::{WorkbenchMainThread, WorkbenchOutbox};
 
 /// mainThreadLanguageFeatures.ts `$resolvePasteFileData`: the bytes of the data transfer's file, read on the session
 /// thread once the workbench named the file.
@@ -23,7 +23,7 @@ fn resolve_paste_file_data_answers_the_files_bytes() {
     session.forward(crate::main_thread_commands::path, move |request| drop(forward.unbounded_send(request.method)), std::sync::mpsc::channel().1);
     let (requests, mut asked) = futures::channel::mpsc::unbounded();
     let extensions = WindowExtensions { builtins: Vec::new(), user: UserExtensions::new(std::env::temp_dir(), "1.148.0"), running: Vec::new(), proposed_api: ProposedApi::unbuilt() };
-    session.main_thread = Some(Box::new(WorkbenchMainThread { events: futures::channel::mpsc::unbounded().0, requests, messages: std::sync::mpsc::channel().1, waiting: Vec::new(), saves: Vec::new(), content_providers: Default::default(), extensions }));
+    session.main_thread = Some(Box::new(WorkbenchMainThread { events: futures::channel::mpsc::unbounded().0, requests, outbox: WorkbenchOutbox::new(std::sync::mpsc::channel().1), content_providers: Default::default(), extensions }));
 
     let args = vec![Arg::Json(json!(7)), Arg::Json(json!(1)), Arg::Json(json!("file-id"))];
     let request = Message::Request { req: 1, rpc_id: proxy_id("MainThreadLanguageFeatures"), method: "$resolvePasteFileData".into(), args, cancellable: false };
@@ -73,7 +73,7 @@ fn workspace_folders_sent_by_the_workbench_become_the_sessions_search_folders() 
     session.workspace = Some(exthost::main_thread_workspace::MainThreadWorkspace::new(Vec::new(), settings, std::path::Path::new("/app"), waker));
     let (sender, messages) = std::sync::mpsc::channel();
     let extensions = WindowExtensions { builtins: Vec::new(), user: UserExtensions::new(root.clone(), "1.148.0"), running: Vec::new(), proposed_api: ProposedApi::unbuilt() };
-    let mut main_thread = WorkbenchMainThread { events: futures::channel::mpsc::unbounded().0, requests: futures::channel::mpsc::unbounded().0, messages, waiting: Vec::new(), saves: Vec::new(), content_providers: Default::default(), extensions };
+    let mut main_thread = WorkbenchMainThread { events: futures::channel::mpsc::unbounded().0, requests: futures::channel::mpsc::unbounded().0, outbox: WorkbenchOutbox::new(messages), content_providers: Default::default(), extensions };
 
     crate::host_sync::HostSync::new(sender).send_workspace_data(&config::workspace::Workspace::folder(root.clone()));
     exthost::main_thread::MainThread::flush(&mut main_thread, &mut session);
@@ -95,7 +95,7 @@ fn command_activation_waits_for_the_forwarded_registration() {
     session.forward(crate::main_thread_commands::path, move |request| drop(forward.unbounded_send(HostEvent::Request(request))), std::sync::mpsc::channel().1);
     let (sender, messages) = std::sync::mpsc::channel();
     let extensions = WindowExtensions { builtins: Vec::new(), user: UserExtensions::new(std::env::temp_dir(), "1.151.0"), running: Vec::new(), proposed_api: ProposedApi::unbuilt() };
-    session.main_thread = Some(Box::new(WorkbenchMainThread { events, requests: unbounded().0, messages, waiting: Vec::new(), saves: Vec::new(), content_providers: Default::default(), extensions }));
+    session.main_thread = Some(Box::new(WorkbenchMainThread { events, requests: unbounded().0, outbox: WorkbenchOutbox::new(messages), content_providers: Default::default(), extensions }));
     let mut activation = HostSync::new(sender).call("ExtHostExtensionService", "$activateByEvent", vec![json!("onCommand:example.typescript.answer"), json!(0)]);
     session.flush_main_thread();
     let registration = Message::Request {
@@ -142,7 +142,7 @@ fn a_waiting_save_holds_back_no_other_request() {
     session.forward(crate::main_thread_commands::path, move |request| drop(answers.send((request.req, Ok(json!(request.method))))), replies);
     let (requests, mut asked) = futures::channel::mpsc::unbounded::<super::HostRequest>();
     let extensions = WindowExtensions { builtins: Vec::new(), user: UserExtensions::new(std::env::temp_dir(), "1.151.0"), running: Vec::new(), proposed_api: ProposedApi::unbuilt() };
-    session.main_thread = Some(Box::new(WorkbenchMainThread { events: futures::channel::mpsc::unbounded().0, requests, messages: std::sync::mpsc::channel().1, waiting: Vec::new(), saves: Vec::new(), content_providers: Default::default(), extensions }));
+    session.main_thread = Some(Box::new(WorkbenchMainThread { events: futures::channel::mpsc::unbounded().0, requests, outbox: WorkbenchOutbox::new(std::sync::mpsc::channel().1), content_providers: Default::default(), extensions }));
     let mut bytes = Vec::new();
     for (id, proxy, method, path) in [
         (1, "MainThreadDocuments", "$trySaveDocument", "/a.txt"),
@@ -238,4 +238,62 @@ fn a_waiting_save_holds_back_no_other_request() {
     assert_eq!(answered(1), [(7, json!("opened"))]);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     session.join().unwrap();
+}
+
+/// A content provider the workbench's queue waits for awaits a save that was answered before: the answer goes out
+/// meanwhile, after the messages queued before it.
+#[test]
+fn a_save_s_answer_goes_out_while_the_queue_waits_for_a_provider() {
+    let (host, mut peer) = ExtensionHost::silent(Inbox::default());
+    let mut session = Session::new(host);
+    let (to_session, messages) = std::sync::mpsc::channel();
+    let extensions = WindowExtensions { builtins: Vec::new(), user: UserExtensions::new(std::env::temp_dir(), "1.151.0"), running: Vec::new(), proposed_api: ProposedApi::unbuilt() };
+    let mut main_thread = WorkbenchMainThread { events: futures::channel::mpsc::unbounded().0, requests: futures::channel::mpsc::unbounded().0, outbox: WorkbenchOutbox::new(messages), content_providers: Default::default(), extensions };
+    main_thread.content_providers.register(json!(1), "virtual".into());
+    let (save, answer) = std::sync::mpsc::channel();
+    main_thread.outbox.lock().unwrap().saves.push((8, answer));
+    session.main_thread = Some(Box::new(main_thread));
+    let (reply, mut content) = futures::channel::oneshot::channel();
+    let message = |proxy, method, args, reply| crate::host_sync::HostMessage { proxy, method, args, reply, cancellable: false, files: None, extensions: None };
+    to_session.send(message("ExtHostDocuments", "$acceptModelSaved", Vec::new(), None)).unwrap();
+    to_session.send(message("workbench", "resolveTextContent", vec![json!({ "scheme": "virtual", "path": "/a.txt" })], Some(reply))).unwrap();
+    to_session.send(message("ExtHostDocuments", "$acceptDirtyStateChanged", Vec::new(), None)).unwrap();
+    save.send(Ok(json!(true))).unwrap();
+    std::thread::spawn(move || session.flush_main_thread());
+
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (mut reader, mut chunk, mut sent, mut provide) = (FrameReader::default(), vec![0; 64 * 1024], Vec::new(), None);
+    while sent.len() < 4 {
+        let Some(frame) = reader.next_frame().unwrap() else {
+            let read = peer.read(&mut chunk).unwrap_or_else(|error| panic!("after {sent:?}: {error}"));
+            reader.push(&chunk[..read]);
+            continue;
+        };
+        if frame.kind != FrameType::Regular {
+            continue;
+        }
+        match rpc::decode(&frame.data) {
+            Ok(Message::Request { req, method, .. }) => {
+                if method == "$provideTextDocumentContent" {
+                    provide = Some(req);
+                }
+                sent.push(method);
+            }
+            Ok(Message::ReplyOk { req, .. }) => sent.push(format!("answer {req}")),
+            _ => {}
+        }
+    }
+    assert_eq!(sent, ["$acceptModelSaved", "$provideTextDocumentContent", "$acceptDirtyStateChanged", "answer 8"]);
+    let mut bytes = Vec::new();
+    encode_frame(&Frame { kind: FrameType::Regular, id: 1, ack: 0, data: rpc::encode(&Message::ReplyOk { req: provide.unwrap(), value: Reply::Json(json!("text")) }) }, &mut bytes);
+    peer.write_all(&bytes).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let content = loop {
+        if let Some(content) = content.try_recv().unwrap() {
+            break content;
+        }
+        assert!(Instant::now() < deadline, "the content never came");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(content, Ok(json!("text")));
 }
