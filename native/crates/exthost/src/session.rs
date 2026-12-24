@@ -772,23 +772,38 @@ impl Session {
             }
             None => None,
         };
+        self.answer(req, proxy, &method, &args, handled);
+        if let Some((req, rpc_id, method, args)) = self.waiting.requests.pop_front() {
+            self.serve(req, rpc_id, method, args);
+        }
+    }
+
+    /// Serves the requests that wait for `main_thread` while it waits itself, for an answer that may need theirs.
+    pub fn serve_waiting(&mut self, main_thread: &mut dyn MainThread) {
+        while let Some((req, rpc_id, method, args)) = self.waiting.requests.pop_front() {
+            let proxy = proxy_name(rpc_id);
+            let handled = main_thread.handle(self, proxy, &method, &args);
+            main_thread.flush(self);
+            self.answer(req, proxy, &method, &args, handled);
+        }
+    }
+
+    /// Replies with the workbench handler's answer, or the session's own when it left the request to it.
+    fn answer(&mut self, req: u32, proxy: &'static str, method: &str, args: &[Arg], handled: Option<Result<Reply, Value>>) {
         let message = match handled {
             Some(Ok(value)) => Message::ReplyOk { req, value },
             Some(Err(error)) => Message::ReplyErr { req, error: Some(error) },
             None if proxy == "MainThreadLocalization" => {
                 let values: Vec<Value> = args.iter().map(|arg| if let Arg::Json(value) = arg { value.clone() } else { Value::Null }).collect();
-                match crate::language_packs::serve_localization(&method, &values) {
+                match crate::language_packs::serve_localization(method, &values) {
                     Ok(Value::Null) => Message::ReplyOk { req, value: Reply::Empty },
                     Ok(value) => Message::ReplyOk { req, value: Reply::Json(value) },
                     Err(error) => Message::ReplyErr { req, error: Some(error) },
                 }
             }
-            None => Message::ReplyOk { req, value: self.handle_host_request(proxy, &method, &args) },
+            None => Message::ReplyOk { req, value: self.handle_host_request(proxy, method, args) },
         };
         self.host.send(rpc::encode(&message));
-        if let Some((req, rpc_id, method, args)) = self.waiting.requests.pop_front() {
-            self.serve(req, rpc_id, method, args);
-        }
     }
 
     /// How long the session's own loop waits for its host: until a message or a `Waker` comes, or 20 ms while host

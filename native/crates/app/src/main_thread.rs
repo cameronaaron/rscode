@@ -234,7 +234,8 @@ impl WorkbenchMainThread {
     }
 
     /// `ask` for an answer that waits on the workbench's dialogs and host calls (a save's dialogs and format on save):
-    /// the workbench's calls go out and their answers come in meanwhile; the host's own requests wait, as in `serve`.
+    /// the workbench's calls go out and their answers come in meanwhile, and the host's own requests are answered: a
+    /// formatter may need one, such as `$tryOpenDocument`, before it answers.
     fn ask_while_pumping(&mut self, session: &mut Session, proxy: &'static str, method: &str, args: Vec<Value>) -> Result<Value, Value> {
         let (reply, receiver) = channel();
         let request = HostRequest { proxy, method: method.to_string(), args, reply };
@@ -251,6 +252,7 @@ impl WorkbenchMainThread {
             if !matches!(session.pump(Duration::from_millis(20)), Ok(true)) {
                 return Err(serialized_error("Canceled"));
             }
+            session.serve_waiting(self);
         }
     }
 
