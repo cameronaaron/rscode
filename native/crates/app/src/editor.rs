@@ -168,12 +168,17 @@ impl TextDocument {
     /// A document of any scheme from its bytes, decoded as `TextFileService.readStream` does: in the `requested`
     /// encoding, else the one its BOM or zero bytes show, else `files.encoding`.
     pub fn from_bytes(scheme: &str, path: &Path, bytes: &[u8], requested: Option<&str>, languages: &Languages, settings: &Settings) -> Self {
+        let encoding = Self::encoding_of(scheme, path, bytes, requested, languages, settings);
+        let text = encoding::decode(bytes, &encoding);
+        Self::from_text(scheme, path, &text, encoding, None, languages, settings)
+    }
+
+    /// The encoding `from_bytes` decodes in, from the first bytes only.
+    pub fn encoding_of(scheme: &str, path: &Path, bytes: &[u8], requested: Option<&str>, languages: &Languages, settings: &Settings) -> String {
         let resource = on_disk(scheme).then_some(path);
         let detected = crate::encoding_guess::detect(bytes, settings, resource, false);
         let language = language_of_path(scheme, path, languages, settings);
-        let encoding = encoding::read_encoding(settings, &Overrides { resource, override_identifier: language.as_deref() }, requested, detected.as_deref());
-        let text = encoding::decode(bytes, &encoding);
-        Self::from_text(scheme, path, &text, encoding, None, languages, settings)
+        encoding::read_encoding(settings, &Overrides { resource, override_identifier: language.as_deref() }, requested, detected.as_deref())
     }
 
     /// An untitled model (untitledTextEditorModel.ts): `language_id` or the language of its name and first line.
@@ -761,7 +766,7 @@ pub fn column_at_visible(line: &str, target: f32, tab_size: usize) -> usize {
 }
 
 /// textModel.ts `_MODEL_SYNC_LIMIT`: 50 MB of UTF-16 units, the line ends counted.
-const MODEL_SYNC_LIMIT: usize = 50 * 1024 * 1024;
+pub(crate) const MODEL_SYNC_LIMIT: usize = 50 * 1024 * 1024;
 
 /// textModel.ts `_isTooLargeForSyncing`: the text is over `MODEL_SYNC_LIMIT`. A UTF-16 length is at most the UTF-8
 /// one, so only a long text needs counting.

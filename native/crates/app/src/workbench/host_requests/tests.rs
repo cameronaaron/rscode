@@ -831,3 +831,70 @@ fn open_document_rejects_an_existing_model_over_the_sync_limit(cx: &mut TestAppC
     });
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `openTextDocument` of a large file reads and decodes it in the background: the request answers later. A file that
+/// is over the sync limit by its size alone is rejected unread, and a model opened meanwhile is kept (rscode#1721).
+#[gpui::test]
+fn open_document_reads_a_large_file_in_the_background(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("large-background", cx);
+    let ask = |path: &Path, cx: &mut VisualTestContext| {
+        let request = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadDocuments", method: "$tryOpenDocument".into(), args: vec![file_uri(path), json!({}), Value::Null] };
+        workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(request, window, cx))
+    };
+    let huge = dir.join("huge.log");
+    std::fs::File::create(&huge).unwrap().set_len(4 * 50 * 1024 * 1024 + 1).unwrap();
+    let crate::commands::Outcome::Ready(Err(error)) = ask(&huge, cx) else { panic!("rejected by its size") };
+    assert!(error.to_string().contains("Files above 50MB"), "{error}");
+
+    let text = "line\n".repeat(300_000);
+    let over_the_limit = "a".repeat(50 * 1024 * 1024 + 1);
+    let binary = vec![0; 2 * 1024 * 1024];
+    for (name, bytes, detail) in [("text.log", text.as_bytes(), None), ("long.log", over_the_limit.as_bytes(), Some("Files above 50MB")), ("data.bin", &binary, Some("seems to be binary"))] {
+        let file = dir.join(name);
+        std::fs::write(&file, bytes).unwrap();
+        let crate::commands::Outcome::Pending(mut answer) = ask(&file, cx) else { panic!("{name} is read in the background") };
+        assert!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &file).is_none()), "{name}");
+        cx.run_until_parked();
+        match (answer.try_recv().unwrap().expect("answered"), detail) {
+            (Ok(uri), None) => assert_eq!(uri, file_uri(&file)),
+            (Err(error), Some(detail)) => assert!(error.to_string().contains(detail), "{name}: {error}"),
+            (answer, _) => panic!("{name}: {answer:?}"),
+        }
+        let lines = workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.text_files.stats.contains_key(&("file".to_string(), file.clone())), detail.is_none(), "{name}");
+            workbench.editors.model("file", &file).map(|model| model.document().lines.len())
+        });
+        assert_eq!(lines, detail.is_none().then_some(300_001), "{name}");
+    }
+
+    let file = dir.join("placeholder.log");
+    std::fs::write(&file, &text).unwrap();
+    workbench.update(cx, |workbench, cx| {
+        let mut document = workbench.read_file_editor_document("file", &file, false, false);
+        document.lines = vec![String::new()];
+        document.open_error = Some(crate::editor::OpenError::TooLarge(text.len() as u64));
+        workbench.editors.open(document, false);
+        workbench.editors_changed(cx);
+    });
+    let crate::commands::Outcome::Pending(mut answer) = ask(&file, cx) else { panic!("read in the background") };
+    cx.run_until_parked();
+    assert_eq!(answer.try_recv().unwrap(), Some(Ok(file_uri(&file))));
+    workbench.read_with(cx, |workbench, _| {
+        let active = workbench.editors.active().unwrap();
+        assert_eq!((active.document().open_error.clone(), active.document().lines.len()), (None, 300_001));
+    });
+
+    let file = dir.join("meanwhile.log");
+    std::fs::write(&file, &text).unwrap();
+    let crate::commands::Outcome::Pending(mut answer) = ask(&file, cx) else { panic!("read in the background") };
+    workbench.update(cx, |workbench, cx| {
+        let document = workbench.read_file_editor_document("file", &file, false, false);
+        workbench.editors.open(document, false);
+        workbench.editors_changed(cx);
+        workbench.editors.active_mut().unwrap().execute_edits(vec![(Position::new(0, 0), Position::new(0, 0), "unsaved ".into(), false)], None, EditReason::ApplyEdits);
+    });
+    cx.run_until_parked();
+    assert_eq!(answer.try_recv().unwrap(), Some(Ok(file_uri(&file))));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &file).unwrap().document().lines[0].clone()), "unsaved line");
+    std::fs::remove_dir_all(dir).unwrap();
+}
