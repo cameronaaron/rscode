@@ -45,7 +45,7 @@ A `Path::Observed` call takes path 1 and the workbench gets a copy (the Window l
 
 A method of a proxy `route` claims whole and that has no arm answers `Unknown method $bar on actor MainThreadFoo`, as rpcProtocol.ts `_doInvokeHandler` does. An upstream method the port does not implement yet answers `undefined` through `route`'s `not_ported`, and the ledger row of its main thread class lists it. A call the session serves and does not know answers `undefined` too.
 
-**Trap:** on path 2 the session thread blocks until the main thread answers (`app/src/main_thread.rs::ask`). A handler there must be short and must not wait for an answer from the host: the thread that reads the host is the one that waits. A save is the one exception. It runs format on save and dialogs, so it uses `app/src/main_thread.rs::ask_while_pumping`, which keeps the session sending and reading.
+**Trap:** on path 2 the session thread blocks until the main thread answers (`app/src/main_thread.rs::ask`). A handler there must be short and must not wait for an answer from the host: the thread that reads the host is the one that waits. A save is the one exception. It runs format on save and dialogs, so `app/src/main_thread.rs::save` defers the reply (`exthost/src/session.rs::defer_reply`) and the session goes on until the main thread answers.
 
 ## Calls the port makes
 
