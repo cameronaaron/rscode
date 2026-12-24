@@ -260,8 +260,8 @@ impl Workbench {
 
     /// editor.ts `whenEditorClosed`, from the state after a change: an editor of a waited path that left its group
     /// closes it, unless the path came into another group (`EditorCloseContext.MOVE`); one that stays shows the
-    /// replacing editor (`REPLACE`, an untitled file saved). A diff editor shows both sides and a merge editor its
-    /// result (`EditorResourceAccessor.getOriginalUri`).
+    /// replacing editor (`REPLACE`, an untitled file saved). A diff editor shows both sides, a merge editor its result
+    /// and a custom editor or media preview its file (`EditorResourceAccessor.getOriginalUri`).
     pub(super) fn release_closed_wait_files(&mut self) {
         let mut shown = Vec::new();
         for group in self.groups_in_grid_order() {
@@ -272,6 +272,8 @@ impl Workbench {
                     shown.push((group, merge.result.path.clone()));
                 } else if editor.document().scheme == "file" || editor.text_model().associated_file {
                     shown.push((group, editor.document().path.clone()));
+                } else if let Some(path) = self.webview_resource(&editor.document().path) {
+                    shown.push((group, path));
                 }
             }
         }
