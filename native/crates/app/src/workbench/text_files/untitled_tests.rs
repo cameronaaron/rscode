@@ -70,6 +70,11 @@ impl Untitled<'_> {
         path
     }
 
+    fn open_file(&mut self, path: &Path) {
+        self.workbench.update_in(self.cx, |workbench, window, cx| workbench.open_file(path.to_path_buf(), true, window, cx));
+        self.cx.run_until_parked();
+    }
+
     /// `textEditorModel.setValue`, as `modelService.updateModel` applies it.
     fn set_value(&mut self, path: &str, text: &str) {
         self.workbench.update(self.cx, |workbench, cx| workbench.update_model("untitled", Path::new(path), text, false, cx));
@@ -646,6 +651,20 @@ fn a_waiting_save_as_closes_only_its_own_draft(cx: &mut TestAppContext) {
     assert_eq!(tabs(&mut s), [vec![other.clone(), first.clone(), target.clone()]]);
     assert!(s.is_dirty(&first));
 
+    // The target closed and opened again: its own text was written, not the draft's.
+    let target = s.dir.join("reopened.txt");
+    std::fs::write(&target, "disk").unwrap();
+    s.open_file(&target);
+    let kept = draft(&mut s, "e=5");
+    let mut saved = save_as(&mut s, &kept, &target);
+    s.open_file(&target);
+    s.run("workbench.action.revertAndCloseActiveEditor", vec![]);
+    s.open_file(&target);
+    format(&mut s);
+    assert_eq!(saved.try_recv(), Ok(Some(false)));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "disk");
+    assert_eq!(s.read(|workbench| workbench.editors.model("untitled", &kept).unwrap().document().lines.concat()), "e=5");
+
     // Moved to another group, while the first group is the active one.
     let (moved, target) = (draft(&mut s, "d=4"), s.dir.join("moved.txt"));
     let mut saved = save_as(&mut s, &moved, &target);
@@ -656,5 +675,51 @@ fn a_waiting_save_as_closes_only_its_own_draft(cx: &mut TestAppContext) {
     format(&mut s);
     assert_eq!(saved.try_recv(), Ok(Some(true)));
     assert_eq!(tabs(&mut s), [before[0].clone(), vec![target.clone()]]);
-    assert_eq!(s.read(|workbench| workbench.editors.id), s.read(|workbench| workbench.groups_in_grid_order()[0]), "the focus stays");
+    let first_group = s.read(|workbench| workbench.groups_in_grid_order()[0]);
+    assert_eq!(s.read(|workbench| workbench.editors.id), first_group, "the focus stays");
+    let models: Vec<_> = s.host.try_iter().filter(|message| message.method == "$acceptEditorTabModel").map(|message| message.args[0].clone()).collect();
+    let active = models.iter().flat_map(|groups| groups.as_array().unwrap()).filter(|group| group["isActive"] == true).map(|group| group["groupId"].clone());
+    assert!(active.into_iter().all(|group| group == first_group), "the host heard of no other active group: {models:?}");
+}
+
+/// modelService.ts `_onWillDispose`: a file closed while its Save As waits is disposed as any other, so it does not
+/// undo its old edits in the text another program wrote before it opens again.
+#[gpui::test]
+fn a_file_closed_during_its_save_as_and_changed_on_disk_has_nothing_to_undo(cx: &mut TestAppContext) {
+    let mut s = untitled("save-as-undo", r#"{ "editor.formatOnSave": true }"#, cx);
+    let (source, target) = (s.dir.join("source.txt"), s.dir.join("copy.txt"));
+    std::fs::write(&source, "a").unwrap();
+    s.open_file(&source);
+    s.run("type", vec![json!({ "text": "b" })]);
+    s.run("workbench.action.files.save", vec![]);
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), "ba");
+    s.workbench.update(s.cx, |workbench, _| workbench.language_features.register("$registerDocumentFormattingSupport", vec![json!(1), json!("*"), json!({ "value": "a.b" }), json!("B")]));
+    let mut saved = s.workbench.update(s.cx, |workbench, cx| workbench.save_as_to("file".into(), source.clone(), target.clone(), super::SaveOptions::default(), cx));
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv(), Ok(None), "the formatter still runs");
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    std::fs::write(&source, "changed").unwrap();
+    s.open_file(&source);
+    s.run("undo", vec![]);
+    assert_eq!(s.read(|workbench| workbench.editors.model("file", &source).unwrap().document().lines.concat()), "changed");
+}
+
+/// mainThreadDocuments.ts `$trySaveDocument` awaits the save of an untitled document with an associated file too, its
+/// formatter included.
+#[gpui::test]
+fn an_extension_s_save_of_an_untitled_file_waits_for_the_formatter(cx: &mut TestAppContext) {
+    let mut s = untitled("extension-save-formatter", r#"{ "editor.formatOnSave": true }"#, cx);
+    s.workbench.update(s.cx, |workbench, _| workbench.language_features.register("$registerDocumentFormattingSupport", vec![json!(1), json!("*"), json!({ "value": "a.b" }), json!("B")]));
+    let path = s.create_associated("new.txt");
+    s.set_value(path.to_str().unwrap(), "a=1");
+    let uri = json!({ "scheme": "untitled", "path": path.to_string_lossy() });
+    let mut saved = s.workbench.update(s.cx, |workbench, cx| workbench.try_save_document(&uri, cx)).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!((saved.try_recv(), path.exists()), (Ok(None), false), "the formatter still runs");
+    let format = s.host.try_iter().find(|message| message.method == "$provideDocumentFormattingEdits").expect("a format request");
+    let range = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 4 });
+    format.reply.unwrap().send(Ok(json!([{ "range": range, "text": "a = 1" }]))).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv(), Ok(Some(true)));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 1");
 }
