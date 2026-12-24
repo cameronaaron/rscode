@@ -492,6 +492,19 @@ fn link_address(record: &[u8]) -> Option<&[u8]> {
     record.get(start..start + address_length)
 }
 
+/// The MAC address in an interface's `AF_LINK` record, None for one without six bytes of address.
+///
+/// # Safety
+/// `address` points to a record of `sa_len` readable bytes.
+#[cfg(target_os = "macos")]
+unsafe fn link_mac(address: *const libc::sockaddr) -> Option<String> {
+    // The whole record: longer than `sockaddr_dl` when the name and the address need it.
+    // SAFETY: the caller gives `sa_len` readable bytes.
+    let record = unsafe { std::slice::from_raw_parts(address.cast::<u8>(), (*address).sa_len as usize) };
+    let mac = link_address(record).filter(|mac| mac.len() == 6)?;
+    Some(mac.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(":"))
+}
+
 #[cfg(unix)]
 fn network_interfaces() -> Vec<(String, bool)> {
     let mut macs: HashMap<String, String> = HashMap::new();
@@ -520,10 +533,8 @@ fn network_interfaces() -> Vec<(String, bool)> {
                 }
                 #[cfg(target_os = "macos")]
                 libc::AF_LINK => {
-                    // The whole record, `sa_len` bytes: longer than `sockaddr_dl` when the name and the address need it.
-                    let record = std::slice::from_raw_parts(entry.ifa_addr.cast::<u8>(), (*entry.ifa_addr).sa_len as usize);
-                    if let Some(address) = link_address(record).filter(|address| address.len() == 6) {
-                        macs.insert(name, address.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(":"));
+                    if let Some(mac) = link_mac(entry.ifa_addr) {
+                        macs.insert(name, mac);
                     }
                 }
                 libc::AF_INET | libc::AF_INET6 => addresses.push((name, entry.ifa_flags & libc::IFF_LOOPBACK as u32 != 0)),
