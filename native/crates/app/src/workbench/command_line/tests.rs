@@ -281,6 +281,26 @@ fn the_wait_marker_is_deleted_once_a_media_preview_closes(cx: &mut TestAppContex
         run(&workbench, cx, "workbench.action.closeActiveEditor");
         assert!(!marker.exists(), "{name}");
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `EditorCloseContext.REPLACE`: Reopen Editor With closes the preview for the text editor, which the wait goes on with.
+#[gpui::test]
+fn the_wait_marker_stays_while_reopen_with_replaces_the_editor(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("wait-reopen", cx);
+    let (marker, image) = (dir.join("marker"), dir.join("a.png"));
+    std::fs::write(&marker, "").unwrap();
+    std::fs::write(&image, "not an image").unwrap();
+    open(&workbench, cx, command_line(&["--wait", "--waitMarkerFilePath", &marker.to_string_lossy(), "a.png"], &dir));
+    for (from, to) in [("imagePreview.previewEditor", "default"), ("default", "imagePreview.previewEditor")] {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.reopen_with(&crate::editor::uri_value("file", &image), from, to, false, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().scheme == "file"), to == "default");
+        assert!(marker.exists(), "{from} to {to}");
+    }
+    run(&workbench, cx, "workbench.action.closeActiveEditor");
+    assert!(!marker.exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// editor.ts `whenEditorClosed`: the first close of an editor of the file releases the wait, a move does not.

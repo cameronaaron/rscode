@@ -610,6 +610,7 @@ impl Workbench {
             self.editors.closed_last_editor = false;
             // A diff reopens at once (both editors below sync): the host never sees the group without it.
             if diff.is_none() {
+                self.wait_replacing = true;
                 self.editors_changed(cx);
             }
         }
@@ -621,8 +622,10 @@ impl Workbench {
             }
             None => self.open_with_resolver(resource, Some(editor_id), options, window, cx),
         };
+        self.wait_replacing = false;
         if let Some(index) = replaced_at {
             self.take_replaced_place(group, index, cx);
+            self.release_closed_wait_files();
         }
         outcome
     }
