@@ -767,7 +767,7 @@ pub fn column_at_visible(line: &str, target: f32, tab_size: usize) -> usize {
 }
 
 /// textModel.ts `_MODEL_SYNC_LIMIT`: 50 MB of UTF-16 units, the line ends counted.
-const MODEL_SYNC_LIMIT: usize = 50 * 1024 * 1024;
+pub(crate) const MODEL_SYNC_LIMIT: usize = 50 * 1024 * 1024;
 
 /// textModel.ts `_isTooLargeForSyncing`: the text is over `MODEL_SYNC_LIMIT`. A UTF-16 length is at most the UTF-8
 /// one, so only a long text needs counting.

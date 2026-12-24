@@ -171,6 +171,10 @@ impl Workbench {
         let requested = options["encoding"].as_str();
         // A placeholder with an edit is not replaced.
         if accept_text_only && self.editors.model(scheme, path).is_some_and(|model| matches!(model.document().open_error, Some(OpenError::Binary(_) | OpenError::TooLarge(_))) && !model.is_dirty()) {
+            // A UTF-16 unit takes at most four bytes (GB18030), so a longer file is over the sync limit: not worth reading.
+            if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 4 * crate::editor::MODEL_SYNC_LIMIT as u64) {
+                return Err(too_large());
+            }
             // `files_changed` leaves a placeholder alone: the file may be text by now.
             let bytes = self.read_bytes(scheme, path).map_err(unreadable)?;
             if encoding::detect(&bytes).seems_binary {
