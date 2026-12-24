@@ -1,6 +1,7 @@
 //! The workbench's side of `exthost::main_thread::MainThread`: a request the workbench answers goes to the GPUI
 //! thread while the session thread waits, and what the workbench queued for the host goes out before the reply.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -150,43 +151,33 @@ impl MainThread for WorkbenchMainThread {
     }
 
     fn flush(&mut self, session: &mut Session) {
-        // Unlocked while the work of a message waits for the host, so that `send_answers` runs meanwhile.
-        while let Some(message) = { let mut outbox = self.outbox.lock().unwrap(); outbox.send_queued(session); outbox.next.take() } {
+        // Unlocked while a message's work waits for the host, so that `send_answers` runs meanwhile.
+        while let Some(message) = { let mut outbox = self.outbox.lock().unwrap(); outbox.send_up_to_work(session) } {
             if let Some(work) = message.files {
                 work.run(&mut Providers { session: &mut *session });
             } else if let Some((job, reply)) = message.extensions {
                 let _ = reply.send(self.extensions.run(session, job).map_err(|error| format!("{error:#}")));
+            } else if message.method == "stopExtensionHost" {
+                session.host.terminate();
+            } else if message.method == "setWorkspaceFolders" {
+                if let Some(workspace) = session.workspace.as_mut() {
+                    workspace.set_folders(message.args.iter().filter_map(exthost::session::folder_of_data).collect());
+                }
             } else {
+                assert_eq!(message.method, "resolveTextContent");
                 let content = self.resolve_text_content(session, &message.args[0]);
                 drop(message.reply.expect("resolveTextContent waits for its answer").send(content));
             }
         }
-        let mut outbox = self.outbox.lock().unwrap();
-        let mut still_waiting = Vec::new();
-        for mut call in outbox.waiting.drain(..) {
-            match session.take_result(call.req) {
-                Some(result) if call.command_activation => {
-                    let _ = self.events.unbounded_send(HostEvent::CommandActivated(call.reply, result));
-                }
-                Some(result) => drop(call.reply.send(result)),
-                None => {
-                    if call.cancellable && call.reply.is_canceled() {
-                        session.cancel(call.req);
-                        call.cancellable = false;
-                    }
-                    still_waiting.push(call);
-                }
-            }
-        }
-        outbox.waiting = still_waiting;
+        self.outbox.lock().unwrap().take_results(session, Some(&self.events));
     }
 }
 
-/// What goes to the host: the workbench's messages and the answers of its saves, in the order they were given.
+/// What goes to the host: the workbench's messages and the answers of its saves.
 pub struct WorkbenchOutbox {
     messages: Receiver<HostMessage>,
-    /// The first message whose work may wait for the host, which only `flush` does. The rest of the queue stays behind it.
-    next: Option<HostMessage>,
+    /// Messages `send_answers` left for `flush`: their work runs on the session thread, one after the other.
+    work: VecDeque<HostMessage>,
     /// Host calls the workbench made with `HostSync::call`, waiting for their answer, and whether a dropped receiver
     /// still has to cancel the request.
     waiting: Vec<PendingCall>,
@@ -197,21 +188,36 @@ pub struct WorkbenchOutbox {
 }
 
 impl Outbox for WorkbenchOutbox {
+    /// Upstream sends the host's messages while a file operation or a content provider is awaited. The port does so only
+    /// while a save is not answered, since the provider may await it, and the save a formatter's result.
     fn send_answers(&mut self, session: &mut Session) -> bool {
-        self.take_answers();
-        // Without an answer the queue waits for the handler to end.
-        if !self.answered.is_empty() {
-            self.send_queued(session);
+        if self.saves.is_empty() && self.answered.is_empty() {
+            return false;
         }
+        self.take_answers();
+        while let Ok(message) = self.messages.try_recv() {
+            match runs_here(&message) {
+                true => self.work.push_back(message),
+                false => self.send(session, message),
+            }
+        }
+        self.reply_answered(session);
+        self.take_results(session, None);
         !self.saves.is_empty()
     }
 }
 
+/// Work of the session thread, not a message to the host.
+fn runs_here(message: &HostMessage) -> bool {
+    message.files.is_some() || message.extensions.is_some() || message.proxy == "workbench"
+}
+
 impl WorkbenchOutbox {
     pub fn new(messages: Receiver<HostMessage>) -> Arc<Mutex<Self>> {
-        Arc::new(Mutex::new(Self { messages, next: None, waiting: Vec::new(), saves: Vec::new(), answered: Vec::new() }))
+        Arc::new(Mutex::new(Self { messages, work: VecDeque::new(), waiting: Vec::new(), saves: Vec::new(), answered: Vec::new() }))
     }
 
+    /// Before the messages are taken: what the workbench queued before it answered goes first.
     fn take_answers(&mut self) {
         self.saves.retain(|(req, answer)| {
             let result = match answer.try_recv() {
@@ -224,36 +230,51 @@ impl WorkbenchOutbox {
         });
     }
 
-    /// Sends the messages up to `next`, and the answers once no message is left.
-    fn send_queued(&mut self, session: &mut Session) {
-        // Taken before the messages: what the workbench queued before it answered goes first.
-        self.take_answers();
-        while self.next.is_none() {
-            let Ok(message) = self.messages.try_recv() else {
-                for (req, result) in self.answered.drain(..) {
-                    session.reply(req, result);
-                }
-                return;
-            };
-            if message.files.is_some() || message.extensions.is_some() || (message.proxy, message.method) == ("workbench", "resolveTextContent") {
-                self.next = Some(message);
-            } else {
-                self.send(session, message);
-            }
+    fn reply_answered(&mut self, session: &mut Session) {
+        for (req, result) in self.answered.drain(..) {
+            session.reply(req, result);
         }
     }
 
-    fn send(&mut self, session: &mut Session, message: HostMessage) {
-        if (message.proxy, message.method) == ("workbench", "stopExtensionHost") {
-            session.host.terminate();
-            return;
-        }
-        if (message.proxy, message.method) == ("workbench", "setWorkspaceFolders") {
-            if let Some(workspace) = session.workspace.as_mut() {
-                workspace.set_folders(message.args.iter().filter_map(exthost::session::folder_of_data).collect());
+    /// Sends the messages up to one whose work `flush` has to do, or all of them and then the answers.
+    fn send_up_to_work(&mut self, session: &mut Session) -> Option<HostMessage> {
+        self.take_answers();
+        while let Some(message) = self.work.pop_front().or_else(|| self.messages.try_recv().ok()) {
+            if runs_here(&message) {
+                return Some(message);
             }
-            return;
+            self.send(session, message);
         }
+        self.reply_answered(session);
+        None
+    }
+
+    /// Hands the host's answers to the workbench. Without `events` a command's activation stays for `flush`.
+    fn take_results(&mut self, session: &mut Session, events: Option<&UnboundedSender<HostEvent>>) {
+        let mut still_waiting = Vec::new();
+        for mut call in self.waiting.drain(..) {
+            if call.command_activation && events.is_none() {
+                still_waiting.push(call);
+                continue;
+            }
+            match (session.take_result(call.req), events) {
+                (Some(result), Some(events)) if call.command_activation => {
+                    let _ = events.unbounded_send(HostEvent::CommandActivated(call.reply, result));
+                }
+                (Some(result), _) => drop(call.reply.send(result)),
+                (None, _) => {
+                    if call.cancellable && call.reply.is_canceled() {
+                        session.cancel(call.req);
+                        call.cancellable = false;
+                    }
+                    still_waiting.push(call);
+                }
+            }
+        }
+        self.waiting = still_waiting;
+    }
+
+    fn send(&mut self, session: &mut Session, message: HostMessage) {
         if std::env::var_os("EXTHOST_TRACE").is_some() {
             eprintln!("main> {}.{} {}", message.proxy, message.method, Value::Array(message.args.clone()));
         }
