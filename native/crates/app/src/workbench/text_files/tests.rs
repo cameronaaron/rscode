@@ -419,6 +419,38 @@ fn save_as_of_a_placeholder_copies_the_file(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The copy is what the target's open editors show: a missing file's page becomes the page of the new file, and clean
+/// text is read again though the copy has the size and time of the file it replaced.
+#[gpui::test]
+fn save_as_of_a_placeholder_refreshes_the_open_target(cx: &mut TestAppContext) {
+    use crate::editor::OpenError;
+    let (dir, workbench, cx) = workbench_in("save-as-copy-open", "{}", cx);
+    let (source, missing, clean) = (dir.join("a.bin"), dir.join("missing.bin"), dir.join("clean.txt"));
+    for (file, bytes) in [(&source, b"a\0\0\0b"), (&clean, b"older")] {
+        std::fs::write(file, bytes).unwrap();
+        std::fs::File::options().write(true).open(file).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+    }
+    workbench.update(cx, |workbench, cx| {
+        let document = workbench.read_file_editor_document("file", &missing, false, false);
+        assert_eq!(document.open_error, Some(OpenError::NotFound));
+        workbench.editors.open(document, false);
+        workbench.editors_changed(cx);
+    });
+    open(&workbench, &clean, cx);
+    for (target, text, error) in [(&missing, "", Some(OpenError::Binary(5))), (&clean, "a\0\0\0b", None)] {
+        open(&workbench, &source, cx);
+        let saved = workbench.update(cx, |workbench, cx| workbench.save_as("file".into(), source.clone(), Default::default(), cx));
+        cx.simulate_new_path_selection(|_| Some(target.clone()));
+        cx.run_until_parked();
+        assert_eq!(super::saved_now(saved), Some(true));
+        workbench.read_with(cx, |workbench, _| {
+            let document = workbench.editors.active().unwrap().document();
+            assert_eq!((&document.path, document.lines.concat(), document.open_error.clone()), (target, text.to_owned(), error));
+        });
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A binary file open as a placeholder is not replaced by a Save As: nothing changes until its tab is closed.
 #[gpui::test]
 fn save_as_over_an_open_placeholder_changes_nothing(cx: &mut TestAppContext) {
