@@ -748,14 +748,7 @@ impl Workbench {
             let saved = copied.is_ok();
             let _ = workbench.update(cx, |workbench, cx| match copied {
                 Ok(()) => {
-                    let open = workbench.editors.model("file", &target).filter(|model| model.document().open_error.is_none());
-                    match open.map(|model| model.is_dirty()) {
-                        Some(false) => workbench.reload_model("file", &target, cx),
-                        // Unsaved text of the target stays, and its next save finds the file changed. The time does not
-                        // show that: a copy on macOS keeps the source's.
-                        Some(true) => _ = workbench.text_files.stats.insert(("file".into(), target.clone()), (std::time::SystemTime::UNIX_EPOCH, u64::MAX)),
-                        None => {}
-                    }
+                    workbench.file_copied_over(&target, cx);
                     if let Some((group, tab)) = tab {
                         workbench.in_window(cx, move |workbench, window, cx| workbench.replace_tab_with_file(group, tab, &target, window, cx));
                     }
@@ -1185,10 +1178,17 @@ impl Workbench {
     }
 
     /// A copy replaced the file: a clean model reads it again, as `TextFileEditorInput.resolve` reloads the model it opens.
-    /// Unsaved text stays, and its next save finds the file changed.
+    /// Unsaved text stays, and its next save finds the file changed. A page in place of the text, as a missing file's, is
+    /// that of the new file.
     pub(super) fn file_copied_over(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let Some(model) = self.editors.model("file", path).filter(|model| model.document().open_error.is_none()) else { return };
+        let Some(model) = self.editors.model("file", path) else { return };
         let dirty = model.is_dirty();
+        if model.document().open_error.is_some() {
+            let document = self.read_file_editor_document("file", path, false, false);
+            self.editors.resolve_placeholder(document);
+            self.editors_changed(cx);
+            return;
+        }
         // No file has this stat. The copy can have the one last seen: on macOS it keeps the source's time.
         self.text_files.stats.insert(("file".into(), path.to_path_buf()), (SystemTime::UNIX_EPOCH, u64::MAX));
         if !dirty {
