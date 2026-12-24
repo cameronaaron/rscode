@@ -183,6 +183,7 @@ impl Workbench {
                 return Err(too_large());
             }
             self.editors.resolve_placeholder(document);
+            self.show_text_in_peeks(scheme, path);
             self.editors_changed(cx);
             cx.notify();
         }
@@ -522,6 +523,7 @@ impl Workbench {
                 let document = self.read_document(scheme, path).map_err(|error| serialized_error(&format!("Unable to read file '{}' ({error})", path.display())))?;
                 self.editors.resolve_placeholder(document);
             }
+            self.show_text_in_peeks(scheme, path);
         }
         let pinned = options["pinned"] == json!(true);
         if let Some(index) = self.editors.editors.iter().position(|editor| editor.document().matches_tab_resource(scheme, path)) {
