@@ -473,6 +473,12 @@ fn a_workspace_edit_of_a_too_large_file_edits_its_text(cx: &mut TestAppContext) 
     assert_eq!(open_errors(cx), 3, "nothing changed");
     assert!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &other).is_none()));
 
+    let mut stale = edit(&other);
+    stale["versionId"] = json!(2);
+    assert!(apply(json!([edit(&large), stale]), cx).is_err());
+    assert_eq!(open_errors(cx), 3, "an edit of a changed file opens nothing");
+    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &other).is_none()));
+
     apply(json!([edit(&large)]), cx).unwrap();
     let edited = text.replacen("\nline", "\nnew line", 1);
     assert_eq!(active_text(&workbench, cx), (edited.clone(), true));
@@ -481,6 +487,26 @@ fn a_workspace_edit_of_a_too_large_file_edits_its_text(cx: &mut TestAppContext) 
     assert_eq!(std::fs::read_to_string(&large).unwrap(), edited);
     run(&workbench, "undo", Vec::new(), cx);
     assert_eq!(active_text(&workbench, cx), (text, true));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Open Anyway gave one group the file's text, and the other still shows the page: both show the edited text.
+#[gpui::test]
+fn a_workspace_edit_shows_its_text_in_place_of_another_group_s_page(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("edit-large-two-groups", r#"{ "workbench.editorLargeFileConfirmation": 0.001 }"#, cx);
+    let large = dir.join("large.txt");
+    std::fs::write(&large, "a".repeat(4096)).unwrap();
+    open(&workbench, &large, cx);
+    run(&workbench, "workbench.action.splitEditor", Vec::new(), cx);
+    workbench.update(cx, |workbench, cx| workbench.reopen_file_editor("file", &large, true, false, cx));
+    let pages = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().map(|tab| tab.document().open_error.is_some()).collect::<Vec<_>>());
+    assert_eq!(pages(cx).iter().filter(|page| **page).count(), 1);
+    let range = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 });
+    let edit = json!([{ "resource": { "scheme": "file", "path": large.to_string_lossy() }, "textEdit": { "range": range, "text": "new " } }]);
+    workbench.update(cx, |workbench, cx| workbench.apply_workspace_text_edits(&edit, &json!([]), files::operations::new_undo_group(), None, cx)).unwrap();
+    assert_eq!(pages(cx), [false, false]);
+    let edited = format!("new {}", "a".repeat(4096));
+    workbench.read_with(cx, |workbench, _| assert!(workbench.editors.all_tabs().all(|tab| tab.document().lines.concat() == edited)));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

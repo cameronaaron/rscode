@@ -48,6 +48,13 @@ impl Workbench {
                 None => resources.push((scheme, path, vec![edit])),
             }
         }
+        // `_validateBeforePrepare`: a model that changed refuses the edit before anything opens. One that opens is at version 1.
+        for (scheme, path, group) in &resources {
+            let version_id = self.editors.model(scheme, path).filter(|model| model.document().open_error.is_none()).map_or(1, |model| model.text_model().version_id);
+            if group.iter().any(|edit| edit["versionId"].as_u64().is_some_and(|expected| expected != u64::from(version_id))) {
+                return Err(serialized_error(&format!("{} has changed in the meantime", uri_string(scheme, path))));
+            }
+        }
         // An editor placeholder's empty document is not the file's text. The limit of a too large one is the editor's, not
         // the text model's: its text takes the place of the placeholder. Nothing opens before every file is read.
         let mut read = Vec::new();
@@ -63,20 +70,21 @@ impl Workbench {
                 None => read.push((self.resolve_document(scheme, path, provider_files)?, false)),
             }
         }
-        if !read.is_empty() {
-            for (document, placeholder) in read {
-                match placeholder {
-                    true => self.editors.resolve_placeholder(document),
-                    false => _ = self.editors.open_model(document),
-                }
+        let mut changed = !read.is_empty();
+        for (document, placeholder) in read {
+            match placeholder {
+                true => self.editors.resolve_placeholder(document),
+                false => _ = self.editors.open_model(document),
             }
-            self.editors_changed(cx);
         }
-        for (scheme, path, group) in &resources {
-            let version_id = self.editors.model(scheme, path).expect("resolved above").text_model().version_id;
-            if group.iter().any(|edit| edit["versionId"].as_u64().is_some_and(|expected| expected != u64::from(version_id))) {
-                return Err(serialized_error(&format!("{} has changed in the meantime", uri_string(scheme, path))));
+        // Open Anyway gave one group the text, and the others still show the page.
+        for (scheme, path, _) in &resources {
+            if self.editors.all_editors().any(|editor| editor.document().is(scheme, path) && editor.document().open_error.is_some()) {
+                changed |= self.editors.resolve_placeholder_from_open(scheme, path);
             }
+        }
+        if changed {
+            self.editors_changed(cx);
         }
         // `ModelEditTask.addEdit`: (start, end, text, insertAsSnippet, keepWhitespace, has metadata), and the EOL.
         let mut tasks = Vec::new();
