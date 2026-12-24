@@ -257,9 +257,12 @@ impl Workbench {
                     } else if is_open {
                         // A text model opened meanwhile is the answer whatever the read gave.
                         workbench.open_document_model(&uri, &options, &Value::Null, false, true, None, cx)
+                    } else if disk_stat.is_none() {
+                        read.and_then(|_| Err(unreadable(&scheme, &path, std::io::ErrorKind::NotFound.into())))
                     } else {
-                        // A file that never rests opens as it was at the last read. It keeps the stat from before that read,
-                        // so a save finds the file changed.
+                        // A file that never rests opens as it was at the last read. A save has to find it changed, also when
+                        // its size is the same, so its stat is one that no file has.
+                        let read_stat = if changed { Some((std::time::UNIX_EPOCH, u64::MAX)) } else { read_stat };
                         read.and_then(|(encoding, text)| {
                             let document = TextDocument::from_text(&scheme, &path, &text, encoding, None, &workbench.languages, &workbench.settings.lock().unwrap());
                             workbench.open_document_model(&uri, &options, &Value::Null, false, true, Some((read_stat, document)), cx)

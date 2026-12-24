@@ -1020,27 +1020,45 @@ fn a_file_changed_during_its_background_read_opens_as_it_is_then(cx: &mut TestAp
         assert!(changed_during_read > 1, "{name}: {changed_during_read} points of the read");
     }
 
-    // It changes at every point: after a few reads it opens as the last one found it, not read again on the main thread.
-    // Its stat is from before that read, so a save is a conflict.
-    let file = dir.join("restless.log");
-    std::fs::write(&file, &old).unwrap();
-    let args = vec![file_uri(&file), json!({}), Value::Null, json!(false)];
-    let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadDocuments", method: "$tryOpenDocument".into(), args }, window, cx));
-    let crate::commands::Outcome::Pending(mut answer) = outcome else { panic!("read in the background") };
-    let mut last = String::new();
-    let opened = loop {
-        if let Some(opened) = answer.try_recv().unwrap() {
-            break opened;
+    // It changes at every point, but not in size: after a few reads it opens as the last one found it, not read again on
+    // the main thread, and a save is a conflict. Deleted at any of these points, it is an error.
+    let mut restless = |name: &str, deleted_at: Option<usize>| {
+        let file = dir.join(name);
+        std::fs::write(&file, format!("0000\n{old}")).unwrap();
+        let args = vec![file_uri(&file), json!({}), Value::Null, json!(false)];
+        let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadDocuments", method: "$tryOpenDocument".into(), args }, window, cx));
+        let crate::commands::Outcome::Pending(mut answer) = outcome else { panic!("read in the background") };
+        for step in 1..1000 {
+            match deleted_at {
+                Some(at) if step == at => std::fs::remove_file(&file).unwrap(),
+                Some(at) if step > at => {}
+                _ => std::fs::write(&file, format!("{step:04}\n{old}")).unwrap(),
+            }
+            cx.executor().tick();
+            if let Some(opened) = answer.try_recv().unwrap() {
+                return (file, step, opened);
+            }
         }
-        last = format!("{last}+");
-        std::fs::write(&file, format!("{last}\n{old}")).unwrap();
-        assert!(last.len() < 1000, "it opens in the end");
-        cx.executor().tick();
+        panic!("it answers in the end");
     };
+    let (file, steps, opened) = restless("restless.log", None);
     assert_eq!(opened, Ok(file_uri(&file)));
-    let (line, read_stat) = workbench.read_with(cx, |workbench, _| (workbench.editors.model("file", &file).unwrap().document().lines[0].clone(), workbench.text_files.stats[&("file".to_string(), file.clone())]));
-    assert!(line.starts_with('+') && line.len() < last.len(), "{} of {}", line.len(), last.len());
-    assert_ne!(Some(read_stat), crate::workbench::text_files::stat(&file));
+    for at in 1..=steps {
+        let (_, _, opened) = restless(&format!("restless-{at}.log"), Some(at));
+        let error = opened.expect_err("deleted").to_string();
+        assert!(error.contains("Unable to read file"), "deleted at step {at} of {steps}: {error}");
+    }
+    let line = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &file).unwrap().document().lines[0].to_string());
+    assert!((1..steps).contains(&line.parse().unwrap()), "{line} of {steps}");
+    let on_disk = std::fs::read(&file).unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.open_file(file.clone(), true, window, cx);
+        drop(workbench.execute_command("type", vec![json!({ "text": "x" })], window, cx));
+        drop(workbench.execute_command("workbench.action.files.save", Vec::new(), window, cx));
+    });
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &file).unwrap().is_dirty()));
+    assert!(std::fs::read(&file).unwrap() == on_disk, "the save is a conflict");
 
     // One that keeps growing past the limit on its size alone is not read at all: these zeros would seem binary.
     let file = dir.join("growing.log");
