@@ -318,12 +318,7 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     touch_bar::ignore_stale_finder_observations();
     let application = application();
-    // A click on the Dock icon without a window opens an empty one, as `app.on('activate')` does in app.ts.
-    application.on_reopen(|cx| {
-        if cx.windows().is_empty() {
-            open_window_or_log(WindowRequest::default(), cx);
-        }
-    });
+    application.on_reopen(reopen);
     // app.ts `open-url` and `open-file`: the bundle's CFBundleURLTypes route `code-oss://` urls here, its
     // CFBundleDocumentTypes the files and folders opened from Finder or dropped on the Dock as `file://` urls.
     let (url_sender, mut urls) = futures::channel::mpsc::unbounded::<Vec<String>>();
@@ -564,6 +559,24 @@ pub(crate) fn open_window_or_log(request: WindowRequest, cx: &mut App) {
     if let Err(error) = open_window(request, cx) {
         eprintln!("[windows] opening a window: {error:#}");
     }
+}
+
+/// A click on the Dock icon without a window opens an empty one, as `app.on('activate')` does in app.ts.
+/// AppKit can deliver a click made while the app starts before `applicationDidFinishLaunching:`. Then there is no
+/// `AppState` yet and the click does nothing, as with app.ts `windowsMainService?.`: the start opens its own windows.
+fn reopen(cx: &mut App) {
+    if cx.has_global::<AppState>() && cx.windows().is_empty() {
+        open_window_or_log(WindowRequest::default(), cx);
+    }
+}
+
+#[gpui::test]
+fn a_dock_click_before_the_app_finished_launching_opens_no_window(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        assert!(!cx.has_global::<AppState>());
+        reopen(cx);
+        assert!(cx.windows().is_empty());
+    });
 }
 
 /// windowsMainService.ts `openInBrowserWindow`: a window with its own settings, storage, trust, extension host and
