@@ -767,7 +767,7 @@ pub fn column_at_visible(line: &str, target: f32, tab_size: usize) -> usize {
 }
 
 /// textModel.ts `_MODEL_SYNC_LIMIT`: 50 MB of UTF-16 units, the line ends counted.
-const MODEL_SYNC_LIMIT: usize = 50 * 1024 * 1024;
+pub(crate) const MODEL_SYNC_LIMIT: usize = 50 * 1024 * 1024;
 
 /// textModel.ts `_isTooLargeForSyncing`: the text is over `MODEL_SYNC_LIMIT`. A UTF-16 length is at most the UTF-8
 /// one, so only a long text needs counting.
@@ -1497,12 +1497,30 @@ impl EditorGroup {
         self.activate(index);
     }
 
-    /// The file of an editor placeholder, read again: its editors in every group show `document` where they are.
+    /// The file of an editor placeholder, read again: its placeholders in every group show `document` where they are.
     pub fn resolve_placeholder(&mut self, document: TextDocument) {
         let resolved = OpenEditor::new(document, false, 0, self.undo_redo.clone());
-        let is_placeholder = |editor: &OpenEditor| editor.document().is(&resolved.document().scheme, &resolved.document().path);
+        self.show_over_placeholders(resolved.model);
+    }
+
+    /// The text Open Anyway gave the file in one group, unsaved edits included, shown over its placeholders too. False
+    /// when no editor has the file's text.
+    pub fn resolve_placeholder_from_open(&mut self, scheme: &str, path: &Path) -> bool {
+        let open = self.all_editors().find(|editor| editor.document().is(scheme, path) && editor.document().open_error.is_none()).map(|editor| editor.model.clone());
+        let Some(model) = open else { return false };
+        self.show_over_placeholders(model);
+        true
+    }
+
+    /// An editor with text of its own, or a placeholder a workspace edit wrote to, keeps its model.
+    fn show_over_placeholders(&mut self, model: SharedModel) {
+        let (scheme, path) = {
+            let model = model.borrow();
+            (model.document.scheme.clone(), model.document.path.clone())
+        };
+        let is_placeholder = |editor: &OpenEditor| editor.document().is(&scheme, &path) && editor.document().open_error.is_some() && !editor.is_dirty();
         for editor in self.all_editors_mut().filter(|editor| is_placeholder(editor)) {
-            *editor = OpenEditor { sticky: editor.sticky, last_active: editor.last_active, ..OpenEditor::of_model(resolved.model.clone(), editor.preview, editor.model_id) };
+            *editor = OpenEditor { sticky: editor.sticky, last_active: editor.last_active, ..OpenEditor::of_model(model.clone(), editor.preview, editor.model_id) };
         }
     }
 

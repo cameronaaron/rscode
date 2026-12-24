@@ -170,9 +170,13 @@ impl Workbench {
         let unreadable = |error: std::io::Error| serialized_error(&format!("cannot open {}. Detail: Unable to read file '{}' ({error})", uri_string(scheme, path), path.display()));
         let requested = options["encoding"].as_str();
         // Open Anyway gives one group a text model of its own, and a workspace edit can reach a placeholder's: neither is replaced.
-        let is_placeholder = |editor: &OpenEditor| matches!(editor.document().open_error, Some(OpenError::Binary(_))) && !editor.is_dirty();
+        let is_placeholder = |editor: &OpenEditor| matches!(editor.document().open_error, Some(OpenError::Binary(_) | OpenError::TooLarge(_))) && !editor.is_dirty();
         let is_open = |placeholder: bool| self.editors.all_editors().any(|editor| editor.document().is(scheme, path) && is_placeholder(editor) == placeholder);
         if accept_text_only && is_open(true) && !is_open(false) {
+            // At most three bytes make a UTF-16 unit, so a file this long is over the sync limit: not worth reading.
+            if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 3 * crate::editor::MODEL_SYNC_LIMIT as u64) {
+                return Err(too_large());
+            }
             // `files_changed` leaves a placeholder alone: the file may be text by now.
             let bytes = self.read_bytes(scheme, path).map_err(unreadable)?;
             if encoding::detect(&bytes).seems_binary {
@@ -517,8 +521,10 @@ impl Workbench {
         // A placeholder that is open already, in any group, becomes the file's text too.
         let is_placeholder = |editor: &OpenEditor| matches!(editor.document().open_error, Some(OpenError::Binary(_) | OpenError::TooLarge(_))) && !editor.is_dirty();
         if !placeholder && self.editors.all_editors().any(|editor| editor.document().is(scheme, path) && is_placeholder(editor)) {
-            let document = self.read_document(scheme, path).map_err(|error| serialized_error(&format!("Unable to read file '{}' ({error})", path.display())))?;
-            self.editors.resolve_placeholder(document);
+            if !self.editors.resolve_placeholder_from_open(scheme, path) {
+                let document = self.read_document(scheme, path).map_err(|error| serialized_error(&format!("Unable to read file '{}' ({error})", path.display())))?;
+                self.editors.resolve_placeholder(document);
+            }
         }
         let pinned = options["pinned"] == json!(true);
         if let Some(index) = self.editors.editors.iter().position(|editor| editor.document().matches_tab_resource(scheme, path)) {

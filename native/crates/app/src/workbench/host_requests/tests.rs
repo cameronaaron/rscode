@@ -743,6 +743,11 @@ fn workbench_open_shows_the_placeholder_of_a_binary_file(cx: &mut TestAppContext
     open(&workbench, vec![file_uri(&large)], cx).unwrap();
     assert_eq!(active(cx), ("large.txt".to_owned(), Some(crate::editor::OpenError::TooLarge(1024 * 1024 + 1)), String::new()));
 
+    // `workbench.editorLargeFileConfirmation` is the editor's: `openTextDocument` still gets the text (extHostDocuments.ts).
+    workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadDocuments", "$tryOpenDocument", &[file_uri(&large), json!({}), Value::Null], window, cx)).unwrap();
+    let (_, open_error, text) = active(cx);
+    assert_eq!((open_error, text.len()), (None, 1024 * 1024 + 1));
+
     // A file that does not read is still an error for the caller.
     assert!(open(&workbench, vec![file_uri(&dir.join("gone.mov"))], cx).unwrap_err().to_string().contains("Unable to read file"));
     std::fs::remove_dir_all(dir).unwrap();
