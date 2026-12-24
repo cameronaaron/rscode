@@ -553,3 +553,44 @@ fn save_as_confirmations_follow_the_dialog_style(cx: &mut TestAppContext) {
     assert_eq!(saved.try_recv(), Ok(Some(false)), "Cancel keeps the file");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
 }
+
+/// textFileService.ts `doSaveAsTextFile` awaits the target's save: with a formatter on save, Save As answers once the
+/// file is written, and only then does the target take the draft's place. A draft edited meanwhile keeps its edits, and
+/// another tab picked meanwhile stays in front.
+#[gpui::test]
+fn save_as_waits_for_the_formatter(cx: &mut TestAppContext) {
+    let mut s = untitled("save-as-formatter", r#"{ "editor.formatOnSave": true }"#, cx);
+    s.workbench.update(s.cx, |workbench, _| workbench.language_features.register("$registerDocumentFormattingSupport", vec![json!(1), json!("*"), json!({ "value": "a.b" }), json!("B")]));
+    s.new_untitled_file(None);
+    s.new_untitled_file(None);
+    for (name, edited, switched) in [("plain.txt", false, false), ("edited.txt", true, false), ("switched.txt", false, true)] {
+        let target = s.dir.join(name);
+        s.new_untitled_file(None);
+        let draft = s.read(|workbench| workbench.editors.active().unwrap().document().path.clone());
+        s.set_value(draft.to_str().unwrap(), "a=1");
+        let mut saved = s.workbench.update(s.cx, |workbench, cx| workbench.save_as_to("untitled".into(), draft.clone(), target.clone(), super::SaveOptions::default(), cx));
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv(), Ok(None), "{name}: the formatter still runs");
+        assert!(s.is_dirty(&draft), "{name}");
+        if edited {
+            s.set_value(draft.to_str().unwrap(), "a=12");
+        }
+        if switched {
+            s.workbench.update(s.cx, |workbench, cx| { workbench.editors.activate(0); workbench.editors_changed(cx); });
+        }
+        let shown = s.read(|workbench| workbench.editors.active().unwrap().document().path.clone());
+        let format = s.host.try_iter().find(|message| message.method == "$provideDocumentFormattingEdits").expect("a format request");
+        let range = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 4 });
+        format.reply.unwrap().send(Ok(json!([{ "range": range, "text": "a = 1" }]))).unwrap();
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv(), Ok(Some(true)), "{name}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 1", "{name}");
+        let tabs = s.read(|workbench| workbench.editors.editors.iter().map(|tab| tab.document().path.clone()).collect::<Vec<_>>());
+        assert_eq!((tabs.contains(&target), tabs.contains(&draft)), (!edited, edited), "{name}");
+        let active = s.read(|workbench| workbench.editors.active().unwrap().document().path.clone());
+        assert_eq!(active, if edited || switched { shown } else { target }, "{name}");
+        if edited {
+            assert_eq!(s.read(|workbench| workbench.editors.model("untitled", &draft).unwrap().document().lines.concat()), "a=12");
+        }
+    }
+}
