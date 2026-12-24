@@ -355,6 +355,37 @@ fn a_custom_text_editor_over_an_open_placeholder_gets_the_file_s_text(cx: &mut T
     }
 }
 
+/// Open Anyway gave the second group the file's text, edited since: the custom text editor over the first group's
+/// placeholder takes that model, and the unsaved text stays.
+#[gpui::test]
+fn a_custom_text_editor_over_a_placeholder_keeps_the_unsaved_text_of_another_group(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let file = dir.join("folder/a.bin");
+    std::fs::write(&file, b"a\0\0\0b").unwrap();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    let extension = json!({ "id": "port.test", "location": { "scheme": "file", "path": "/ext" } });
+    let args = [extension, json!("test.text"), json!({}), json!({ "supportsMove": false }), json!(false)];
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.handle_custom_editors_request("$registerTextEditorProvider", &args, window, cx));
+        workbench.try_show_text_document(&resource(&dir), &json!({}), window, cx).unwrap();
+        drop(workbench.execute_command("workbench.action.splitEditor", Vec::new(), window, cx));
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.reopen_file_editor("file", &file, false, true, cx);
+        drop(workbench.execute_command("type", vec![json!({ "text": "unsaved " })], window, cx));
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.open_with_resolver(&resource(&dir), Some("test.text"), json!({ "position": 0 }), window, cx)));
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.custom_editor_over(workbench.editors.active_tab().unwrap()).is_some());
+        let tabs: Vec<_> = workbench.editors.all_tabs().map(|tab| (tab.document().open_error.clone(), tab.document().lines.concat(), tab.is_dirty())).collect();
+        assert_eq!(tabs, vec![(None, "unsaved a\0\0\0b".to_owned(), true); 2]);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// customEditorInput.ts: each editor of a custom text editor's resource has a webview of its own, the one opened in
 /// another group and the copy a split makes.
 #[gpui::test]
