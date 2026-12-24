@@ -3,7 +3,7 @@
 //! `suggestSavePath`), Save without Formatting, revert, and models following their file on disk
 //! (textFileEditorModelManager.ts and textFileEditorModel.ts `onDidFilesChange`, editorService.ts watchers).
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ use super::text_input::SavePhase;
 use crate::commands::Outcome;
 use crate::editor::model_service::compute_edits;
 use crate::editor::view_state::{self, ViewStates};
-use crate::editor::{EditReason, OpenEditor, OpenError, TextDocument, on_disk, uri_string};
+use crate::editor::{EditReason, OpenEditor, OpenError, TextDocument, TextModel, on_disk, uri_string};
 use crate::host_sync::FileJob;
 use crate::languages::{BINARY_TEXT_FILE_MODE, PLAINTEXT};
 use crate::notifications::{Action, Notification, Run, Severity};
@@ -106,6 +106,13 @@ pub(super) struct TextFiles {
     next_provider_reload: u64,
     /// The model the group's code editor showed at the last editors change (`onDidChangeModel`).
     shown_model: Option<u32>,
+}
+
+fn same_draft(before: &Option<Weak<RefCell<TextModel>>>, now: &Option<Weak<RefCell<TextModel>>>) -> bool {
+    match (before, now) {
+        (Some(before), Some(now)) => Weak::ptr_eq(before, now),
+        (before, now) => before.is_none() && now.is_none(),
+    }
 }
 
 impl Workbench {
@@ -552,6 +559,7 @@ impl Workbench {
             return self.save_custom_document_as(&path, cx);
         }
         let (sender, receiver) = oneshot::channel();
+        let draft = self.draft(&scheme, &path);
         let suggested = self.suggest_save_path(&scheme, &path);
         let picked = self.pick_file_to_save(suggested, cx);
         cx.spawn(async move |workbench, cx| {
@@ -559,7 +567,10 @@ impl Workbench {
                 let _ = sender.send(false);
                 return;
             };
-            let saved = workbench.update(cx, |workbench, cx| workbench.save_as_to(scheme, path, target, options, cx));
+            let saved = workbench.update(cx, |workbench, cx| match same_draft(&draft, &workbench.draft(&scheme, &path)) {
+                true => workbench.save_as_to(scheme, path, target, options, cx),
+                false => saved_already(false),
+            });
             let saved = match saved {
                 Ok(saved) => saved.await.unwrap_or(false),
                 Err(_) => false,
@@ -568,6 +579,12 @@ impl Workbench {
         })
         .detach();
         receiver
+    }
+
+    /// The model of an untitled editor. Its name is free once it is saved, so a dialog that is still open for it could
+    /// find a new draft there.
+    fn draft(&self, scheme: &str, path: &Path) -> Option<Weak<RefCell<TextModel>>> {
+        self.editors.model(scheme, path).filter(|_| scheme == "untitled").map(|editor| Rc::downgrade(&editor.model))
     }
 
     /// `saveAs(source, target)`: a read-only target asks to save anyway, an untitled model's associated file that
@@ -585,6 +602,7 @@ impl Workbench {
         } else {
             None
         };
+        let draft = self.draft(&scheme, &path);
         let readonly = self.readonly("file", &target).is_some();
         let associated = scheme == "untitled" && self.editors.model(&scheme, &path).is_some_and(|model| model.text_model().associated_file);
         let replace = associated && target == path && close_to.as_ref().map_or_else(|| target.exists(), |destination| destination.stat.is_some());
@@ -620,7 +638,7 @@ impl Workbench {
                             workbench.close_destination_unavailable(&target);
                             return saved_already(false);
                         }
-                        if options.close_guard().is_some_and(|origin| !origin.is_current(workbench)) {
+                        if options.close_guard().is_some_and(|origin| !origin.is_current(workbench)) || !same_draft(&draft, &workbench.draft(&scheme, &path)) {
                             return saved_already(false);
                         }
                         if readonly {

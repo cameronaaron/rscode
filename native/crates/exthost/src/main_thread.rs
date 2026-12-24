@@ -31,8 +31,8 @@ pub trait MainThread: Send {
     /// Sends what the workbench queued for the host since the last call.
     fn flush(&mut self, session: &mut Session);
 
-    /// Whether the session must look again without a wake: a cancellable request's caller cancels it by dropping its
-    /// receiver, which wakes nothing.
+    /// Whether the session must look again without a wake: an answer it deferred is still to come, or a cancellable
+    /// request's caller may cancel it by dropping its receiver, which wakes nothing.
     fn polls(&self) -> bool {
         false
     }

@@ -613,6 +613,12 @@ impl Session {
                 Outgoing::Reply(reply) => self.host.send(rpc::encode(&reply)),
             }
         }
+        // A deferred answer goes out while the session waits for a reply of its own too: `$startExtensionHost` waits for
+        // an eager extension, which may wait for its save.
+        if !self.waiting.busy && self.main_thread.as_ref().is_some_and(|main_thread| main_thread.polls()) {
+            self.flush_main_thread();
+            timeout = timeout.min(Duration::from_millis(20));
+        }
         if let Some(forward) = &mut self.forward {
             let mut answered = std::mem::take(&mut forward.held);
             answered.extend(forward.replies.try_iter());
@@ -1117,6 +1123,62 @@ mod tests {
         let (done, answer) = std::sync::mpsc::channel();
         std::thread::spawn(move || done.send(session.ask_workbench("workbench", "debugMemory", Vec::new())).unwrap());
         assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(5)).expect("ask_workbench hung"), Some(Ok(json!("answered"))));
+    }
+
+    /// An eager extension awaits a save, and `$startExtensionHost` answers once the extension is active.
+    #[test]
+    fn a_deferred_answer_goes_out_while_the_session_waits_for_a_reply() {
+        /// The save and when it is done: after the flush that ends its request.
+        #[derive(Default)]
+        struct DefersSaves(Option<(u32, Instant)>);
+        impl MainThread for DefersSaves {
+            fn handle(&mut self, session: &mut Session, _: &str, method: &str, _: &[Arg]) -> Option<Result<Reply, Value>> {
+                assert_eq!(method, "$trySaveDocument");
+                self.0 = Some((session.defer_reply(), Instant::now() + Duration::from_millis(50)));
+                None
+            }
+            fn flush(&mut self, session: &mut Session) {
+                if let Some((req, _)) = self.0.take_if(|(_, done)| *done <= Instant::now()) {
+                    session.reply(req, Ok(json!(true)));
+                }
+            }
+            fn polls(&self) -> bool {
+                self.0.is_some()
+            }
+        }
+
+        let (host, mut peer) = ExtensionHost::silent(crate::Inbox::default());
+        let mut session = Session::new(host);
+        session.main_thread = Some(Box::new(DefersSaves::default()));
+        std::thread::spawn(move || {
+            let send = |peer: &mut crate::Stream, id, message| {
+                let mut bytes = Vec::new();
+                crate::frame::encode_frame(&crate::frame::Frame { kind: crate::frame::FrameType::Regular, id, ack: 0, data: rpc::encode(&message) }, &mut bytes);
+                std::io::Write::write_all(peer, &bytes).unwrap();
+            };
+            send(&mut peer, 1, Message::Request { req: 7, rpc_id: crate::proxy_id("MainThreadDocuments"), method: "$trySaveDocument".into(), args: Vec::new(), cancellable: false });
+            let (mut reader, mut chunk, mut start) = (crate::frame::FrameReader::default(), vec![0; 64 * 1024], None);
+            loop {
+                while let Some(frame) = reader.next_frame().unwrap() {
+                    if frame.kind != crate::frame::FrameType::Regular {
+                        continue;
+                    }
+                    match rpc::decode(&frame.data) {
+                        Ok(Message::Request { req, .. }) => start = Some(req),
+                        Ok(Message::ReplyOk { req: 7, .. }) => {
+                            send(&mut peer, 2, Message::ReplyOk { req: start.expect("the start was sent first"), value: Reply::Empty });
+                        }
+                        _ => {}
+                    }
+                }
+                let read = std::io::Read::read(&mut peer, &mut chunk).unwrap();
+                if read == 0 {
+                    return;
+                }
+                reader.push(&chunk[..read]);
+            }
+        });
+        session.request("ExtHostExtensionService", "$startExtensionHost", Vec::new(), Some(Duration::from_secs(5))).expect("the save is answered");
     }
 
     // Issue 116: the reply to every model change the workbench sent stayed in `results`.

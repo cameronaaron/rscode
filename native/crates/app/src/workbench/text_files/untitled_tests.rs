@@ -179,6 +179,31 @@ fn close_save_as(s: &mut Untitled<'_>, destination: Option<PathBuf>) {
     s.cx.run_until_parked();
 }
 
+/// An extension may save a draft twice; the name is free after the first save, and a new draft takes it.
+#[gpui::test]
+fn a_second_save_dialog_of_a_saved_draft_leaves_the_new_draft_alone(cx: &mut TestAppContext) {
+    let mut s = untitled("second-save-dialog", "{}", cx);
+    s.workbench.update(s.cx, |w, _| w.skip_dialogs = false);
+    s.new_untitled_file(None);
+    s.set_value("Untitled-1", "first");
+    let uri = json!({ "scheme": "untitled", "path": "Untitled-1" });
+    let [mut first, mut second] = [(); 2].map(|()| s.workbench.update(s.cx, |w, cx| w.try_save_document(&uri, cx)).unwrap());
+    s.cx.run_until_parked();
+    let (saved, other) = (s.dir.join("first.txt"), s.dir.join("second.txt"));
+    s.cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    s.cx.run_until_parked();
+    assert_eq!(first.try_recv().unwrap(), Some(true));
+    assert_eq!(std::fs::read(&saved).unwrap(), b"first");
+
+    s.new_untitled_file(None);
+    s.set_value("Untitled-1", "new draft");
+    s.cx.simulate_new_path_selection(|_| Some(other.clone()));
+    s.cx.run_until_parked();
+    assert_eq!(second.try_recv().unwrap(), Some(false));
+    assert!(!other.exists());
+    assert!(s.is_dirty("Untitled-1"));
+}
+
 #[gpui::test]
 fn close_save_as_preserves_a_dirty_hard_link_destination(cx: &mut TestAppContext) {
     let mut s = untitled("close-save-hard-link", r#"{ "window.dialogStyle": "custom" }"#, cx);
