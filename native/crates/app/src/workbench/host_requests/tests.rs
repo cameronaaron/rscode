@@ -637,6 +637,13 @@ fn save_document_answers_after_the_save_dialog(cx: &mut TestAppContext) {
     requests.unbounded_send(crate::main_thread::HostRequest { proxy: "MainThreadDocuments", method: "$trySaveDocument".into(), args: vec![uri], reply }).unwrap();
     cx.run_until_parked();
     assert!(answer.try_recv().is_err(), "no answer while the save dialog is open");
+    // Another request of the host is answered meanwhile: a formatter may need it before the save goes on.
+    let other = dir.join("other.txt");
+    std::fs::write(&other, "other").unwrap();
+    let (reply, opened) = std::sync::mpsc::channel();
+    requests.unbounded_send(crate::main_thread::HostRequest { proxy: "MainThreadDocuments", method: "$tryOpenDocument".into(), args: vec![file_uri(&other), Value::Null, Value::Null, json!(true)], reply }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(opened.try_recv().unwrap().unwrap()["path"], file_uri(&other)["path"]);
     let target = dir.join("saved.txt");
     workbench.update_in(cx, |workbench, window, cx| {
         workbench.with_current_quick_input(window, cx, |input| input.edit_input(|input_box| input_box.set_value(target.to_string_lossy().into_owned())));

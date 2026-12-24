@@ -360,8 +360,16 @@ pub fn serve_main_thread_requests(mut requests: UnboundedReceiver<HostRequest>, 
             let request = ForwardedRequest { req: 0, proxy, method, args };
             let result = match workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(request, window, cx)) {
                 Ok(Outcome::Ready(result)) => result,
-                // A save waits on its dialogs; the session pumps meanwhile (main_thread.rs `ask_while_pumping`).
-                Ok(Outcome::Pending(pending)) => pending.await.unwrap_or_else(|_| Err(exthost::main_thread::serialized_error("Canceled"))),
+                // A save waits on its dialogs and formatter, which may need the answer to another request; the session sends
+                // it meanwhile (main_thread.rs `ask_while_pumping`).
+                Ok(Outcome::Pending(pending)) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = reply.send(pending.await.unwrap_or_else(|_| Err(exthost::main_thread::serialized_error("Canceled"))));
+                        })
+                        .detach();
+                    continue;
+                }
                 Err(_) => Err(exthost::main_thread::serialized_error("Canceled")),
             };
             let _ = reply.send(result);
