@@ -284,15 +284,18 @@ impl Workbench {
             };
             let saved = copied.is_ok();
             let _ = workbench.update(cx, |workbench, cx| match copied {
-                Ok(()) => workbench.in_window(cx, move |workbench, window, cx| {
-                    // The preview may have closed or moved to another group meanwhile.
-                    let Some((group, index)) = workbench.webview_editor_group(&handle) else { return };
-                    let panel = workbench.webview_panel_mut(&handle).expect("its editor is open");
-                    if panel.custom.as_ref().is_none_or(|custom| custom.resource != uri_value("file", &target)) {
-                        let tab = workbench.editors.group_tabs(group).0[index].model_id;
-                        workbench.replace_tab_with_file(group, tab, &target, window, cx);
-                    }
-                }),
+                Ok(()) => {
+                    workbench.file_copied_over(&target, cx);
+                    workbench.in_window(cx, move |workbench, window, cx| {
+                        // The preview may have closed or moved to another group meanwhile.
+                        let Some((group, index)) = workbench.webview_editor_group(&handle) else { return };
+                        let panel = workbench.webview_panel_mut(&handle).expect("its editor is open");
+                        if panel.custom.as_ref().is_none_or(|custom| custom.resource != uri_value("file", &target)) {
+                            let tab = workbench.editors.group_tabs(group).0[index].model_id;
+                            workbench.replace_tab_with_file(group, tab, &target, window, cx);
+                        }
+                    });
+                }
                 Err(error) => workbench.notify_copy_failed(&target, &error, cx),
             });
             let _ = sender.send(saved);
@@ -1175,6 +1178,35 @@ mod tests {
         cx.run_until_parked();
         workbench.read_with(cx, |workbench, _| assert_eq!(group_names(workbench, workbench.editors.id).0, ["b.png"]));
         other.read_with(cx, |other, _| assert!(other.editors.editors.is_empty())).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The target's clean text follows the copy, though the copy has the size and time of the file it replaced. Unsaved
+    /// text stays, and its save finds the file changed.
+    #[gpui::test]
+    fn save_as_over_an_open_text_file_reads_it_again(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-open", &[("a.png", "image"), ("clean.txt", "older"), ("dirty.txt", "older")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        for (target, edited, text) in [("clean.txt", false, "image"), ("dirty.txt", true, "unsaved older")] {
+            let target = dir.join(target);
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.open_file(target.clone(), true, window, cx);
+                if edited {
+                    workbench.update_model("file", &target, text, false, cx);
+                }
+                workbench.open_file(dir.join("a.png"), true, window, cx);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| Some(target.clone()));
+            cx.run_until_parked();
+            workbench.read_with(cx, |workbench, _| {
+                let model = workbench.editors.model("file", &target).unwrap();
+                assert_eq!((model.document().lines.concat(), model.is_dirty()), (text.to_owned(), edited), "{}", target.display());
+            });
+        }
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.files.save", Vec::new(), window, cx)));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(dir.join("dirty.txt")).unwrap(), "image");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
