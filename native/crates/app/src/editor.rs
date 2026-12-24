@@ -767,7 +767,7 @@ pub fn column_at_visible(line: &str, target: f32, tab_size: usize) -> usize {
 }
 
 /// textModel.ts `_MODEL_SYNC_LIMIT`: 50 MB of UTF-16 units, the line ends counted.
-pub(crate) const MODEL_SYNC_LIMIT: usize = 50 * 1024 * 1024;
+const MODEL_SYNC_LIMIT: usize = 50 * 1024 * 1024;
 
 /// textModel.ts `_isTooLargeForSyncing`: the text is over `MODEL_SYNC_LIMIT`. A UTF-16 length is at most the UTF-8
 /// one, so only a long text needs counting.
@@ -1506,21 +1506,32 @@ impl EditorGroup {
     /// The text Open Anyway gave the file in one group, unsaved edits included, shown over its placeholders too. False
     /// when no editor has the file's text.
     pub fn resolve_placeholder_from_open(&mut self, scheme: &str, path: &Path) -> bool {
-        let open = self.all_editors().find(|editor| editor.document().is(scheme, path) && editor.document().open_error.is_none()).map(|editor| editor.model.clone());
-        let Some(model) = open else { return false };
+        let open = self.model(scheme, path).filter(|editor| editor.document().open_error.is_none());
+        let Some(model) = open.map(|editor| editor.model.clone()) else { return false };
         self.show_over_placeholders(model);
         true
     }
 
-    /// An editor with text of its own, or a placeholder a workspace edit wrote to, keeps its model.
+    /// An editor with text of its own keeps its model.
     fn show_over_placeholders(&mut self, model: SharedModel) {
         let (scheme, path) = {
             let model = model.borrow();
             (model.document.scheme.clone(), model.document.path.clone())
         };
-        let is_placeholder = |editor: &OpenEditor| editor.document().is(&scheme, &path) && editor.document().open_error.is_some() && !editor.is_dirty();
+        let is_placeholder = |editor: &OpenEditor| editor.document().is(&scheme, &path) && editor.document().open_error.is_some();
         for editor in self.all_editors_mut().filter(|editor| is_placeholder(editor)) {
             *editor = OpenEditor { sticky: editor.sticky, last_active: editor.last_active, ..OpenEditor::of_model(model.clone(), editor.preview, editor.model_id) };
+        }
+    }
+
+    /// Text that never reached its file goes: every editor of the file shows `placeholder` again.
+    pub fn restore_placeholder(&mut self, placeholder: TextDocument) {
+        let placeholder = OpenEditor::new(placeholder, false, 0, self.undo_redo.clone());
+        let undo_key = placeholder.undo_key();
+        self.undo_redo.borrow_mut().remove_elements(&undo_key);
+        let (scheme, path) = (&placeholder.document().scheme.clone(), &placeholder.document().path.clone());
+        for editor in self.all_editors_mut().filter(|editor| editor.document().is(scheme, path)) {
+            *editor = OpenEditor { sticky: editor.sticky, last_active: editor.last_active, ..OpenEditor::of_model(placeholder.model.clone(), editor.preview, editor.model_id) };
         }
     }
 
@@ -1581,13 +1592,22 @@ impl EditorGroup {
         }
     }
 
-    /// The model of `scheme`/`path`, in an editor of any group or not; the active group's editor first.
+    /// The model of `scheme`/`path`, in an editor of any group or not; the active group's editor first. An editor
+    /// placeholder has no model upstream, so one answers only when no editor has the file's text.
     pub fn model(&self, scheme: &str, path: &Path) -> Option<&OpenEditor> {
-        self.all_editors().find(|editor| editor.document().is(scheme, path))
+        let mut placeholder = None;
+        for editor in self.all_editors().filter(|editor| editor.document().is(scheme, path)) {
+            if editor.document().open_error.is_none() {
+                return Some(editor);
+            }
+            placeholder = placeholder.or(Some(editor));
+        }
+        placeholder
     }
 
     pub fn model_mut(&mut self, scheme: &str, path: &Path) -> Option<&mut OpenEditor> {
-        self.all_editors_mut().find(|editor| editor.document().is(scheme, path))
+        let placeholder = self.model(scheme, path)?.document().open_error.is_some();
+        self.all_editors_mut().find(|editor| editor.document().is(scheme, path) && editor.document().open_error.is_some() == placeholder)
     }
 
     /// The tabs of every group, the active group's first; `editors` holds the active group's alone.
