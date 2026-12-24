@@ -688,13 +688,11 @@ fn a_waiting_save_as_closes_only_its_own_draft(cx: &mut TestAppContext) {
 fn save_as_replaces_an_untitled_editor_in_every_group_and_a_file_s_in_its_own(cx: &mut TestAppContext) {
     let mut s = untitled("save-as-split", r#"{ "editor.formatOnSave": true }"#, cx);
     s.workbench.update(s.cx, |workbench, _| workbench.language_features.register("$registerDocumentFormattingSupport", vec![json!(1), json!("*"), json!({ "value": "a.b" }), json!("B")]));
-    fn save_as(s: &mut Untitled, scheme: &str, source: &Path, target: &Path, meanwhile: &[&str]) {
+    fn save_as(s: &mut Untitled, scheme: &str, source: &Path, target: &Path, meanwhile: impl FnOnce(&mut Untitled)) {
         let mut saved = s.workbench.update(s.cx, |workbench, cx| workbench.save_as_to(scheme.into(), source.to_path_buf(), target.to_path_buf(), super::SaveOptions::default(), cx));
         s.cx.run_until_parked();
         assert_eq!(saved.try_recv(), Ok(None), "the formatter still runs");
-        for command in meanwhile {
-            s.run(command, vec![]);
-        }
+        meanwhile(s);
         for request in s.host.try_iter().filter(|message| message.method == "$provideDocumentFormattingEdits").collect::<Vec<_>>() {
             let _ = request.reply.unwrap().send(Ok(json!([])));
         }
@@ -709,7 +707,7 @@ fn save_as_replaces_an_untitled_editor_in_every_group_and_a_file_s_in_its_own(cx
     s.set_value(draft.to_str().unwrap(), "a=1");
     s.run("workbench.action.splitEditor", vec![]);
     let (first, second) = (s.dir.join("first.txt"), s.dir.join("second.txt"));
-    save_as(&mut s, "untitled", &draft, &first, &[]);
+    save_as(&mut s, "untitled", &draft, &first, |_| {});
     assert_eq!(tabs(&mut s), vec![vec![(first.clone(), "a=1".to_owned())]; 2]);
     let models = s.read(|workbench| workbench.editors.all_editors().filter(|editor| editor.document().path == first).map(|editor| std::rc::Rc::as_ptr(&editor.model)).collect::<std::collections::HashSet<_>>());
     assert_eq!(models.len(), 1, "both groups show one model");
@@ -719,9 +717,24 @@ fn save_as_replaces_an_untitled_editor_in_every_group_and_a_file_s_in_its_own(cx
     std::fs::write(&other, "other").unwrap();
     s.open_file(&other);
     s.run("workbench.action.previousEditorInGroup", vec![]);
-    save_as(&mut s, "file", &first, &second, &["workbench.action.closeActiveEditor"]);
+    save_as(&mut s, "file", &first, &second, |s| s.run("workbench.action.closeActiveEditor", vec![]));
     assert_eq!(std::fs::read_to_string(&second).unwrap(), "a=1");
-    assert_eq!(tabs(&mut s), [vec![(first, "a=1".to_owned())], vec![(other, "other".to_owned())]]);
+    assert_eq!(tabs(&mut s), [vec![(first.clone(), "a=1".to_owned())], vec![(other.clone(), "other".to_owned())]]);
+
+    // Closed and opened again in the same group meanwhile, on the model the other view kept: that is another tab.
+    s.open_file(&first);
+    save_as(&mut s, "file", &first, &second, |s| {
+        s.run("workbench.action.closeActiveEditor", vec![]);
+        s.open_file(&first);
+    });
+    assert_eq!(tabs(&mut s).concat().iter().filter(|(path, _)| *path == first).count(), 2);
+
+    // Moved to the other group with unsaved edits: they stay.
+    s.workbench.update(s.cx, |workbench, cx| workbench.update_model("file", &first, "b=2", false, cx));
+    save_as(&mut s, "file", &first, &second, |s| s.run("workbench.action.moveEditorToPreviousGroup", vec![]));
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "b=2");
+    assert_eq!(tabs(&mut s), [vec![(first.clone(), "b=2".to_owned())], vec![(other, "other".to_owned())]]);
+    assert!(s.read(|workbench| workbench.editors.model("file", &first).unwrap().is_dirty()));
 }
 
 /// modelService.ts `_onWillDispose`: a file closed while its Save As waits is disposed as any other, so it does not
