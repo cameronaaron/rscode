@@ -534,10 +534,11 @@ impl Workbench {
         self.in_window(cx, move |workbench, window, cx| workbench.close_notification(key, window, cx));
     }
 
-    /// Runs `run` with the workbench's window, for work a caller without one must do there.
+    /// Runs `run` with this workbench's window, for work a caller without one must do there.
     pub(super) fn in_window(&self, cx: &mut Context<Self>, run: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static) {
-        cx.spawn(async move |_, cx| {
-            let window = cx.update(|cx| cx.windows().into_iter().find_map(|window| window.downcast::<Workbench>()));
+        cx.spawn(async move |this, cx| {
+            let shows_this = |window: &gpui::WindowHandle<Workbench>, cx: &gpui::App| window.entity(cx).is_ok_and(|workbench| workbench.downgrade() == this);
+            let window = cx.update(|cx| cx.windows().into_iter().filter_map(|window| window.downcast::<Workbench>()).find(|window| shows_this(window, cx)));
             if let Some(window) = window {
                 let _ = window.update(cx, |workbench, window, cx| run(workbench, window, cx));
             }
@@ -1181,6 +1182,18 @@ impl Workbench {
         }
         self.text_files.orphaned.insert(path);
         cx.notify();
+    }
+
+    /// A copy replaced the file: a clean model reads it again, as `TextFileEditorInput.resolve` reloads the model it opens.
+    /// Unsaved text stays, and its next save finds the file changed.
+    pub(super) fn file_copied_over(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(model) = self.editors.model("file", path).filter(|model| model.document().open_error.is_none()) else { return };
+        let dirty = model.is_dirty();
+        // No file has this stat. The copy can have the one last seen: on macOS it keeps the source's time.
+        self.text_files.stats.insert(("file".into(), path.to_path_buf()), (SystemTime::UNIX_EPOCH, u64::MAX));
+        if !dirty {
+            self.reload_model("file", path, cx);
+        }
     }
 
     /// `resolveFromFile` after a change on disk: a file with the stat the model last saw is not read again

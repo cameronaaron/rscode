@@ -627,16 +627,34 @@ impl Workbench {
         outcome
     }
 
-    /// editorService.ts `save`: the file a Save As made replaces the tab, pinned, in the editor its name resolves to.
+    /// editorService.ts `save`: the file a Save As made replaces the tab, pinned, in the editor its name resolves to. As in
+    /// editorGroupView.ts `replaceEditors`, only the group's active editor has its replacement shown and focused.
     pub(super) fn replace_tab_with_file(&mut self, group: u32, tab: u32, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.editors.group_tabs(group).0.iter().position(|editor| editor.model_id == tab) else { return };
+        let active_group = self.editors.id;
+        // `group_tabs` answers the active group for one that has closed.
+        if group != active_group && self.editors.group(group).is_none() {
+            return;
+        }
+        let (tabs, active) = self.editors.group_tabs(group);
+        let Some(index) = tabs.iter().position(|editor| editor.model_id == tab) else { return };
+        let shown_tab = active.filter(|active| *active != index).map(|active| tabs[active].model_id);
         let (resource, options) = (uri_value("file", target), json!({ "pinned": true }));
         let custom = self.custom_editor_for("file", target).filter(|view_type| media_kind(view_type).is_none() && !self.is_notebook_type(view_type));
         if let Some(view_type) = custom.filter(|view_type| !self.exceeds_max_file_size(view_type, &[("file", target)])) {
             // Its extension may have to start first.
-            drop(self.queue_custom_editor(view_type, resource, None, options, PendingPlacement::Replace(group, tab), window, cx));
+            if let Outcome::Pending(opened) = self.queue_custom_editor(view_type, resource, None, options, PendingPlacement::Replace(group, tab), window, cx) {
+                cx.spawn(async move |workbench, cx| {
+                    let Ok(Err(error)) = opened.await else { return };
+                    let _ = workbench.update(cx, |workbench, cx| {
+                        workbench.notify_error(error["message"].as_str().unwrap_or("Unable to open the editor").to_owned());
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             return;
         }
+        let focused = window.focused(cx);
         self.activate_group(group);
         self.editors.close(index);
         // The file opens in this group, so closing its only editor does not close it (`closeEmptyGroups`).
@@ -644,6 +662,17 @@ impl Workbench {
         self.editors_changed(cx);
         self.open_file_in_active_group("file", target.to_path_buf(), true, window, cx);
         self.take_replaced_place(group, index, cx);
+        let Some(shown) = shown_tab.and_then(|shown| self.editors.group_tabs(group).0.iter().position(|editor| editor.model_id == shown)) else { return };
+        if self.editors.id == group {
+            self.editors.activate(shown);
+        }
+        if self.editors.group(active_group).is_some() {
+            self.activate_group(active_group);
+        }
+        if let Some(focused) = focused {
+            window.focus(&focused, cx);
+        }
+        self.editors_changed(cx);
     }
 
     /// The editor a reopen opened in the active group takes the place of the one it closed there, pinned.

@@ -275,7 +275,7 @@ impl Workbench {
                 let read = workbench.update(cx, |workbench, _| workbench.host.read_file(media));
                 match read {
                     Ok(read) => match read.await {
-                        Ok(Ok(bytes)) => cx.background_executor().spawn(async move { std::fs::write(copy, bytes).map_err(|error| error.to_string()) }).await,
+                        Ok(Ok(bytes)) => cx.background_executor().spawn(async move { files::disk::write_over(&copy, &bytes).map_err(|error| error.to_string()) }).await,
                         Ok(Err(error)) => Err(error.to_string()),
                         Err(_) => Err("Canceled".to_owned()),
                     },
@@ -284,15 +284,18 @@ impl Workbench {
             };
             let saved = copied.is_ok();
             let _ = workbench.update(cx, |workbench, cx| match copied {
-                Ok(()) => workbench.in_window(cx, move |workbench, window, cx| {
-                    // The preview may have closed or moved to another group meanwhile.
-                    let Some((group, index)) = workbench.webview_editor_group(&handle) else { return };
-                    let panel = workbench.webview_panel_mut(&handle).expect("its editor is open");
-                    if panel.custom.as_ref().is_none_or(|custom| custom.resource != uri_value("file", &target)) {
-                        let tab = workbench.editors.group_tabs(group).0[index].model_id;
-                        workbench.replace_tab_with_file(group, tab, &target, window, cx);
-                    }
-                }),
+                Ok(()) => {
+                    workbench.file_copied_over(&target, cx);
+                    workbench.in_window(cx, move |workbench, window, cx| {
+                        // The preview may have closed or moved to another group meanwhile.
+                        let Some((group, index)) = workbench.webview_editor_group(&handle) else { return };
+                        let panel = workbench.webview_panel_mut(&handle).expect("its editor is open");
+                        if panel.custom.as_ref().is_none_or(|custom| custom.resource != uri_value("file", &target)) {
+                            let tab = workbench.editors.group_tabs(group).0[index].model_id;
+                            workbench.replace_tab_with_file(group, tab, &target, window, cx);
+                        }
+                    });
+                }
                 Err(error) => workbench.notify_copy_failed(&target, &error, cx),
             });
             let _ = sender.send(saved);
@@ -1129,6 +1132,126 @@ mod tests {
                 assert_eq!(std::fs::read(path).unwrap(), bytes, "{}", path.display());
             }
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn save_as_workbench(cx: &mut gpui::Context<Workbench>) -> Workbench {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx)
+    }
+
+    /// A folder with the files, each with its text and the same modification time.
+    fn save_as_folder(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("code-gpui-media-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+            std::fs::File::options().write(true).open(dir.join(file)).unwrap().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).unwrap();
+        }
+        dir
+    }
+
+    /// The name each tab of the group shows, the group's active tab, and whether the group is the active one.
+    fn group_names(workbench: &Workbench, group: u32) -> (Vec<String>, Option<usize>, bool) {
+        let (tabs, active) = workbench.editors.group_tabs(group);
+        let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        let shown = |editor: &crate::editor::OpenEditor| match workbench.webview_panels.panels.iter().find(|panel| panel.shows(editor)) {
+            Some(panel) => name(Path::new(&panel.media.as_ref().unwrap().resource.path)),
+            None => name(&editor.document().path),
+        };
+        (tabs.iter().map(shown).collect(), active, workbench.editors.id == group)
+    }
+
+    /// editorGroupView.ts `replaceEditors`: a preview that is no longer its group's active editor is replaced without
+    /// being shown, and the group in use stays active. A group that has closed has nothing to replace.
+    #[gpui::test]
+    fn save_as_keeps_the_editor_selected_meanwhile(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-selected", &[("a.png", "image"), ("a.txt", "text"), ("b.txt", "text")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            workbench.open_file(dir.join("a.txt"), true, window, cx);
+            workbench.editors.activate(0);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            workbench.editors.activate(1);
+        });
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.png")));
+        cx.run_until_parked();
+        let first = workbench.read_with(cx, |workbench, _| workbench.editors.id);
+        let names = |group: u32, cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| group_names(workbench, group));
+        let tabs = |first: &str| vec![first.to_owned(), "a.txt".to_owned()];
+        assert_eq!(names(first, cx), (tabs("b.png"), Some(1), true));
+
+        for (target, active_tab, first_stays_active) in [("c.png", 1, false), ("d.png", 0, true)] {
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.activate_group(first);
+                workbench.editors.activate(0);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+                workbench.editors.activate(active_tab);
+                match workbench.groups_in_grid_order()[..] {
+                    [_, second] => workbench.activate_group(second),
+                    _ => drop(workbench.execute_command("workbench.action.splitEditorRight", Vec::new(), window, cx)),
+                }
+            });
+            cx.simulate_new_path_selection(|_| Some(dir.join(target)));
+            cx.run_until_parked();
+            assert_eq!(names(first, cx), (tabs(target), Some(active_tab), first_stays_active), "{target}");
+        }
+
+        workbench.update_in(cx, |workbench, window, cx| {
+            let tab = workbench.editors.active_tab().unwrap().model_id;
+            workbench.replace_tab_with_file(u32::MAX - 7, tab, &dir.join("b.txt"), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(names(first, cx), (tabs("d.png"), Some(0), true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// With several windows open the copy replaces the preview in the window that shows it.
+    #[gpui::test]
+    fn save_as_replaces_the_preview_in_its_own_window(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-window", &[("a.png", "image")]);
+        let other = cx.add_window(|_, cx| save_as_workbench(cx));
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+        });
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.png")));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| assert_eq!(group_names(workbench, workbench.editors.id).0, ["b.png"]));
+        other.read_with(cx, |other, _| assert!(other.editors.editors.is_empty())).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The target's clean text follows the copy, though the copy has the size and time of the file it replaced. Unsaved
+    /// text stays, and its save finds the file changed.
+    #[gpui::test]
+    fn save_as_over_an_open_text_file_reads_it_again(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-open", &[("a.png", "image"), ("clean.txt", "older"), ("dirty.txt", "older")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        for (target, edited, text) in [("clean.txt", false, "image"), ("dirty.txt", true, "unsaved older")] {
+            let target = dir.join(target);
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.open_file(target.clone(), true, window, cx);
+                if edited {
+                    workbench.update_model("file", &target, text, false, cx);
+                }
+                workbench.open_file(dir.join("a.png"), true, window, cx);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| Some(target.clone()));
+            cx.run_until_parked();
+            workbench.read_with(cx, |workbench, _| {
+                let model = workbench.editors.model("file", &target).unwrap();
+                assert_eq!((model.document().lines.concat(), model.is_dirty()), (text.to_owned(), edited), "{}", target.display());
+            });
+        }
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.files.save", Vec::new(), window, cx)));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(dir.join("dirty.txt")).unwrap(), "image");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
