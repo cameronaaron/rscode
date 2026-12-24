@@ -227,11 +227,8 @@ impl Workbench {
     /// `CustomEditorInput.saveAs`: the save dialog, `$onSaveAs` to the target, and the editor reopened on it
     /// (`rename`).
     pub(super) fn save_custom_document_as(&mut self, path: &Path, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+        let Some(index) = self.custom_document_of(path) else { return self.save_media_preview_as(path, cx) };
         let (sender, receiver) = oneshot::channel();
-        let Some(index) = self.custom_document_of(path) else {
-            let _ = sender.send(false);
-            return receiver;
-        };
         let document = &self.webview_panels.custom_editors.documents[index];
         let (resource, view_type, editable) = (document.resource.clone(), document.view_type.clone(), document.editable);
         let source = uri_parts(&resource).map(|(_, path)| path).unwrap_or_default();
