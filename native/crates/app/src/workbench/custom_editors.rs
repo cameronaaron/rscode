@@ -642,7 +642,7 @@ impl Workbench {
         // The file opens in this group, so closing its only editor does not close it (`closeEmptyGroups`).
         self.editors.closed_last_editor = false;
         self.editors_changed(cx);
-        drop(self.open_with_resolver(&resource, None, options, window, cx));
+        self.open_file_in_active_group("file", target.to_path_buf(), true, window, cx);
         self.take_replaced_place(group, index, cx);
     }
 
