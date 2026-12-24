@@ -369,19 +369,46 @@ fn saving_a_placeholder_keeps_the_file(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// textFileService.ts `doSaveAsTextFile`: a binary target is replaced, also when its placeholder is open.
+/// A binary file open as a placeholder is not replaced by a Save As: nothing changes until its tab is closed.
 #[gpui::test]
-fn save_as_over_an_open_placeholder_writes_the_text(cx: &mut TestAppContext) {
+fn save_as_over_an_open_placeholder_changes_nothing(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("save-as-over-placeholder", "{}", cx);
-    let (source, target) = (dir.join("a.txt"), dir.join("b.bin"));
+    let (source, target, bytes) = (dir.join("a.txt"), dir.join("b.bin"), b"\0\0\0\x14ftypqt  ");
     std::fs::write(&source, "one").unwrap();
-    std::fs::write(&target, b"\0\0\0\x14ftypqt  ").unwrap();
-    open(&workbench, &target, cx);
+    std::fs::write(&target, bytes).unwrap();
     open(&workbench, &source, cx);
-    assert!(workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)));
-    assert_eq!((std::fs::read_to_string(&source).unwrap(), std::fs::read_to_string(&target).unwrap()), ("one".to_owned(), "one".to_owned()));
-    assert_eq!(active_text(&workbench, cx), ("one".to_owned(), false));
-    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().open_error.is_none()));
+    open(&workbench, &target, cx);
+    let save_as = |workbench: &mut Workbench, cx: &mut gpui::Context<Workbench>| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx);
+    assert!(!workbench.update(cx, save_as));
+    let shown = workbench.read_with(cx, |workbench, _| (workbench.editors.active().unwrap().document().open_error.clone(), workbench.notifications.model.items.first().map(|item| item.message.text())));
+    let message = "Failed to save 'b.bin': The file is not displayed in the text editor because it is either binary or uses an unsupported text encoding.";
+    assert_eq!(shown, (Some(crate::editor::OpenError::Binary(bytes.len() as u64)), Some(message.to_owned())));
+    assert_eq!(std::fs::read(&target).unwrap(), bytes);
+    run(&workbench, "workbench.action.closeActiveEditor", Vec::new(), cx);
+    assert!(workbench.update(cx, save_as));
+    assert_eq!((std::fs::read_to_string(&target).unwrap(), active_text(&workbench, cx)), ("one".to_owned(), ("one".to_owned(), false)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A Save As to a missing file whose placeholder is open creates it, unless the path is read-only.
+#[gpui::test]
+fn save_as_to_a_missing_file_with_a_placeholder_creates_it(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("save-as-missing", r#"{ "files.readonlyInclude": { "**/locked.txt": true } }"#, cx);
+    let source = dir.join("a.txt");
+    std::fs::write(&source, "one").unwrap();
+    for (name, writes) in [("locked.txt", false), ("new.txt", true)] {
+        let target = dir.join(name);
+        open(&workbench, &source, cx);
+        let saved = workbench.update(cx, |workbench, cx| {
+            let document = workbench.read_file_editor_document("file", &target, false, false);
+            assert_eq!(document.open_error, Some(crate::editor::OpenError::NotFound));
+            workbench.editors.open(document, false);
+            workbench.editors_changed(cx);
+            workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)
+        });
+        assert_eq!((saved, target.exists()), (writes, writes), "{name}");
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "one");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -429,38 +456,6 @@ fn save_as_over_a_placeholder_takes_the_text_model_of_another_group(cx: &mut Tes
     assert_eq!(texts(cx), vec![(None, "one".to_owned()); 2]);
     run(&workbench, "undo", Vec::new(), cx);
     assert_eq!(texts(cx), vec![(None, "unsaved a\0\0\0b".to_owned()); 2]);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-/// A Save As over a placeholder writes before the placeholder goes: a folder, or a file that changed since it was
-/// opened, stays with its placeholder. The next Save As replaces the changed file.
-#[gpui::test]
-fn save_as_over_a_placeholder_that_cannot_be_written_changes_nothing(cx: &mut TestAppContext) {
-    let (dir, workbench, cx) = workbench_in("save-as-over-changed", "{}", cx);
-    let (source, folder, target) = (dir.join("a.txt"), dir.join("folder"), dir.join("b.bin"));
-    std::fs::write(&source, "one").unwrap();
-    std::fs::create_dir(&folder).unwrap();
-    std::fs::write(&target, b"a\0\0\0b").unwrap();
-    open(&workbench, &source, cx);
-    for path in [&folder, &target] {
-        open(&workbench, path, cx);
-        if path == &target {
-            std::fs::write(&target, b"newer\0\0\0").unwrap();
-            let later = std::time::SystemTime::now() + Duration::from_secs(10);
-            std::fs::File::options().write(true).open(&target).unwrap().set_modified(later).unwrap();
-        }
-        workbench.update(cx, |workbench, cx| {
-            workbench.notifications.model.items.clear();
-            assert!(!workbench.do_save_as("file", &source, path.clone(), Default::default(), cx));
-            assert!(workbench.editors.active().unwrap().document().open_error.is_some());
-            assert_eq!(workbench.notifications.model.items.len(), 1);
-        });
-        assert_eq!(active_text(&workbench, cx), (String::new(), false));
-    }
-    assert!(folder.is_dir());
-    assert_eq!(std::fs::read(&target).unwrap(), b"newer\0\0\0");
-    assert!(workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)));
-    assert_eq!((std::fs::read_to_string(&target).unwrap(), active_text(&workbench, cx)), ("one".to_owned(), ("one".to_owned(), false)));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
