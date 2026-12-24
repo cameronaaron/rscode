@@ -385,23 +385,20 @@ fn save_as_over_an_open_placeholder_writes_the_text(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// bulkTextEdits.ts resolves its models without the editor's size limit: an edit of a too large file's placeholder
-/// starts from the file's text, and one of a binary file is rejected.
+/// A workspace edit does not start from a placeholder's empty document, and rejects before it opens another file.
 #[gpui::test]
-fn a_workspace_edit_of_a_placeholder_starts_from_the_file(cx: &mut TestAppContext) {
-    let (dir, workbench, cx) = workbench_in("edit-placeholder", r#"{ "workbench.editorLargeFileConfirmation": 0.001 }"#, cx);
-    let (binary, large) = (dir.join("a.bin"), dir.join("large.txt"));
+fn a_workspace_edit_of_a_placeholder_is_rejected(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("edit-placeholder", "{}", cx);
+    let (text, binary) = (dir.join("a.txt"), dir.join("b.bin"));
+    std::fs::write(&text, "one").unwrap();
     std::fs::write(&binary, b"a\0\0\0b").unwrap();
-    std::fs::write(&large, "a".repeat(4096)).unwrap();
-    let mut edit = |path: &Path| {
-        open(&workbench, path, cx);
-        let range = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 });
-        let edits = json!([{ "resource": { "scheme": "file", "path": path.to_string_lossy() }, "textEdit": { "range": range, "text": "x" } }]);
-        let applied = workbench.update(cx, |workbench, cx| workbench.apply_workspace_text_edits(&edits, &json!([]), files::operations::new_undo_group(), None, cx));
-        (applied.is_ok(), active_text(&workbench, cx))
-    };
-    assert_eq!(edit(&binary), (false, (String::new(), false)));
-    assert_eq!(edit(&large), (true, (format!("x{}", "a".repeat(4096)), true)));
+    open(&workbench, &binary, cx);
+    let range = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 });
+    let edit = |path: &Path| json!({ "resource": { "scheme": "file", "path": path.to_string_lossy() }, "textEdit": { "range": range, "text": "x" } });
+    let applied = workbench.update(cx, |workbench, cx| workbench.apply_workspace_text_edits(&json!([edit(&text), edit(&binary)]), &json!([]), files::operations::new_undo_group(), None, cx));
+    assert!(applied.is_err());
+    assert_eq!(active_text(&workbench, cx), (String::new(), false));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &text).is_none()));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -435,33 +432,35 @@ fn save_as_over_a_placeholder_takes_the_text_model_of_another_group(cx: &mut Tes
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A Save As over a placeholder that cannot write keeps the text for Overwrite; Revert brings the placeholder back
-/// instead of reading the binary file as text, so a save after it writes nothing.
+/// `doSaveAsTextFile` deletes a binary target first: one that cannot be deleted keeps its bytes and its placeholder. One
+/// that does not read is not deleted.
+#[cfg(unix)]
 #[gpui::test]
-fn reverting_a_failed_save_as_over_a_placeholder_shows_it_again(cx: &mut TestAppContext) {
+fn save_as_over_a_placeholder_that_cannot_be_deleted_changes_nothing(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
     let (dir, workbench, cx) = workbench_in("save-as-over-locked", "{}", cx);
-    let (source, target) = (dir.join("a.txt"), dir.join("b.bin"));
-    let bytes = b"\0\0\0\x14ftypqt  ";
+    let (source, folder) = (dir.join("a.txt"), dir.join("locked"));
+    let (target, bytes) = (folder.join("b.bin"), b"\0\0\0\x14ftypqt  ");
+    std::fs::create_dir(&folder).unwrap();
     std::fs::write(&source, "one").unwrap();
     std::fs::write(&target, bytes).unwrap();
-    let unlocked = std::fs::metadata(&target).unwrap().permissions();
-    let mut locked = unlocked.clone();
-    locked.set_readonly(true);
-    std::fs::set_permissions(&target, locked).unwrap();
+    let unread = dir.join("unread");
+    std::fs::create_dir(&unread).unwrap();
     open(&workbench, &source, cx);
+    open(&workbench, &unread, cx);
+    assert!(!workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, unread.clone(), Default::default(), cx)));
+    assert!(unread.is_dir());
+    workbench.update(cx, |workbench, _| workbench.notifications.model.items.clear());
     open(&workbench, &target, cx);
-    assert!(!workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)));
-    assert_eq!(active_text(&workbench, cx), ("one".to_owned(), true));
-    let uri = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().uri());
-    run(&workbench, "workbench.files.action.revertModel", vec![uri], cx);
-    std::fs::set_permissions(&target, unlocked).unwrap();
-    run(&workbench, "undo", Vec::new(), cx);
-    run(&workbench, "workbench.action.files.save", Vec::new(), cx);
-    let shown = workbench.read_with(cx, |workbench, _| {
-        let editor = workbench.editors.active().unwrap();
-        (editor.document().open_error.clone(), editor.document().lines.concat(), editor.is_dirty(), workbench.notifications.model.items.len())
-    });
-    assert_eq!(shown, (Some(crate::editor::OpenError::Binary(bytes.len() as u64)), String::new(), false, 0));
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Root deletes there all the same.
+    let enforced = std::fs::write(folder.join("probe"), "").is_err();
+    let saved = enforced && workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx));
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!saved);
+    let shown = workbench.read_with(cx, |workbench, _| (workbench.editors.active().unwrap().document().open_error.clone(), workbench.notifications.model.items.len()));
+    assert_eq!(shown, (Some(crate::editor::OpenError::Binary(bytes.len() as u64)), usize::from(enforced)));
+    assert_eq!(active_text(&workbench, cx), (String::new(), false));
     assert_eq!(std::fs::read(&target).unwrap(), bytes);
     std::fs::remove_dir_all(dir).unwrap();
 }
