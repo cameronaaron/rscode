@@ -390,25 +390,46 @@ fn save_as_over_an_open_placeholder_changes_nothing(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A Save As to a missing file whose placeholder is open creates it, unless the path is read-only.
+/// A Save As to a missing file whose placeholder is open. A read-only path keeps the placeholder. After a write that
+/// fails the tab has the text, which Retry writes, but not over a file created since.
 #[gpui::test]
-fn save_as_to_a_missing_file_with_a_placeholder_creates_it(cx: &mut TestAppContext) {
+fn save_as_to_a_missing_file_with_a_placeholder(cx: &mut TestAppContext) {
+    use crate::editor::OpenError;
     let (dir, workbench, cx) = workbench_in("save-as-missing", r#"{ "files.readonlyInclude": { "**/locked.txt": true } }"#, cx);
     let source = dir.join("a.txt");
     std::fs::write(&source, "one").unwrap();
-    for (name, writes) in [("locked.txt", false), ("new.txt", true)] {
-        let target = dir.join(name);
+    let save_as = |target: &Path, before: &dyn Fn(), cx: &mut VisualTestContext| {
         open(&workbench, &source, cx);
-        let saved = workbench.update(cx, |workbench, cx| {
-            let document = workbench.read_file_editor_document("file", &target, false, false);
-            assert_eq!(document.open_error, Some(crate::editor::OpenError::NotFound));
+        workbench.update(cx, |workbench, cx| {
+            let document = workbench.read_file_editor_document("file", target, false, false);
+            assert_eq!(document.open_error, Some(OpenError::NotFound));
             workbench.editors.open(document, false);
             workbench.editors_changed(cx);
-            workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)
-        });
-        assert_eq!((saved, target.exists()), (writes, writes), "{name}");
+            before();
+            let saved = workbench.do_save_as("file", &source, target.to_path_buf(), Default::default(), cx);
+            (saved, workbench.editors.model("file", target).unwrap().document().open_error.clone())
+        })
+    };
+    let (locked, new, late, text) = (dir.join("locked.txt"), dir.join("new.txt"), dir.join("late.bin"), dir.join("late.txt"));
+    assert_eq!(save_as(&locked, &|| (), cx), (false, Some(OpenError::NotFound)));
+    assert!(!locked.exists());
+    assert_eq!(save_as(&new, &|| (), cx), (true, None));
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "one");
+    assert_eq!(save_as(&late, &|| std::fs::write(&late, b"a\0\0\0b").unwrap(), cx), (false, Some(OpenError::NotFound)));
+    assert_eq!(std::fs::read(&late).unwrap(), b"a\0\0\0b");
+    assert_eq!(save_as(&text, &|| std::fs::write(&text, "late").unwrap(), cx), (true, None));
+    assert_eq!(std::fs::read_to_string(&text).unwrap(), "one");
+    for (folder, created, left) in [("retry", None, "one"), ("conflict", Some("someone else's"), "someone else's")] {
+        let target = dir.join(folder).join("b.txt");
+        assert_eq!(save_as(&target, &|| (), cx), (false, None), "{folder}");
+        std::fs::create_dir(dir.join(folder)).unwrap();
+        if let Some(created) = created {
+            std::fs::write(&target, created).unwrap();
+        }
+        let uri = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &target).unwrap().document().uri());
+        run(&workbench, "workbench.files.action.saveModel", vec![uri], cx);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), left, "{folder}");
     }
-    assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "one");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
