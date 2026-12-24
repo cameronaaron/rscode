@@ -719,6 +719,13 @@ impl Workbench {
         self.notify_error(format!("Cannot safely save '{name}' while closing. The destination is open, read-only, or has changed. Try Save As or choose a different destination."));
     }
 
+    /// A Save As that copies the file has no model for `show_save_error` to retry.
+    pub(super) fn notify_copy_failed(&mut self, target: &Path, error: &str, cx: &mut Context<Self>) {
+        let name = target.file_name().unwrap_or(target.as_os_str()).to_string_lossy();
+        self.notify_error(crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#genericSaveError", "Failed to save '{0}': {1}", &[&name, error]));
+        cx.notify();
+    }
+
     /// `doSaveAsTextFile` and `editorService.saveAs`: the target's model takes the source's text, encoding, more
     /// specific language, indentation and EOL and is saved; then the source reverts and the target's editor
     /// takes the source editor's place with its cursors and scroll.

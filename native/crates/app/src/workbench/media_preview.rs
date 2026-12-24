@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures::channel::oneshot;
 use gpui::{Context, Window};
 use serde_json::{Value, json};
 
@@ -248,6 +249,56 @@ impl Workbench {
             });
         })
         .detach();
+    }
+
+    /// mediaPreviewSaveAs.ts `saveMediaFileAs`: the save dialog, the file copied to the target, and the target opened in
+    /// place of the preview, in the editor its name resolves to (`rename`).
+    pub(super) fn save_media_preview_as(&mut self, path: &Path, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+        let (sender, receiver) = oneshot::channel();
+        let preview = self.webview_panels.panels.iter().find(|panel| panel.scheme == WEBVIEW_PANEL_SCHEME && panel.path == path);
+        let Some((handle, media)) = preview.and_then(|panel| Some((panel.handle.clone(), panel.media.as_ref()?.resource.clone()))) else {
+            let _ = sender.send(false);
+            return receiver;
+        };
+        let source = PathBuf::from(crate::uri::fs_path("file", &media.authority, &media.path));
+        let picked = self.pick_file_to_save(source.clone(), cx);
+        cx.spawn(async move |workbench, cx| {
+            let Ok(Some(target)) = picked.await else {
+                let _ = sender.send(false);
+                return;
+            };
+            let copy = target.clone();
+            let copied = if media.scheme == "file" {
+                cx.background_executor().spawn(async move { files::disk::copy_over(&source, &copy).map_err(|error| error.to_string()) }).await
+            } else {
+                // Another provider's file, as git's: read through the host.
+                let read = workbench.update(cx, |workbench, _| workbench.host.read_file(media));
+                match read {
+                    Ok(read) => match read.await {
+                        Ok(Ok(bytes)) => cx.background_executor().spawn(async move { std::fs::write(copy, bytes).map_err(|error| error.to_string()) }).await,
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(_) => Err("Canceled".to_owned()),
+                    },
+                    Err(_) => return,
+                }
+            };
+            let saved = copied.is_ok();
+            let _ = workbench.update(cx, |workbench, cx| match copied {
+                Ok(()) => workbench.in_window(cx, move |workbench, window, cx| {
+                    // The preview may have closed or moved to another group meanwhile.
+                    let Some((group, index)) = workbench.webview_editor_group(&handle) else { return };
+                    let panel = workbench.webview_panel_mut(&handle).expect("its editor is open");
+                    if panel.custom.as_ref().is_none_or(|custom| custom.resource != uri_value("file", &target)) {
+                        let tab = workbench.editors.group_tabs(group).0[index].model_id;
+                        workbench.replace_tab_with_file(group, tab, &target, window, cx);
+                    }
+                }),
+                Err(error) => workbench.notify_copy_failed(&target, &error, cx),
+            });
+            let _ = sender.send(saved);
+        })
+        .detach();
+        receiver
     }
 
     /// A message a preview's page posted: mediaPlayerEditorInput.ts `webview.onMessage`, and the image viewer's
@@ -1033,6 +1084,52 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("imagePreview.reopenAsPreview", Vec::new(), window, cx)));
         cx.run_until_parked();
         assert_eq!(schemes(cx), [WEBVIEW_PANEL_SCHEME]);
+    }
+
+    /// mediaPreviewSaveAs.ts `saveMediaFileAs`: the file is copied and its copy opens in place of the preview, in the
+    /// editor the new name resolves to. The file itself as the target changes nothing.
+    #[gpui::test]
+    fn save_as_copies_the_file_and_opens_the_copy(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let dir = std::env::temp_dir().join(format!("code-gpui-media-save-as-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/webviews/image.png")).unwrap();
+        let (image, text) = (dir.join("a.png"), dir.join("a.txt"));
+        std::fs::write(&image, &bytes).unwrap();
+        std::fs::write(&text, "text").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(image.clone(), true, window, cx);
+            workbench.open_file(text.clone(), true, window, cx);
+        });
+        cx.run_until_parked();
+        // The resource each tab shows, and the active one.
+        let tabs = |cx: &mut gpui::VisualTestContext| {
+            workbench.read_with(cx, |workbench, _| {
+                let resource = |editor: &crate::editor::OpenEditor| match workbench.webview_panels.panels.iter().find(|panel| panel.shows(editor)) {
+                    Some(panel) => (panel.view_type.clone(), PathBuf::from(&panel.media.as_ref().unwrap().resource.path)),
+                    None => (String::new(), editor.document().path.clone()),
+                };
+                (workbench.editors.editors.iter().map(resource).collect::<Vec<_>>(), workbench.editors.active_index())
+            })
+        };
+        let preview = |path: &Path| (IMAGE_PREVIEW_EDITOR_ID.to_owned(), path.to_path_buf());
+        let text_tab = |path: &Path| (String::new(), path.to_path_buf());
+        for (target, first) in [(None, preview(&image)), (Some(&image), preview(&image)), (Some(&dir.join("b.png")), preview(&dir.join("b.png"))), (Some(&dir.join("c.bin")), text_tab(&dir.join("c.bin")))] {
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.editors.activate(0);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| target.cloned());
+            cx.run_until_parked();
+            assert_eq!(tabs(cx), (vec![first, text_tab(&text)], Some(0)), "{target:?}");
+            for path in target.into_iter().chain([&image]) {
+                assert_eq!(std::fs::read(path).unwrap(), bytes, "{}", path.display());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// mediaPreview.contribution.ts registers without `singlePerResource`: opening an image previewed in another
