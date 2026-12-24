@@ -481,6 +481,17 @@ fn network_interfaces() -> Vec<(String, bool)> {
     addresses
 }
 
+/// `LLADDR` of net/if_dl.h: the link-layer address in the bytes of a `sockaddr_dl`, after the interface's name in
+/// `sdl_data`. None when the lengths the record states run past its end.
+#[cfg(target_os = "macos")]
+fn link_address(record: &[u8]) -> Option<&[u8]> {
+    use std::mem::offset_of;
+    let name_length = *record.get(offset_of!(libc::sockaddr_dl, sdl_nlen))? as usize;
+    let address_length = *record.get(offset_of!(libc::sockaddr_dl, sdl_alen))? as usize;
+    let start = offset_of!(libc::sockaddr_dl, sdl_data) + name_length;
+    record.get(start..start + address_length)
+}
+
 #[cfg(unix)]
 fn network_interfaces() -> Vec<(String, bool)> {
     let mut macs: HashMap<String, String> = HashMap::new();
@@ -509,13 +520,10 @@ fn network_interfaces() -> Vec<(String, bool)> {
                 }
                 #[cfg(target_os = "macos")]
                 libc::AF_LINK => {
-                    let link = &*(entry.ifa_addr as *const libc::sockaddr_dl);
-                    let start = link.sdl_nlen as usize;
-                    // `sdl_data` is declared 12 bytes but runs past them: the name, then the address.
-                    let data = link.sdl_data.as_ptr() as *const u8;
-                    let bytes: Vec<u8> = (0..link.sdl_alen as usize).map(|index| *data.add(start + index)).collect();
-                    if bytes.len() == 6 {
-                        macs.insert(name, bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(":"));
+                    // The whole record, `sa_len` bytes: longer than `sockaddr_dl` when the name and the address need it.
+                    let record = std::slice::from_raw_parts(entry.ifa_addr.cast::<u8>(), (*entry.ifa_addr).sa_len as usize);
+                    if let Some(address) = link_address(record).filter(|address| address.len() == 6) {
+                        macs.insert(name, address.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(":"));
                     }
                 }
                 libc::AF_INET | libc::AF_INET6 => addresses.push((name, entry.ifa_flags & libc::IFF_LOOPBACK as u32 != 0)),

@@ -38,6 +38,26 @@ fn linux_machine_reads_proc() {
     assert!(!machine.release.is_empty());
 }
 
+/// `sdl_data` is declared 12 bytes, which a name longer than 6 leaves too short for a MAC address.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_link_address_is_read_inside_its_record() {
+    let record = |name: &str, address: &[u8]| {
+        let mut bytes = vec![0, libc::AF_LINK as u8, 0, 0, 0, name.len() as u8, address.len() as u8, 0];
+        bytes.extend(name.bytes());
+        bytes.extend(address);
+        bytes
+    };
+    let mac = [2, 0, 0, 0, 0, 1];
+    assert_eq!(link_address(&record("en0", &mac)), Some(&mac[..]));
+    assert_eq!(link_address(&record("bridge0", &mac)), Some(&mac[..]));
+    assert_eq!(link_address(&record("lo0", &[])), Some(&[][..]));
+    // The stated lengths end one byte after the record.
+    let bytes = record("bridge0", &mac);
+    assert_eq!(link_address(&bytes[..bytes.len() - 1]), None);
+    assert_eq!(link_address(&bytes[..4]), None);
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_machine_reads_the_registry_memory_and_adapters() {
