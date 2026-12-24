@@ -327,6 +327,34 @@ fn a_custom_text_editor_keeps_the_text_of_a_binary_file(cx: &mut TestAppContext)
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The placeholder a normal open left, in this group or another, gives way to the text the provider needs.
+#[gpui::test]
+fn a_custom_text_editor_over_an_open_placeholder_gets_the_file_s_text(cx: &mut TestAppContext) {
+    for other_group in [false, true] {
+        let dir = scratch();
+        std::fs::write(dir.join("folder/a.bin"), b"a\0\0\0b").unwrap();
+        let (workbench, _receiver, cx) = open(cx, &dir);
+        let extension = json!({ "id": "port.test", "location": { "scheme": "file", "path": "/ext" } });
+        let args = [extension, json!("test.text"), json!({}), json!({ "supportsMove": false }), json!(false)];
+        workbench.update_in(cx, |workbench, window, cx| {
+            drop(workbench.handle_custom_editors_request("$registerTextEditorProvider", &args, window, cx));
+            workbench.try_show_text_document(&resource(&dir), &json!({}), window, cx).unwrap();
+        });
+        assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().open_error.is_some()));
+        let options = if other_group { json!({ "position": -2 }) } else { json!({}) };
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.open_with_resolver(&resource(&dir), Some("test.text"), options, window, cx)));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.groups_in_grid_order().len(), 1 + usize::from(other_group));
+            assert!(workbench.custom_editor_over(workbench.editors.active_tab().unwrap()).is_some());
+            for editor in workbench.editors.all_editors().filter(|editor| editor.document().scheme == "file") {
+                assert_eq!((editor.document().open_error.clone(), editor.document().lines.concat()), (None, "a\0\0\0b".to_owned()));
+            }
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// customEditorInput.ts: each editor of a custom text editor's resource has a webview of its own, the one opened in
 /// another group and the copy a split makes.
 #[gpui::test]
