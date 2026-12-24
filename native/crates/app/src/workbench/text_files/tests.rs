@@ -344,6 +344,45 @@ fn save_without_formatting_skips_the_save_participants(cx: &mut TestAppContext) 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// textFileService.ts `save`: a placeholder has no text model, so a save writes nothing. Its empty document is not
+/// written over the file, nor over another one by Save As.
+#[gpui::test]
+fn saving_a_placeholder_keeps_the_file(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("save-placeholder", r#"{ "workbench.editorLargeFileConfirmation": 0.001 }"#, cx);
+    let (binary, large) = (b"\0\0\0\x14ftypqt  ".to_vec(), vec![b'a'; 4096]);
+    let target = dir.join("target.txt");
+    std::fs::write(&target, "target").unwrap();
+    for (name, bytes) in [("a.bin", &binary), ("large.txt", &large)] {
+        let file = dir.join(name);
+        std::fs::write(&file, bytes).unwrap();
+        open(&workbench, &file, cx);
+        assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().open_error.is_some()), "{name}");
+        for command in ["workbench.action.files.save", "workbench.action.files.saveWithoutFormatting", "workbench.action.files.saveAs"] {
+            run(&workbench, command, Vec::new(), cx);
+            assert_eq!(std::fs::read(&file).unwrap().len(), bytes.len(), "{command} of {name}");
+        }
+        assert!(!workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &file, target.clone(), Default::default(), cx)), "{name}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "target", "Save As of {name}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// textFileService.ts `doSaveAsTextFile`: a binary target is replaced, also when its placeholder is open.
+#[gpui::test]
+fn save_as_over_an_open_placeholder_writes_the_text(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("save-as-over-placeholder", "{}", cx);
+    let (source, target) = (dir.join("a.txt"), dir.join("b.bin"));
+    std::fs::write(&source, "one").unwrap();
+    std::fs::write(&target, b"\0\0\0\x14ftypqt  ").unwrap();
+    open(&workbench, &target, cx);
+    open(&workbench, &source, cx);
+    assert!(workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)));
+    assert_eq!((std::fs::read_to_string(&source).unwrap(), std::fs::read_to_string(&target).unwrap()), ("one".to_owned(), "one".to_owned()));
+    assert_eq!(active_text(&workbench, cx), ("one".to_owned(), false));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().open_error.is_none()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn clean_models_follow_their_file_and_deleted_files_orphan_them(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("on-disk", "{}", cx);
