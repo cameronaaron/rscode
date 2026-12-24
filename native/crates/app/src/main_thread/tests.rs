@@ -240,60 +240,82 @@ fn a_waiting_save_holds_back_no_other_request() {
     session.join().unwrap();
 }
 
-/// A content provider the workbench's queue waits for awaits a save that was answered before: the answer goes out
-/// meanwhile, after the messages queued before it.
+/// The workbench's queue waits for a content provider, which awaits two saves: one was answered before, the other needs
+/// its formatter first. The messages, the formatter's result and the answers pass meanwhile, the queue's own work does not.
 #[test]
-fn a_save_s_answer_goes_out_while_the_queue_waits_for_a_provider() {
+fn saves_are_answered_while_the_queue_waits_for_a_provider() {
     let (host, mut peer) = ExtensionHost::silent(Inbox::default());
     let mut session = Session::new(host);
     let (to_session, messages) = std::sync::mpsc::channel();
     let extensions = WindowExtensions { builtins: Vec::new(), user: UserExtensions::new(std::env::temp_dir(), "1.151.0"), running: Vec::new(), proposed_api: ProposedApi::unbuilt() };
     let mut main_thread = WorkbenchMainThread { events: futures::channel::mpsc::unbounded().0, requests: futures::channel::mpsc::unbounded().0, outbox: WorkbenchOutbox::new(messages), content_providers: Default::default(), extensions };
     main_thread.content_providers.register(json!(1), "virtual".into());
-    let (save, answer) = std::sync::mpsc::channel();
-    main_thread.outbox.lock().unwrap().saves.push((8, answer));
+    let [first_save, second_save] = [8, 9].map(|req| {
+        let (save, answer) = std::sync::mpsc::channel();
+        main_thread.outbox.lock().unwrap().saves.push((req, answer));
+        save
+    });
     session.main_thread = Some(Box::new(main_thread));
-    let (reply, mut content) = futures::channel::oneshot::channel();
-    let message = |proxy, method, args, reply| crate::host_sync::HostMessage { proxy, method, args, reply, cancellable: false, files: None, extensions: None };
-    to_session.send(message("ExtHostDocuments", "$acceptModelSaved", Vec::new(), None)).unwrap();
-    to_session.send(message("workbench", "resolveTextContent", vec![json!({ "scheme": "virtual", "path": "/a.txt" })], Some(reply))).unwrap();
-    to_session.send(message("ExtHostDocuments", "$acceptDirtyStateChanged", Vec::new(), None)).unwrap();
-    save.send(Ok(json!(true))).unwrap();
+    let send = |proxy, method, args| {
+        let (reply, answer) = futures::channel::oneshot::channel();
+        to_session.send(crate::host_sync::HostMessage { proxy, method, args, reply: Some(reply), cancellable: false, files: None, extensions: None }).unwrap();
+        answer
+    };
+    let _saved = send("ExtHostDocuments", "$acceptModelSaved", Vec::new());
+    let contents = ["/a.txt", "/b.txt"].map(|path| send("workbench", "resolveTextContent", vec![json!({ "scheme": "virtual", "path": path })]));
+    let _dirty = send("ExtHostDocuments", "$acceptDirtyStateChanged", Vec::new());
+    let formatted = send("ExtHostLanguageFeatures", "$provideDocumentFormattingEdits", Vec::new());
+    first_save.send(Ok(json!(true))).unwrap();
     std::thread::spawn(move || session.flush_main_thread());
 
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let (mut reader, mut chunk, mut sent, mut provide) = (FrameReader::default(), vec![0; 64 * 1024], Vec::new(), None);
-    while sent.len() < 4 {
+    let mut host = peer.try_clone().unwrap();
+    let (mut reader, mut chunk) = (FrameReader::default(), vec![0; 64 * 1024]);
+    let mut next = || loop {
         let Some(frame) = reader.next_frame().unwrap() else {
-            let read = peer.read(&mut chunk).unwrap_or_else(|error| panic!("after {sent:?}: {error}"));
+            let read = peer.read(&mut chunk).expect("the session goes on");
             reader.push(&chunk[..read]);
             continue;
         };
-        if frame.kind != FrameType::Regular {
-            continue;
-        }
-        match rpc::decode(&frame.data) {
-            Ok(Message::Request { req, method, .. }) => {
-                if method == "$provideTextDocumentContent" {
-                    provide = Some(req);
-                }
-                sent.push(method);
+        if frame.kind == FrameType::Regular {
+            match rpc::decode(&frame.data) {
+                Ok(Message::Request { req, method, .. }) => return (method, req),
+                Ok(Message::ReplyOk { req, .. }) => return ("answer".into(), req),
+                _ => {}
             }
-            Ok(Message::ReplyOk { req, .. }) => sent.push(format!("answer {req}")),
-            _ => {}
         }
-    }
-    assert_eq!(sent, ["$acceptModelSaved", "$provideTextDocumentContent", "$acceptDirtyStateChanged", "answer 8"]);
-    let mut bytes = Vec::new();
-    encode_frame(&Frame { kind: FrameType::Regular, id: 1, ack: 0, data: rpc::encode(&Message::ReplyOk { req: provide.unwrap(), value: Reply::Json(json!("text")) }) }, &mut bytes);
-    peer.write_all(&bytes).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let content = loop {
-        if let Some(content) = content.try_recv().unwrap() {
-            break content;
-        }
-        assert!(Instant::now() < deadline, "the content never came");
-        std::thread::sleep(Duration::from_millis(5));
     };
-    assert_eq!(content, Ok(json!("text")));
+    let mut id = 0;
+    let mut answer = |req, value| {
+        id += 1;
+        let mut bytes = Vec::new();
+        encode_frame(&Frame { kind: FrameType::Regular, id, ack: 0, data: rpc::encode(&Message::ReplyOk { req, value: Reply::Json(value) }) }, &mut bytes);
+        host.write_all(&bytes).unwrap();
+    };
+    let result = |mut receiver: futures::channel::oneshot::Receiver<Result<serde_json::Value, serde_json::Value>>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(result) = receiver.try_recv().unwrap() {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "no result");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert_eq!(next().0, "$acceptModelSaved");
+    let (method, provide) = next();
+    assert_eq!(method, "$provideTextDocumentContent");
+    assert_eq!(next().0, "$acceptDirtyStateChanged");
+    let (method, format) = next();
+    assert_eq!(method, "$provideDocumentFormattingEdits");
+    assert_eq!(next(), ("answer".into(), 8));
+    answer(format, json!([]));
+    assert_eq!(result(formatted), Ok(json!([])));
+    second_save.send(Ok(json!(true))).unwrap();
+    assert_eq!(next(), ("answer".into(), 9));
+    answer(provide, json!("a"));
+    let (method, provide) = next();
+    assert_eq!(method, "$provideTextDocumentContent", "the second one waited for its turn");
+    answer(provide, json!("b"));
+    assert_eq!(contents.map(result), [Ok(json!("a")), Ok(json!("b"))]);
 }
