@@ -786,9 +786,18 @@ impl Workbench {
             }
             None => {
                 self.editors.activate(index);
-                let model = self.editors.models.iter().position(|model| model.document().is("file", target)).expect("opened by the save");
-                self.editors.show_model(model, false);
-                self.editors.close(index);
+                match self.editors.models.iter().position(|model| model.document().is("file", target)) {
+                    Some(model) => {
+                        self.editors.show_model(model, false);
+                        self.editors.close(index);
+                    }
+                    // Only another group shows it: one model for both.
+                    None => {
+                        let model = self.editors.model("file", target).expect("opened by the save").model.clone();
+                        self.editors.replace_model(index, model);
+                        self.editors.pin(index);
+                    }
+                }
             }
         }
     }

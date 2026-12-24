@@ -510,3 +510,21 @@ fn a_branch_switch_with_many_tabs_takes_less_than_a_frame(cx: &mut TestAppContex
     assert!(times[10] < 16., "median {:.2} ms, the gate is 16 ms", times[10]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A Save As over a file whose only editor is in another group shows it in the source's place too, one model in both.
+#[gpui::test]
+fn save_as_over_a_file_open_in_another_group(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("save-as-other-group", "{}", cx);
+    let (source, target) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&source, "one").unwrap();
+    std::fs::write(&target, "two").unwrap();
+    open(&workbench, &target, cx);
+    crate::workbench::editor_groups::tests::move_active_editor_to_another_group(&workbench, cx);
+    open(&workbench, &source, cx);
+    assert!(workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "one");
+    type_text(&workbench, "new ", cx);
+    let tabs = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().filter(|tab| tab.document().scheme == "file").map(|tab| (tab.document().path.clone(), tab.document().lines.concat(), tab.preview)).collect::<Vec<_>>());
+    assert_eq!(tabs, vec![(target.clone(), "new one".to_owned(), false); 2]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
