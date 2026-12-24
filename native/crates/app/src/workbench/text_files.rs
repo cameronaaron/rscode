@@ -1113,6 +1113,18 @@ impl Workbench {
         cx.notify();
     }
 
+    /// A copy replaced the file: a clean model reads it again, as `TextFileEditorInput.resolve` reloads the model it opens.
+    /// Unsaved text stays, and its next save finds the file changed.
+    pub(super) fn file_copied_over(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(model) = self.editors.model("file", path).filter(|model| model.document().open_error.is_none()) else { return };
+        let dirty = model.is_dirty();
+        // No file has this stat. The copy can have the one last seen: on macOS it keeps the source's time.
+        self.text_files.stats.insert(("file".into(), path.to_path_buf()), (SystemTime::UNIX_EPOCH, u64::MAX));
+        if !dirty {
+            self.reload_model("file", path, cx);
+        }
+    }
+
     /// `resolveFromFile` after a change on disk: a file with the stat the model last saw is not read again
     /// (`FILE_NOT_MODIFIED_SINCE`), else its text replaces the model's as `updateModel` does and the model is clean.
     fn reload_model(&mut self, scheme: &str, path: &Path, cx: &mut Context<Self>) {
