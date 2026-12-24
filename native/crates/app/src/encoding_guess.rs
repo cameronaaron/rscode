@@ -31,14 +31,18 @@ pub fn set_app_root(root: &Path) {
 /// The encoding `detectEncodingFromBuffer` reports for a resource: its BOM or UTF-16 zero bytes, else jschardet's
 /// guess when `auto_guess` (the read option) or `files.autoGuessEncoding` is on for it and the bytes do not seem binary.
 pub fn detect(bytes: &[u8], settings: &Settings, path: Option<&Path>, auto_guess: bool) -> Option<String> {
-    let overrides = Overrides { resource: path, ..Overrides::default() };
-    let auto_guess = auto_guess || settings.get_value(Some("files.autoGuessEncoding"), &overrides) == Some(Value::Bool(true));
-    let candidates = settings.get_value(Some("files.candidateGuessEncodings"), &overrides);
-    detect_from_buffer(bytes, auto_guess, candidates)
+    let (configured, candidates) = guess_options(settings, path);
+    detect_from_buffer(bytes, auto_guess || configured, candidates)
 }
 
-/// `detectEncodingFromBuffer`.
-fn detect_from_buffer(bytes: &[u8], auto_guess: bool, candidates: Option<Value>) -> Option<String> {
+/// `files.autoGuessEncoding` and `files.candidateGuessEncodings` for a resource.
+pub fn guess_options(settings: &Settings, path: Option<&Path>) -> (bool, Option<Value>) {
+    let overrides = Overrides { resource: path, ..Overrides::default() };
+    (settings.get_value(Some("files.autoGuessEncoding"), &overrides) == Some(Value::Bool(true)), settings.get_value(Some("files.candidateGuessEncodings"), &overrides))
+}
+
+/// `detectEncodingFromBuffer`. A guess waits for the worker.
+pub fn detect_from_buffer(bytes: &[u8], auto_guess: bool, candidates: Option<Value>) -> Option<String> {
     let detected = encoding::detect(bytes);
     if !auto_guess || detected.encoding.is_some() || detected.seems_binary {
         return detected.encoding.map(str::to_string);
