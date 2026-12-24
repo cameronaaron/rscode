@@ -259,6 +259,8 @@ impl Workbench {
         {
             return empty(OpenError::TooLarge(metadata.len()));
         }
+        // Before the read, as `read_bytes`.
+        let stat = stat(path);
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return empty(OpenError::NotFound),
@@ -267,7 +269,7 @@ impl Workbench {
         if !as_text && encoding::detect(&bytes).seems_binary {
             return empty(OpenError::Binary(bytes.len() as u64));
         }
-        if let Some(stat) = stat(path) {
+        if let Some(stat) = stat {
             self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
         }
         let document = TextDocument::from_bytes(scheme, path, &bytes, None, &self.languages, &settings);

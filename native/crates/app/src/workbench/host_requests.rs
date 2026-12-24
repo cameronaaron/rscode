@@ -488,8 +488,19 @@ impl Workbench {
         Ok(json!(true))
     }
 
-    /// `$tryShowTextDocument`: opens the model in the group, preview unless pinned, and returns the editor's id.
+    /// `$tryShowTextDocument`: opens the model in the group, preview unless pinned, and returns the editor's id. A file
+    /// that is binary or too large opens as its placeholder, as from the Explorer (textFileEditor.ts `setInput`).
     pub(crate) fn try_show_text_document(&mut self, uri: &Value, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> HostResult {
+        self.show_text_document(uri, options, true, window, cx)
+    }
+
+    /// `try_show_text_document` for the text editor under a custom text editor, whose provider edits the file's text:
+    /// a placeholder's empty model would replace it on save.
+    pub(super) fn show_custom_text_document(&mut self, uri: &Value, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> HostResult {
+        self.show_text_document(uri, options, false, window, cx)
+    }
+
+    fn show_text_document(&mut self, uri: &Value, options: &Value, placeholder: bool, window: &mut Window, cx: &mut Context<Self>) -> HostResult {
         // A notebook cell's document shows in its notebook's editor.
         if uri["scheme"] == crate::notebook::CELL_SCHEME
             && let Some(shown) = self.show_notebook_of_cell(uri, options, window, cx)
@@ -523,7 +534,11 @@ impl Workbench {
             let document = self.layout_settings_document(path).map_err(|error| serialized_error(&error))?;
             self.editors.open(document, !pinned);
         } else if on_disk(scheme) {
-            let document = self.read_document(scheme, path).map_err(|error| serialized_error(&format!("Unable to read file '{}' ({error})", path.display())))?;
+            let document = match placeholder.then(|| self.read_file_editor_document(scheme, path, false, false)) {
+                Some(document) if !matches!(document.open_error, Some(OpenError::NotFound | OpenError::Failed)) => document,
+                // The caller hears why a file does not read.
+                _ => self.read_document(scheme, path).map_err(|error| serialized_error(&format!("Unable to read file '{}' ({error})", path.display())))?,
+            };
             self.editors.open(document, !pinned);
         } else {
             return Err(serialized_error(&format!("Unable to resolve resource {scheme}:{}", path.display())));

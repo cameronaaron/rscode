@@ -305,6 +305,28 @@ fn a_custom_document_with_multiple_editors_opens_one_more_in_the_active_group(cx
     assert_eq!((first, second), (vec![WEBVIEW_PANEL_SCHEME.to_owned(), "file".to_owned()], vec!["file".to_owned(), WEBVIEW_PANEL_SCHEME.to_owned()]));
 }
 
+/// A custom text editor's provider gets the text of a file that seems binary: over a placeholder's empty model a save
+/// would empty the file.
+#[gpui::test]
+fn a_custom_text_editor_keeps_the_text_of_a_binary_file(cx: &mut TestAppContext) {
+    let dir = scratch();
+    std::fs::write(dir.join("folder/a.bin"), b"a\0\0\0b").unwrap();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    let extension = json!({ "id": "port.test", "location": { "scheme": "file", "path": "/ext" } });
+    let args = [extension, json!("test.text"), json!({}), json!({ "supportsMove": false }), json!(false)];
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.handle_custom_editors_request("$registerTextEditorProvider", &args, window, cx));
+        drop(workbench.open_with_resolver(&resource(&dir), Some("test.text"), json!({}), window, cx));
+    });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active_tab().unwrap();
+        assert!(workbench.custom_editor_over(editor).is_some());
+        assert_eq!((editor.document().open_error.clone(), editor.document().lines.concat()), (None, "a\0\0\0b".to_owned()));
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// customEditorInput.ts: each editor of a custom text editor's resource has a webview of its own, the one opened in
 /// another group and the copy a split makes.
 #[gpui::test]

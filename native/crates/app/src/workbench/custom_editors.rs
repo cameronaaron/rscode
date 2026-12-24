@@ -1032,7 +1032,7 @@ impl Workbench {
             // The selection goes to the panel (`$revealCustomTextEditorRange`), not to the text model under it.
             let mut options = options.clone();
             options["selection"] = Value::Null;
-            self.try_show_text_document(resource, &options, window, cx)?;
+            self.show_custom_text_document(resource, &options, window, cx)?;
             let tab = self.editors.active_tab().expect("just shown").model_id;
             let handle = self.attach_custom_text_editor(tab, view_type, custom)?;
             self.editors_changed(cx);
