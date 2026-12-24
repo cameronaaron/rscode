@@ -1164,6 +1164,51 @@ mod tests {
         (tabs.iter().map(shown).collect(), active, workbench.editors.id == group)
     }
 
+    /// editorGroupView.ts `replaceEditors`: a preview that is no longer its group's active editor is replaced without
+    /// being shown, and the group in use stays active. A group that has closed has nothing to replace.
+    #[gpui::test]
+    fn save_as_keeps_the_editor_selected_meanwhile(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-selected", &[("a.png", "image"), ("a.txt", "text"), ("b.txt", "text")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            workbench.open_file(dir.join("a.txt"), true, window, cx);
+            workbench.editors.activate(0);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            workbench.editors.activate(1);
+        });
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.png")));
+        cx.run_until_parked();
+        let first = workbench.read_with(cx, |workbench, _| workbench.editors.id);
+        let names = |group: u32, cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| group_names(workbench, group));
+        let tabs = |first: &str| vec![first.to_owned(), "a.txt".to_owned()];
+        assert_eq!(names(first, cx), (tabs("b.png"), Some(1), true));
+
+        for (target, active_tab, first_stays_active) in [("c.png", 1, false), ("d.png", 0, true)] {
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.activate_group(first);
+                workbench.editors.activate(0);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+                workbench.editors.activate(active_tab);
+                match workbench.groups_in_grid_order()[..] {
+                    [_, second] => workbench.activate_group(second),
+                    _ => drop(workbench.execute_command("workbench.action.splitEditorRight", Vec::new(), window, cx)),
+                }
+            });
+            cx.simulate_new_path_selection(|_| Some(dir.join(target)));
+            cx.run_until_parked();
+            assert_eq!(names(first, cx), (tabs(target), Some(active_tab), first_stays_active), "{target}");
+        }
+
+        workbench.update_in(cx, |workbench, window, cx| {
+            let tab = workbench.editors.active_tab().unwrap().model_id;
+            workbench.replace_tab_with_file(u32::MAX - 7, tab, &dir.join("b.txt"), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(names(first, cx), (tabs("d.png"), Some(0), true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// With several windows open the copy replaces the preview in the window that shows it.
     #[gpui::test]
     fn save_as_replaces_the_preview_in_its_own_window(cx: &mut gpui::TestAppContext) {
