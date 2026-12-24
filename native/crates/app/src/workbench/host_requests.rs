@@ -27,6 +27,7 @@ use crate::editor::{
 use crate::commands::Outcome;
 use crate::editor::decoration_types::TextDecoration;
 use crate::editor::injected_text::InjectionOwner;
+use crate::encoding_guess;
 use crate::languages::Languages;
 use crate::host_sync::snapshot_id;
 
@@ -183,12 +184,13 @@ impl Workbench {
     /// is read and decoded in the background, and one that is over the sync limit by its size alone is not read.
     pub(crate) fn try_open_text_document(&mut self, uri: Value, options: Value, provider_content: Value, ignore_path_case: bool, cx: &mut Context<Self>) -> Outcome {
         const MAX_READS: usize = 3;
-        let uri = if ignore_path_case { self.first_casing(&uri).unwrap_or(uri) } else { uri };
-        let Some((scheme, path, size)) = self.large_file_to_read(&uri, &provider_content) else {
+        let mut uri = if ignore_path_case { self.first_casing(&uri).unwrap_or(uri) } else { uri };
+        let Some((scheme, mut path, size)) = self.large_file_to_read(&uri, &provider_content) else {
             return Outcome::Ready(self.open_document_model(&uri, &options, &provider_content, ignore_path_case, true, None, cx));
         };
         // A UTF-16 unit takes at most four bytes (GB18030).
-        if size > 4 * MODEL_SYNC_LIMIT as u64 {
+        const MAX_SIZE: u64 = 4 * MODEL_SYNC_LIMIT as u64;
+        if size > MAX_SIZE {
             return Outcome::Ready(Err(too_large(&scheme, &path)));
         }
         let host = self.extension_host_starts;
@@ -197,43 +199,65 @@ impl Workbench {
             let mut reads = 0;
             let opened = loop {
                 reads += 1;
-                let read = async {
-                    // As `read_bytes`: the stat from before the read.
-                    let read = cx.background_executor().spawn({
-                        let path = path.clone();
-                        async move {
-                            let stat = stat(&path);
-                            let too_large = stat.is_some_and(|(_, size)| size > 4 * MODEL_SYNC_LIMIT as u64);
-                            (!too_large).then(|| (stat, std::fs::read(&path)))
+                let Ok((auto_guess, candidates)) = workbench.update(cx, |workbench, _| encoding_guess::guess_options(&workbench.settings.lock().unwrap(), Some(&path))) else { break Err(canceled()) };
+                // As `read_bytes`: the stat from before the read.
+                let (read_stat, bytes) = cx.background_executor().spawn({
+                    let (scheme, path) = (scheme.clone(), path.clone());
+                    async move {
+                        let stat = stat(&path);
+                        if stat.is_some_and(|(_, size)| size > MAX_SIZE) {
+                            return (stat, Err(too_large(&scheme, &path)));
                         }
-                    });
-                    let (stat, bytes) = read.await.ok_or_else(|| too_large(&scheme, &path))?;
-                    let bytes = bytes.map_err(|error| unreadable(&scheme, &path, error))?;
-                    if encoding::detect(&bytes).seems_binary {
-                        return Err(binary(&scheme, &path));
+                        let bytes = std::fs::read(&path).map_err(|error| unreadable(&scheme, &path, error)).and_then(|bytes| match encoding::detect(&bytes).seems_binary {
+                            true => Err(binary(&scheme, &path)),
+                            false => {
+                                let detected = encoding_guess::detect_from_buffer(&bytes, auto_guess, candidates);
+                                Ok((bytes, detected))
+                            }
+                        });
+                        (stat, bytes)
                     }
-                    let encoding = workbench
-                        .update(cx, |workbench, _| TextDocument::encoding_of(&scheme, &path, &bytes, options["encoding"].as_str(), &workbench.languages, &workbench.settings.lock().unwrap()))
-                        .map_err(|_| canceled())?;
-                    let text = cx.background_executor().spawn({
-                        let encoding = encoding.clone();
-                        async move { Some(encoding::decode(&bytes, &encoding)).filter(|text| !too_large_for_syncing(text)) }
-                    }).await;
-                    Ok((stat, encoding, text.ok_or_else(|| too_large(&scheme, &path))?))
-                }
-                .await;
+                }).await;
+                let read = match bytes {
+                    Err(error) => Err(error),
+                    Ok((bytes, detected)) => {
+                        let encoding = workbench.update(cx, |workbench, _| {
+                            TextDocument::encoding_of(&scheme, &path, detected.as_deref(), options["encoding"].as_str(), &workbench.languages, &workbench.settings.lock().unwrap())
+                        });
+                        let Ok(encoding) = encoding else { break Err(canceled()) };
+                        let text = cx.background_executor().spawn({
+                            let encoding = encoding.clone();
+                            async move { Some(encoding::decode(&bytes, &encoding)).filter(|text| !too_large_for_syncing(text)) }
+                        }).await;
+                        text.map(|text| (encoding, text)).ok_or_else(|| too_large(&scheme, &path))
+                    }
+                };
                 let opened = workbench.update(cx, |workbench, cx| {
                     // The host that asked is gone, with the references it held.
                     if !workbench.is_current_host(host) {
                         return Some(Err(canceled()));
                     }
-                    // The file watcher skips a file without a model, so a file that changed is read again. One that
-                    // never rests opens as it was read last.
-                    let changed = matches!(&read, Ok((read_stat, ..)) if stat(&path) != *read_stat);
-                    if changed && reads < MAX_READS && !workbench.has_text_model(&scheme, &path) {
+                    let casing = if ignore_path_case { workbench.first_casing(&uri) } else { None };
+                    let is_open = workbench.has_text_model(&scheme, &path) || casing.as_ref().and_then(|uri| uri_parts(uri).ok()).is_some_and(|(scheme, path)| workbench.has_text_model(scheme, &path));
+                    // The file watcher skips a file without a model, so a file that changed is read again, as is one whose
+                    // placeholder opened meanwhile in another casing.
+                    let changed = casing.is_some() || stat(&path) != read_stat;
+                    if changed && !is_open && reads < MAX_READS {
+                        if let Some(casing) = casing {
+                            path = uri_parts(&casing).expect("an open file").1;
+                            uri = casing;
+                        }
                         return None;
                     }
-                    let opened = workbench.open_document_read(&uri, &options, ignore_path_case, read, cx);
+                    let opened = if changed || is_open {
+                        // A text model opened meanwhile is the answer whatever the read gave; a file that never rests is read here.
+                        workbench.open_document_model(&uri, &options, &Value::Null, ignore_path_case, true, None, cx)
+                    } else {
+                        read.and_then(|(encoding, text)| {
+                            let document = TextDocument::from_text(&scheme, &path, &text, encoding, None, &workbench.languages, &workbench.settings.lock().unwrap());
+                            workbench.open_document_model(&uri, &options, &Value::Null, false, true, Some((read_stat, document)), cx)
+                        })
+                    };
                     // `handle_host_request` did this before the model had its reference.
                     workbench.release_host_models(cx);
                     Some(opened)
@@ -248,23 +272,6 @@ impl Workbench {
         })
         .detach();
         Outcome::Pending(receiver)
-    }
-
-    /// The end of `try_open_text_document` for a file `read` in the background: a text model opened meanwhile is the
-    /// answer whatever the read gave.
-    fn open_document_read(&mut self, uri: &Value, options: &Value, ignore_path_case: bool, read: HostResult<(Option<Stat>, String, String)>, cx: &mut Context<Self>) -> HostResult {
-        let first_casing = if ignore_path_case { self.first_casing(uri) } else { None };
-        let uri = first_casing.as_ref().unwrap_or(uri);
-        let (scheme, ref path) = uri_parts(uri)?;
-        if self.has_text_model(scheme, path) {
-            return self.open_document_model(uri, options, &Value::Null, false, true, None, cx);
-        }
-        let (read_stat, encoding, text) = read?;
-        if stat(path).is_none() {
-            return Err(unreadable(scheme, path, std::io::ErrorKind::NotFound.into()));
-        }
-        let document = TextDocument::from_text(scheme, path, &text, encoding, None, &self.languages, &self.settings.lock().unwrap());
-        self.open_document_model(uri, options, &Value::Null, false, true, Some((read_stat, document)), cx)
     }
 
     /// uriIdentityService.ts `asCanonicalUri` where the provider ignores path case: the casing opened first wins.
@@ -314,7 +321,8 @@ impl Workbench {
         let requested = options["encoding"].as_str();
         // Open Anyway gives one group a text model of its own, and a workspace edit can reach a placeholder's: neither is replaced.
         let is_placeholder = self.editors.all_editors().any(|editor| editor.document().is(scheme, path) && shows_placeholder(editor));
-        if accept_text_only && is_placeholder && !self.has_text_model(scheme, path) {
+        let resolves = accept_text_only && is_placeholder && !self.has_text_model(scheme, path);
+        if resolves {
             // `files_changed` leaves a placeholder alone: the file may be text by now.
             let document = self.disk_document(scheme, path, requested, true, read.take())?;
             if document.too_large_for_syncing {
@@ -329,7 +337,8 @@ impl Workbench {
                 return Err(too_large(scheme, path));
             }
             model.text_model_mut().add_host_reference(Instant::now());
-            if let Some(requested) = requested {
+            // A placeholder's text was just read in it.
+            if let Some(requested) = requested.filter(|_| !resolves) {
                 let provider_bytes = provider_content.is_array().then(|| serde_json::from_value(provider_content.clone()).expect("bytes from main_thread.rs"));
                 self.set_model_encoding(uri, scheme, path, requested, provider_bytes, cx)
                     .map_err(|detail| serialized_error(&format!("cannot open {}. Detail: {detail}", uri_string(scheme, path))))?;
@@ -412,7 +421,7 @@ impl Workbench {
         }
         let settings = self.settings.lock().unwrap();
         let resource = on_disk(scheme).then_some(path);
-        let detected = bytes.as_deref().and_then(|bytes| crate::encoding_guess::detect(bytes, &settings, resource, false));
+        let detected = bytes.as_deref().and_then(|bytes| encoding_guess::detect(bytes, &settings, resource, false));
         let language = model.document().language_id.clone();
         let resolved = encoding::read_encoding(&settings, &Overrides { resource, override_identifier: Some(&language) }, Some(requested), detected.as_deref());
         drop(settings);

@@ -168,17 +168,17 @@ impl TextDocument {
     /// A document of any scheme from its bytes, decoded as `TextFileService.readStream` does: in the `requested`
     /// encoding, else the one its BOM or zero bytes show, else `files.encoding`.
     pub fn from_bytes(scheme: &str, path: &Path, bytes: &[u8], requested: Option<&str>, languages: &Languages, settings: &Settings) -> Self {
-        let encoding = Self::encoding_of(scheme, path, bytes, requested, languages, settings);
+        let detected = crate::encoding_guess::detect(bytes, settings, on_disk(scheme).then_some(path), false);
+        let encoding = Self::encoding_of(scheme, path, detected.as_deref(), requested, languages, settings);
         let text = encoding::decode(bytes, &encoding);
         Self::from_text(scheme, path, &text, encoding, None, languages, settings)
     }
 
-    /// The encoding `from_bytes` decodes in, from the first bytes only.
-    pub fn encoding_of(scheme: &str, path: &Path, bytes: &[u8], requested: Option<&str>, languages: &Languages, settings: &Settings) -> String {
+    /// The encoding `from_bytes` decodes in, given the `detected` one.
+    pub fn encoding_of(scheme: &str, path: &Path, detected: Option<&str>, requested: Option<&str>, languages: &Languages, settings: &Settings) -> String {
         let resource = on_disk(scheme).then_some(path);
-        let detected = crate::encoding_guess::detect(bytes, settings, resource, false);
         let language = language_of_path(scheme, path, languages, settings);
-        encoding::read_encoding(settings, &Overrides { resource, override_identifier: language.as_deref() }, requested, detected.as_deref())
+        encoding::read_encoding(settings, &Overrides { resource, override_identifier: language.as_deref() }, requested, detected)
     }
 
     /// An untitled model (untitledTextEditorModel.ts): `language_id` or the language of its name and first line.

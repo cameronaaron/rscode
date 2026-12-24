@@ -884,6 +884,26 @@ fn open_document_reads_a_large_file_in_the_background(cx: &mut TestAppContext) {
         assert_eq!((active.document().open_error.clone(), active.document().lines.len()), (None, 300_001));
     });
 
+    // A placeholder's text was read in the encoding that was asked for: it is not read once more.
+    let file = dir.join("bom.log");
+    std::fs::write(&file, format!("\u{feff}{text}")).unwrap();
+    workbench.update(cx, |workbench, cx| {
+        let mut document = workbench.read_file_editor_document("file", &file, false, false);
+        document.lines = vec![String::new()];
+        document.open_error = Some(crate::editor::OpenError::TooLarge(text.len() as u64));
+        workbench.editors.open(document, false);
+        workbench.editors_changed(cx);
+    });
+    let args = vec![file_uri(&file), json!({ "encoding": "utf8" }), Value::Null];
+    let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadDocuments", method: "$tryOpenDocument".into(), args }, window, cx));
+    let crate::commands::Outcome::Pending(mut answer) = outcome else { panic!("read in the background") };
+    cx.run_until_parked();
+    assert_eq!(answer.try_recv().unwrap(), Some(Ok(file_uri(&file))));
+    workbench.read_with(cx, |workbench, _| {
+        let model = workbench.editors.model("file", &file).unwrap();
+        assert_eq!((model.document().encoding.as_str(), model.document().lines.len(), model.text_model().version_id), ("utf8bom", 300_001, 1));
+    });
+
     let file = dir.join("meanwhile.log");
     std::fs::write(&file, &text).unwrap();
     let crate::commands::Outcome::Pending(mut answer) = ask(&file, cx) else { panic!("read in the background") };
@@ -956,11 +976,19 @@ fn a_file_changed_during_its_background_read_opens_as_it_is_then(cx: &mut TestAp
     let (dir, workbench, cx) = workbench_in("background-changed", cx);
     let old = "old\n".repeat(400_000);
     let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain("new\n".repeat(300_000).encode_utf16().flat_map(u16::to_le_bytes)).collect();
-    for (name, replacement, expected) in [("utf16", Some(utf16), Some("new")), ("binary", Some(vec![0; 2 * 1024 * 1024]), None), ("deleted", None, None)] {
+    let binary = vec![0; 2 * 1024 * 1024];
+    let over_the_limit = "a".repeat(50 * 1024 * 1024 + 1).into_bytes();
+    for (name, original, replacement, expected) in [
+        ("utf16", old.as_bytes(), Some(&utf16), Some("new")),
+        ("binary", old.as_bytes(), Some(&binary), None),
+        ("deleted", old.as_bytes(), None, None),
+        ("was-binary", &binary, Some(&utf16), Some("new")),
+        ("was-too-large", &over_the_limit, Some(&utf16), Some("new")),
+    ] {
         let mut changed_during_read = 0;
         for steps in 0.. {
             let file = dir.join(format!("{name}-{steps}.log"));
-            std::fs::write(&file, &old).unwrap();
+            std::fs::write(&file, original).unwrap();
             let args = vec![file_uri(&file), json!({}), Value::Null, json!(false)];
             let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadDocuments", method: "$tryOpenDocument".into(), args }, window, cx));
             let crate::commands::Outcome::Pending(mut answer) = outcome else { panic!("read in the background") };
@@ -971,7 +999,7 @@ fn a_file_changed_during_its_background_read_opens_as_it_is_then(cx: &mut TestAp
                 break;
             }
             changed_during_read += 1;
-            match &replacement {
+            match replacement {
                 Some(bytes) => std::fs::write(&file, bytes).unwrap(),
                 None => std::fs::remove_file(&file).unwrap(),
             }
@@ -981,7 +1009,26 @@ fn a_file_changed_during_its_background_read_opens_as_it_is_then(cx: &mut TestAp
             let line = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &file).map(|model| model.document().lines[0].clone()));
             assert_eq!(line.as_deref(), expected, "{name} after {steps} steps");
         }
-        assert!(changed_during_read > 2, "{name}: {changed_during_read} points of the read");
+        assert!(changed_during_read > 1, "{name}: {changed_during_read} points of the read");
     }
+
+    // It changes at every point: after a few reads it opens as it is, not as an older read did.
+    let file = dir.join("restless.log");
+    std::fs::write(&file, &old).unwrap();
+    let args = vec![file_uri(&file), json!({}), Value::Null, json!(false)];
+    let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadDocuments", method: "$tryOpenDocument".into(), args }, window, cx));
+    let crate::commands::Outcome::Pending(mut answer) = outcome else { panic!("read in the background") };
+    let mut last = String::new();
+    let opened = loop {
+        if let Some(opened) = answer.try_recv().unwrap() {
+            break opened;
+        }
+        last = format!("{last}+");
+        std::fs::write(&file, format!("{last}\n{old}")).unwrap();
+        assert!(last.len() < 1000, "it opens in the end");
+        cx.executor().tick();
+    };
+    assert_eq!(opened, Ok(file_uri(&file)));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &file).unwrap().document().lines[0].clone()), last);
     std::fs::remove_dir_all(dir).unwrap();
 }
