@@ -12,6 +12,8 @@ config = { path = "../config" }
 # iconv-lite's role: the encodings of files.encoding.
 encoding_rs = "0.8"
 regex = "1"
+# Whether a copy's target is its source under another name.
+same-file = "1"
 serde.workspace = true
 serde_json.workspace = true
 # FSEvents on macOS, as upstream's @parcel/watcher.
