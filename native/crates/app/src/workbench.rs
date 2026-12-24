@@ -729,7 +729,7 @@ impl Render for Workbench {
         self.sync_inline_breakpoints(cx);
         self.sync_inline_coverage(cx);
         // The floating widgets sit on the rows of each file's diff, recomputed after an edit.
-        self.update_multi_diff_editor();
+        self.update_multi_diff_editor(cx);
         self.append_multi_diff_layout_logs();
         self.lay_out_floating_comment_widgets(window);
         if std::mem::take(&mut self.comments.floating.dock_zones_changed) {
@@ -743,7 +743,7 @@ impl Render for Workbench {
         self.mark_debug_views_created();
         self.update_webview_panels(window, cx);
         self.update_notebook_views(window, cx);
-        self.update_diff_editor();
+        self.update_diff_editor(cx);
         self.update_merge_editor(cx);
         self.update_diff_symbols(cx);
         self.update_multi_diff_symbols(cx);

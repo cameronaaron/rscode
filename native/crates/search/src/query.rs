@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 pub type Expression = Map<String, Value>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FolderQuery {
     pub folder: PathBuf,
     /// Set when several folders are searched, so file patterns can match the folder name.
@@ -23,7 +23,7 @@ pub struct FolderQuery {
     pub ignore_symlinks: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PatternInfo {
     pub pattern: String,
     pub is_reg_exp: bool,
@@ -32,7 +32,7 @@ pub struct PatternInfo {
     pub is_multiline: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreviewOptions {
     pub match_lines: usize,
     pub chars_per_line: usize,
@@ -41,7 +41,7 @@ pub struct PreviewOptions {
 /// `DEFAULT_TEXT_SEARCH_PREVIEW_OPTIONS`.
 pub const DEFAULT_PREVIEW_OPTIONS: PreviewOptions = PreviewOptions { match_lines: 100, chars_per_line: 10000 };
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Query {
     pub folder_queries: Vec<FolderQuery>,
     pub include_pattern: Option<Expression>,

@@ -9,6 +9,7 @@ use exthost::scan::scan_extension;
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
 use serde_json::{Value, json};
 
+use super::FILE_CHANGE_DELAY;
 use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::menus::MenuAction;
@@ -171,6 +172,159 @@ fn typing_searches_after_the_debounce_and_an_invalid_regex_does_not(cx: &mut Tes
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+fn folder_watch(workbench: &gpui::Entity<Workbench>, dir: &Path, cx: &mut VisualTestContext) -> Option<files::watcher::FolderWatch> {
+    workbench.read_with(cx, |workbench, _| workbench.text_files.watcher.as_ref().unwrap().folder_watch(dir))
+}
+
+/// Waits until the folder's watch is on and hears nothing more.
+fn wait_for_quiet(workbench: &gpui::Entity<Workbench>, dir: &Path, cx: &mut VisualTestContext) {
+    for _ in 0..50 {
+        let before = folder_watch(workbench, dir, cx);
+        std::thread::sleep(Duration::from_millis(300));
+        if before.is_some() && folder_watch(workbench, dir, cx) == before {
+            return cx.run_until_parked();
+        }
+    }
+    panic!("the folder never got quiet");
+}
+
+/// Writes sub/b.txt and waits until the watcher hears of it.
+fn change_file(workbench: &gpui::Entity<Workbench>, dir: &Path, cx: &mut VisualTestContext) {
+    let before = folder_watch(workbench, dir, cx);
+    std::fs::write(dir.join("sub/b.txt"), "alpha\nx alpha\n").unwrap();
+    for _ in 0..1000 {
+        if folder_watch(workbench, dir, cx) != before {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the change was never heard of");
+}
+
+/// Searches the folder for "alph", then leaves only a.txt in the list of its files: a search for "alpha" that uses the
+/// list finds nothing in sub/b.txt.
+fn search_with_a_short_list(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
+    run(workbench, "workbench.action.findInFiles", vec![json!({ "query": "alph", "triggerSearch": true })], cx);
+    shorten_list(workbench, cx);
+}
+
+fn shorten_list(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
+    workbench.update(cx, |workbench, _| {
+        let last = workbench.search.last.as_mut().unwrap();
+        last.files.as_mut().expect("the search ended")[0].sort();
+        assert_eq!(last.files.replace(vec![vec!["a.txt".into()]]), Some(vec![vec!["a.txt".into(), "sub/b.txt".into()]]));
+    });
+}
+
+fn type_alpha(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
+    workbench.update_in(cx, |workbench, window, cx| workbench.edit_search_input(SearchField::Query, |input| input.set_value("alpha".into()), window, cx));
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+}
+
+/// rscode#1668: a typed search reads the files the last one found, and Enter and Refresh read the folder.
+#[gpui::test]
+fn only_a_typed_search_is_narrowed_to_the_files_of_the_last_one(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-narrow", cx);
+    // The watcher's thread wakes the window from outside the test scheduler.
+    cx.executor().allow_parking();
+    workbench.update(cx, |workbench, cx| workbench.start_file_watcher(cx));
+    wait_for_quiet(&workbench, &dir, cx);
+    let (narrowed, full) = ([("a.txt".to_string(), 2)], [("a.txt".to_string(), 2), ("sub/b.txt".to_string(), 2)]);
+    search_with_a_short_list(&workbench, cx);
+    type_alpha(&workbench, cx);
+    assert_eq!(result_files(&workbench, &dir, cx), narrowed);
+
+    let set_alpha = |cx: &mut VisualTestContext| workbench.update(cx, |workbench, _| workbench.search.input_mut(SearchField::Query).value.set_value("alpha".into()));
+    search_with_a_short_list(&workbench, cx);
+    set_alpha(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(result_files(&workbench, &dir, cx), full, "Enter");
+
+    search_with_a_short_list(&workbench, cx);
+    set_alpha(cx);
+    run(&workbench, "search.action.refreshSearchResults", Vec::new(), cx);
+    assert_eq!(result_files(&workbench, &dir, cx), full, "Refresh");
+
+    search_with_a_short_list(&workbench, cx);
+    workbench.update(cx, |workbench, _| workbench.text_files.watcher = None);
+    type_alpha(&workbench, cx);
+    assert_eq!(result_files(&workbench, &dir, cx), full, "no watcher");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A changed file can match where the last search did not find it: the full search runs when one changed after the last
+/// search, while it ran, and just before the narrowed search.
+#[gpui::test]
+fn a_file_change_drops_the_files_of_the_last_search(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-narrow-change", cx);
+    cx.executor().allow_parking();
+    workbench.update(cx, |workbench, cx| workbench.start_file_watcher(cx));
+    wait_for_quiet(&workbench, &dir, cx);
+    let (narrowed, full) = ([("a.txt".to_string(), 2)], [("a.txt".to_string(), 2), ("sub/b.txt".to_string(), 2)]);
+    search_with_a_short_list(&workbench, cx);
+    change_file(&workbench, &dir, cx);
+    type_alpha(&workbench, cx);
+    assert_eq!(result_files(&workbench, &dir, cx), full, "after the last search");
+
+    wait_for_quiet(&workbench, &dir, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.search.input_mut(SearchField::Query).value.set_value("alph".into());
+        workbench.trigger_search(true, None, window, cx);
+    });
+    change_file(&workbench, &dir, cx);
+    cx.run_until_parked();
+    shorten_list(&workbench, cx);
+    type_alpha(&workbench, cx);
+    assert_eq!(result_files(&workbench, &dir, cx), full, "while the last search ran");
+
+    wait_for_quiet(&workbench, &dir, cx);
+    search_with_a_short_list(&workbench, cx);
+    type_alpha(&workbench, cx);
+    assert_eq!(result_files(&workbench, &dir, cx), narrowed);
+    change_file(&workbench, &dir, cx);
+    cx.executor().advance_clock(FILE_CHANGE_DELAY);
+    cx.run_until_parked();
+    assert_eq!(result_files(&workbench, &dir, cx), full, "just before the narrowed search");
+
+    wait_for_quiet(&workbench, &dir, cx);
+    search_with_a_short_list(&workbench, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.search.input_mut(SearchField::Query).value.set_value("alpha".into());
+        workbench.run_search(true, true, window, cx);
+        drop(workbench.execute_command("search.action.cancel", Vec::new(), window, cx));
+    });
+    change_file(&workbench, &dir, cx);
+    cx.run_until_parked();
+    let canceled = result_files(&workbench, &dir, cx);
+    assert_ne!(canceled, full);
+    cx.executor().advance_clock(FILE_CHANGE_DELAY);
+    cx.run_until_parked();
+    assert_eq!(result_files(&workbench, &dir, cx), canceled, "a canceled search does not start again");
+
+    for action in ["cancel", "draft", "setting", "replace all"] {
+        wait_for_quiet(&workbench, &dir, cx);
+        search_with_a_short_list(&workbench, cx);
+        type_alpha(&workbench, cx);
+        match action {
+            "cancel" => run(&workbench, "search.action.cancel", Vec::new(), cx),
+            "draft" => run(&workbench, "workbench.action.findInFiles", vec![json!({ "query": "beta" })], cx),
+            "setting" => workbench.update(cx, |workbench, _| drop(workbench.settings.lock().unwrap().update_value_derived("search.exclude", Some(&json!({ "**/none": true }))).unwrap())),
+            _ => {
+                run(&workbench, "workbench.action.findInFiles", vec![json!({ "query": "alpha", "replace": "omega" })], cx);
+                run(&workbench, "search.action.replaceAll", Vec::new(), cx);
+            }
+        }
+        change_file(&workbench, &dir, cx);
+        cx.executor().advance_clock(FILE_CHANGE_DELAY);
+        cx.run_until_parked();
+        let shown = if action == "replace all" { &[][..] } else { &narrowed };
+        assert_eq!(result_files(&workbench, &dir, cx), shown, "{action} after the search ended");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn replace_all_writes_every_file_and_clears_the_results(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = search("search-replace-all", cx);
@@ -180,6 +334,48 @@ fn replace_all_writes_every_file_and_clears_the_results(cx: &mut TestAppContext)
     assert_eq!(std::fs::read_to_string(dir.join("sub/b.txt")).unwrap(), "alphabet omega\n");
     assert!(workbench.read_with(cx, |workbench, _| workbench.search.result.is_empty()));
     assert_eq!(message(&workbench, cx), "Replaced 2 occurrences across 2 files with 'omega'.");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Replace All replaces the matches its question counts: a running search and one about to start stop for it, and the
+/// search starts over when the answer is no, but not for a query that Find in Files only filled in.
+#[gpui::test]
+fn replace_all_during_a_search_replaces_only_the_matches_on_screen(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-replace-running", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.skip_dialogs = false;
+        workbench.settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
+        workbench.open_file(dir.join("a.txt"), true, window, cx);
+    });
+    cx.run_until_parked();
+    let (shown, full) = ([("a.txt".to_string(), 2)], [("a.txt".to_string(), 2), ("sub/b.txt".to_string(), 2)]);
+    for (about_to_start, filled_in, answer) in [(false, false, 1), (true, false, 1), (false, true, 1), (false, false, 0)] {
+        workbench.update_in(cx, |workbench, window, cx| {
+            drop(workbench.execute_command("workbench.action.findInFiles", vec![json!({ "query": "alpha", "replace": "omega" })], window, cx));
+            // Only the open editor's matches are there yet.
+            workbench.run_search(true, false, window, cx);
+            if about_to_start {
+                workbench.search.cancellation.take().unwrap().cancel();
+                workbench.search.run = None;
+                workbench.trigger_search(true, Some(Duration::from_millis(300)), window, cx);
+            }
+            if filled_in {
+                drop(workbench.execute_command("workbench.action.findInFiles", vec![json!({ "query": "beta", "replace": "omega" })], window, cx));
+            }
+            drop(workbench.execute_command("search.action.replaceAll", Vec::new(), window, cx));
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert_eq!(result_files(&workbench, &dir, cx), shown, "while it asks");
+        workbench.update(cx, |workbench, cx| workbench.close_custom_dialog(answer, cx));
+        cx.run_until_parked();
+        if answer == 1 {
+            assert_eq!(result_files(&workbench, &dir, cx), if filled_in { &shown[..] } else { &full }, "after a no");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "omega beta\nomega\n");
+    assert_eq!(std::fs::read_to_string(dir.join("sub/b.txt")).unwrap(), "alphabet alpha\n");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

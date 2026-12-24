@@ -122,8 +122,11 @@ fn large_workspace(count: usize) -> Vec<FileEntry> {
 // rawSearchService.ts `sortResults` keeps the top `maxResults` (`arrays.top`): the same picks as a full stable sort.
 #[test]
 fn file_results_over_the_limit_are_the_best_of_a_full_sort() {
-    let files = large_workspace(3000);
-    for filter in ["co", "file1", "m1/s"] {
+    // 10,000 files, so up to four threads score them. The second folder repeats paths of the first, in other chunks: only the file
+    // index orders such a pair. "b9/f" matches more files than the limit in all, but not in any chunk.
+    let mut files = large_workspace(6000);
+    files.extend(large_workspace(4000).into_iter().map(|file| FileEntry { path: Path::new("/v").join(&file.relative_path), ..file }));
+    for filter in ["co", "file1", "m1/s", "b9/f"] {
         let query = prepare_query(filter);
         let mut cache = FuzzyScorerCache::new();
         let mut expected: Vec<&FileEntry> = files.iter().filter(|file| search::file_search::fuzzy_contains(&file.relative_path, &query.piece.normalized_lowercase)).collect();
@@ -131,12 +134,12 @@ fn file_results_over_the_limit_are_the_best_of_a_full_sort() {
         expected.sort_by(|a, b| fuzzy_scorer::compare_items_by_fuzzy_score(&file_match_item(a), &file_match_item(b), &query, true, &mut cache));
         expected.truncate(MAX_RESULTS);
         let expected: Vec<PathBuf> = expected.into_iter().map(|file| file.path.clone()).collect();
-        assert_eq!(file_search_results(&files, &query), expected, "{filter}");
+        assert_eq!(sorted_file_search(&files, filter), (expected, true), "{filter}");
     }
 }
 
-// Quick Open in a 100k file workspace, scored off the main thread: 808 ms per keystroke before issue 116, 74 ms after
-// (M1 Max). cargo gc test --release -p app -- --ignored quick_open_keystroke_time --nocapture
+// Quick Open in a 100k file workspace, scored off the main thread: 808 ms per keystroke before issue 116, 74 ms after,
+// 36 ms on four threads (M1 Max). cargo gc test --release -p app -- --ignored quick_open_keystroke_time --nocapture
 #[test]
 #[ignore]
 fn quick_open_keystroke_time() {
@@ -148,7 +151,7 @@ fn quick_open_keystroke_time() {
     }
     let per_keystroke = start.elapsed() / filters.len() as u32;
     println!("quick open, 100k files: {per_keystroke:?} per keystroke");
-    assert!(per_keystroke < std::time::Duration::from_millis(150), "{per_keystroke:?} per keystroke");
+    assert!(per_keystroke < std::time::Duration::from_millis(50), "{per_keystroke:?} per keystroke");
 }
 
 #[test]

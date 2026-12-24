@@ -326,6 +326,69 @@ fn model_context_lines() {
     assert_eq!(model_context(&[0, 99], 1), vec![2, 99]);
 }
 
+/// The query of the Search view for `text` in `folder` with the default settings, and the same with one setting changed.
+fn folder_query(folder: &Path, text: &str, changed: (&str, Value)) -> Query {
+    let settings = json!({
+        "files.exclude": { "**/.git": true, "**/.svn": true, "**/.hg": true, "**/.jj": true },
+        "search.exclude": { "**/node_modules": true },
+        "search.useIgnoreFiles": true,
+        "search.useParentIgnoreFiles": false,
+        "search.useGlobalIgnoreFiles": false,
+        "search.followSymlinks": true,
+    });
+    let setting = |_: &Path, key: &str| if key == changed.0 { changed.1.clone() } else { settings[key].clone() };
+    search::query::text_query(&json!({ "pattern": text }), &[folder.to_path_buf()], &json!({}), &setting)
+}
+
+#[test]
+fn a_search_is_watched_when_every_change_in_its_folders_is_heard() {
+    let root = std::env::temp_dir().join(format!("code-gpui-search-watches-{}", std::process::id()));
+    let default_excludes = [".git/objects/**", "*/.git/subtree-cache/**", "**/.hg/store/**"].map(str::to_string);
+    let mut watcher = Watcher::new(|_| {}).unwrap();
+    for (id, folder) in ["default", "user", "sub"].into_iter().enumerate() {
+        std::fs::create_dir_all(root.join(folder).join("src")).unwrap();
+        let user = (folder == "user").then(|| "**/build/**".to_string());
+        watcher.watch(id as u64, &root.join(folder), folder != "sub", &[&default_excludes[..], user.as_slice()].concat()).unwrap();
+    }
+    let watched = |folder: &str, setting: &str, value: Value| search_watches(&folder_query(&root.join(folder), "alpha", (setting, value)), &watcher).is_some();
+    assert!(watched("default", "", Value::Null));
+    assert!(!watched("user", "", Value::Null), "a user value in files.watcherExclude");
+    assert!(!watched("sub", "", Value::Null), "not watched below the folder");
+    assert!(!watched("default/src", "", Value::Null) && !watched("other", "", Value::Null), "no watch of its own");
+    assert!(!watched("default", "files.exclude", json!({ "**/.git": false, "**/.hg": true })), ".git/objects is searched");
+    assert!(!watched("default", "search.useParentIgnoreFiles", json!(true)), "an ignore file above the folder");
+    assert!(!watched("default", "search.useGlobalIgnoreFiles", json!(true)), "the user's ignore file");
+
+    let mut both = folder_query(&root.join("default"), "alpha", ("", Value::Null));
+    both.folder_queries.extend(folder_query(&root.join("user"), "alpha", ("", Value::Null)).folder_queries);
+    assert_eq!(search_watches(&both, &watcher), None, "every folder has to be watched");
+    drop(watcher);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_typed_search_takes_the_files_of_the_last_one_only_while_nothing_changed() {
+    let folder = std::env::temp_dir().join(format!("code-gpui-last-search-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut watcher = Watcher::new(|_| {}).unwrap();
+    watcher.watch(1, &folder, true, &[]).unwrap();
+    let query = |text: &str| folder_query(&folder, text, ("", Value::Null));
+    let watches = search_watches(&query("alph"), &watcher);
+    let files = || Some(vec![vec!["a.txt".to_string()]]);
+    let last = |watches: &Option<Vec<FolderWatch>>, files| LastSearch { query: query("alph"), watches: watches.clone(), files };
+    assert_eq!(last(&watches, files()).files_for(&query("alpha"), &watches), files());
+    assert_eq!(last(&watches, files()).files_for(&query("beta"), &watches), None, "another text");
+    assert_eq!(last(&watches, None).files_for(&query("alpha"), &watches), None, "it did not end");
+    assert_eq!(last(&None, files()).files_for(&query("alpha"), &None), None, "never watched");
+    assert_eq!(last(&None, files()).files_for(&query("alpha"), &watches), None, "watched since");
+    assert_eq!(last(&watches, files()).files_for(&query("alpha"), &None), None, "no longer watched");
+    watcher.unwatch(1);
+    watcher.watch(2, &folder, true, &[]).unwrap();
+    assert_eq!(last(&watches, files()).files_for(&query("alpha"), &search_watches(&query("alpha"), &watcher)), None, "another watch");
+    drop(watcher);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn localized_search_messages_preserve_patterns_and_replacements() {
     {

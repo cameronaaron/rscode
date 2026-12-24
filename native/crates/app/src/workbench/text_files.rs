@@ -97,6 +97,8 @@ pub(super) struct TextFiles {
     /// `pendingResolveSaveConflictMessages`: the conflict editor's help messages.
     pub conflict_messages: Vec<u64>,
     pub(super) watcher: Option<Watcher>,
+    /// workspaceWatcher.ts `watchedWorkspaces`: the folders with their excludes, by watch id.
+    pub(super) watched_folders: HashMap<(PathBuf, Vec<String>), u64>,
     /// editorService.ts `activeOutOfWorkspaceWatchers`, by watch id.
     pub(super) watched_files: HashMap<PathBuf, u64>,
     next_watch: u64,
@@ -727,6 +729,13 @@ impl Workbench {
         self.notify_error(format!("Cannot safely save '{name}' while closing. The destination is open, read-only, or has changed. Try Save As or choose a different destination."));
     }
 
+    /// A Save As that copies the file has no model for `show_save_error` to retry.
+    pub(super) fn notify_copy_failed(&mut self, target: &Path, error: &str, cx: &mut Context<Self>) {
+        let name = target.file_name().unwrap_or(target.as_os_str()).to_string_lossy();
+        self.notify_error(crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#genericSaveError", "Failed to save '{0}': {1}", &[&name, error]));
+        cx.notify();
+    }
+
     /// `doSaveAsTextFile` and `editorService.saveAs`: the target's model takes the source's text, encoding, more
     /// specific language, indentation and EOL and is saved; then the source reverts and the target's editor
     /// takes the source editor's place with its cursors and scroll.
@@ -976,29 +985,49 @@ impl Workbench {
     }
 
     /// `WorkspaceWatcher.watchWorkspace`: the folders recursively, minus `files.watcherExclude`; the changes reach
-    /// `files_changed`.
+    /// `files_changed`. Called again when the folders or the settings change, it keeps the watches
+    /// whose path and excludes stay: a large folder takes seconds to watch again, and its changes are missed until then.
     pub fn start_file_watcher(&mut self, cx: &mut Context<Self>) {
+        let folders = self.folder.as_ref().map(|tree| tree.workspace.folders.as_slice()).unwrap_or_default();
+        let requests = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
+        // A folder that leaves waits for the queue, and the others behind it: without end in a mount that does not
+        // answer. They get a new watcher.
+        let leaves = self.text_files.watched_folders.keys().any(|request| !requests.contains(request));
+        let is_held_back = leaves && self.text_files.watcher.as_ref().is_some_and(Watcher::is_busy);
+        if self.text_files.watcher.is_none() || is_held_back {
+            // Without one the next change tries again: the folders that leave are still in `watched_folders`.
+            let Some(watcher) = self.new_file_watcher(cx) else { return };
+            self.text_files.watcher = Some(watcher);
+            self.text_files.watched_folders.clear();
+            self.text_files.watched_files.clear();
+        }
+        let watcher = self.text_files.watcher.as_mut().expect("made above");
+        // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
+        // large tree and forever in a mount that does not answer (rscode#848, rscode#1079). Ended ones first, so the
+        // old and the new watches of a tree do not count against inotify's limit together (rscode#1641).
+        let ended = self.text_files.watched_folders.extract_if(|request, _| !requests.contains(request)).map(|(_, id)| id).collect();
+        watcher.queue_unwatch_all(ended);
+        for request in requests {
+            if !self.text_files.watched_folders.contains_key(&request) {
+                self.text_files.next_watch += 1;
+                watcher.queue_watch(self.text_files.next_watch, request.0.clone(), true, request.1.clone());
+                self.text_files.watched_folders.insert(request, self.text_files.next_watch);
+            }
+        }
+        self.watch_visible_file();
+    }
+
+    fn new_file_watcher(&self, cx: &mut Context<Self>) -> Option<Watcher> {
         let (sender, mut receiver) = mpsc::unbounded::<Vec<Change>>();
         let file_changes = self.file_changes.clone();
-        let mut watcher = match Watcher::new(move |changes| {
+        let watcher = Watcher::new(move |changes| {
             file_changes.publish(&changes);
             drop(sender.unbounded_send(changes));
-        }) {
-            Ok(watcher) => watcher,
-            Err(error) => return eprintln!("[File Watcher] {error}"),
-        };
+        })
+        .inspect_err(|error| eprintln!("[File Watcher] {error}"))
+        .ok()?;
         watcher.on_error(self.watch_errors.clone());
-        let folders = self.workspace().map(|workspace| workspace.folders.as_slice()).unwrap_or_default();
-        let watched = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
-        // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
-        // large tree and forever in a mount that does not answer (rscode#848, rscode#1079).
-        for (folder, excludes) in watched {
-            self.text_files.next_watch += 1;
-            watcher.queue_watch(self.text_files.next_watch, folder, true, excludes);
-        }
         self.file_changes.set_workspace_watcher(&watcher);
-        self.text_files.watcher = Some(watcher);
-        self.watch_visible_file();
         cx.spawn(async move |workbench, cx| {
             while let Some(changes) = receiver.next().await {
                 if workbench.update(cx, |workbench, cx| workbench.files_changed(changes, cx)).is_err() {
@@ -1007,6 +1036,7 @@ impl Workbench {
             }
         })
         .detach();
+        Some(watcher)
     }
 
     /// editorService.ts `handleVisibleEditorsChange`: the visible file outside the folders is watched alone. A file is

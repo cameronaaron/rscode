@@ -434,14 +434,11 @@ impl Workbench {
         drop(document);
         editor.set_selections(vec![selection]);
         // A new editor has no size yet: it reveals once laid out, as an editor opens at its size upstream.
-        let before_layout = viewport.height == 0. && matches!(reveal, VerticalReveal::CenterIfOutsideViewport);
-        if !before_layout {
-            editor.reveal_range(selection.start(), selection.end(), reveal, viewport);
+        match viewport.height == 0. && matches!(reveal, VerticalReveal::CenterIfOutsideViewport) {
+            true => editor.reveal_after_layout = Some(selection.start()),
+            false => editor.reveal_range(selection.start(), selection.end(), reveal, viewport),
         }
         self.cursor_position_changed(Cursor { moved: true, source: "code.navigation", reveal: Reveal::Nothing }, cx);
-        if before_layout {
-            self.editors.reveal_after_layout = Some(selection.start());
-        }
         self.editor_scrolled(cx);
     }
 }

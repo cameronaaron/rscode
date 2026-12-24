@@ -240,3 +240,20 @@ fn reveal_line_scrolls_to_top_center_bottom_and_clamps_without_moving_cursor(cx:
     }
     assert_eq!(cursor_and_scroll(&workbench, cx).2, clamped_end, "rejected calls do not scroll");
 }
+
+/// coreCommands.ts `SelectAll` (rscode#1687): selecting everything sets the selection to the whole
+/// document without revealing its head, so a viewport scrolled to the middle stays there.
+#[gpui::test]
+fn select_all_keeps_the_viewport_where_it_was(cx: &mut TestAppContext) {
+    let (dir, workbench, cx, _page, line_height) = long_file("select-all-viewport", cx);
+    let middle = 100. * line_height;
+    let last_line = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().lines.len() - 1);
+    workbench.update(cx, |workbench, _| workbench.editors.active_mut().unwrap().scroll.top = middle);
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("editor.action.selectAll", vec![], window, cx)));
+    cx.run_until_parked();
+    let (anchor, head, scroll_top) = cursor_and_scroll(&workbench, cx);
+    assert_eq!(anchor, (0, 0));
+    assert_eq!(head.0, last_line, "the selection covers the whole document");
+    assert_eq!(scroll_top, middle, "select all does not scroll to the head at the end of the file");
+    let _ = std::fs::remove_dir_all(dir);
+}

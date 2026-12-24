@@ -156,6 +156,16 @@ fn validate_move_copy(from: &Path, to: &Path, copy: bool, overwrite: bool) -> Re
     Ok(from_stat)
 }
 
+/// Copies a file over whatever `target` is. `std::fs::copy` empties the target before it reads, so a target that is the
+/// source, under this name or another one (a link, another case), stays as it is.
+pub fn copy_over(source: &Path, target: &Path) -> std::io::Result<()> {
+    // A target that does not open is another file, or none: the source has to open for the copy.
+    if same_file::is_same_file(source, target).unwrap_or(false) {
+        return Ok(());
+    }
+    std::fs::copy(source, target).map(drop)
+}
+
 /// pfs.ts `copy` with `preserveSymlinks`: links are recreated, not followed.
 fn copy_entry(source: &Path, target: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(source).map_err(|err| io_error(err, "lstat", source))?;
@@ -377,5 +387,24 @@ mod tests {
         // CAPABILITIES, so the bit has to live in the constant, not only in Disk::capabilities (#631).
         let in_constant = CAPABILITIES & crate::PATH_CASE_SENSITIVE != 0;
         assert_eq!(in_constant, cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn a_copy_onto_the_file_itself_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("files-copy-over-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (source, link, other) = (dir.join("a.png"), dir.join("link.png"), dir.join("other.png"));
+        std::fs::write(&source, "image").unwrap();
+        std::fs::write(&other, "a longer old text").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(&source, &link).unwrap();
+        // Another file where names are case sensitive: it gets the bytes too.
+        for target in [&source, &link, &dir.join("A.PNG"), &other, &dir.join("new.png")] {
+            copy_over(&source, target).unwrap();
+            assert_eq!((std::fs::read(&source).unwrap(), std::fs::read(target).unwrap()), (b"image".to_vec(), b"image".to_vec()), "{}", target.display());
+        }
+        assert!(copy_over(&dir.join("missing.png"), &other).is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"image", "a source that is gone leaves the target");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

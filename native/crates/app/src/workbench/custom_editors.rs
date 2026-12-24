@@ -627,6 +627,25 @@ impl Workbench {
         outcome
     }
 
+    /// editorService.ts `save`: the file a Save As made replaces the tab, pinned, in the editor its name resolves to.
+    pub(super) fn replace_tab_with_file(&mut self, group: u32, tab: u32, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.editors.group_tabs(group).0.iter().position(|editor| editor.model_id == tab) else { return };
+        let (resource, options) = (uri_value("file", target), json!({ "pinned": true }));
+        let custom = self.custom_editor_for("file", target).filter(|view_type| media_kind(view_type).is_none() && !self.is_notebook_type(view_type));
+        if let Some(view_type) = custom.filter(|view_type| !self.exceeds_max_file_size(view_type, &[("file", target)])) {
+            // Its extension may have to start first.
+            drop(self.queue_custom_editor(view_type, resource, None, options, PendingPlacement::Replace(group, tab), window, cx));
+            return;
+        }
+        self.activate_group(group);
+        self.editors.close(index);
+        // The file opens in this group, so closing its only editor does not close it (`closeEmptyGroups`).
+        self.editors.closed_last_editor = false;
+        self.editors_changed(cx);
+        self.open_file_in_active_group("file", target.to_path_buf(), true, window, cx);
+        self.take_replaced_place(group, index, cx);
+    }
+
     /// The editor a reopen opened in the active group takes the place of the one it closed there, pinned.
     fn take_replaced_place(&mut self, group: u32, index: usize, cx: &mut Context<Self>) {
         if self.editors.id == group

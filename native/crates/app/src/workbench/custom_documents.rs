@@ -227,11 +227,8 @@ impl Workbench {
     /// `CustomEditorInput.saveAs`: the save dialog, `$onSaveAs` to the target, and the editor reopened on it
     /// (`rename`).
     pub(super) fn save_custom_document_as(&mut self, path: &Path, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+        let Some(index) = self.custom_document_of(path) else { return self.save_media_preview_as(path, cx) };
         let (sender, receiver) = oneshot::channel();
-        let Some(index) = self.custom_document_of(path) else {
-            let _ = sender.send(false);
-            return receiver;
-        };
         let document = &self.webview_panels.custom_editors.documents[index];
         let (resource, view_type, editable) = (document.resource.clone(), document.view_type.clone(), document.editable);
         let source = uri_parts(&resource).map(|(_, path)| path).unwrap_or_default();
@@ -252,7 +249,7 @@ impl Workbench {
                     }
                 }
                 // A read-only document's file is copied over.
-                false => std::fs::copy(&source, &target).is_ok(),
+                false => cx.background_executor().spawn(async move { files::disk::copy_over(&source, &target) }).await.is_ok(),
             };
             let _ = workbench.update(cx, |workbench, cx| {
                 if saved && let Some(index) = workbench.custom_document_index(&resource, &view_type) {

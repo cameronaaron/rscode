@@ -907,6 +907,8 @@ pub struct OpenEditor {
     pub sticky_outline: Option<(sticky_scroll::StickyElement, Option<String>)>,
     /// The editor's scroll position in pixels, kept with the editor like its view state.
     pub scroll: Scroll,
+    /// A line to center once the editor has a size, when it opened in a group without one.
+    pub reveal_after_layout: Option<Position>,
     /// The widest line drawn so far, in pixels: the content width grows with it and never shrinks.
     max_line_width: f32,
     pub view_zones: Vec<view_zones::ViewZone>,
@@ -984,7 +986,7 @@ impl OpenEditor {
             let model = model.borrow();
             (model.version_id, word_wrap::WordWrap::new(&model.document.lines, model.document.too_large_for_tokenization))
         };
-        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, last_active: 0, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), word_query: None, value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), max_line_width: 0., view_zones: Vec::new(), snippet_session: None, auto_closed: Vec::new(), word_wrap, shaped_lines: RefCell::default(), text_decorations: Vec::new(), injected_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
+        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, last_active: 0, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), word_query: None, value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), reveal_after_layout: None, max_line_width: 0., view_zones: Vec::new(), snippet_session: None, auto_closed: Vec::new(), word_wrap, shaped_lines: RefCell::default(), text_decorations: Vec::new(), injected_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
         editor.refresh_highlights();
         editor.refresh_folding_ranges();
         editor
@@ -1119,8 +1121,6 @@ pub struct EditorGroup {
     pub diff_part_width: Rc<Cell<f32>>,
     /// diffEditorSash.ts `SashLayout.sashRatio` of the group's diff editor: the split the user dragged it to.
     pub diff_split_ratio: Rc<Cell<Option<f32>>>,
-    /// A line to center once the code editor has its first size: a diff opened before any editor showed (`revealFirstDiff`).
-    pub reveal_after_layout: Option<Position>,
     /// unicodeHighlighter.ts `_bannerClosed`: the banner was closed for the model the code editor shows.
     pub unicode_banner_closed: bool,
     /// The diff editors among `editors`, by their entry's model id: each shows two models found with `model`.
@@ -1630,7 +1630,11 @@ impl EditorGroup {
     /// The group whose side by side editor shows the secondary group `side`.
     pub fn side_group_owner(&self, side: u32) -> Option<u32> {
         let (entry, _) = self.side_by_sides.iter().find(|(_, group)| **group == side)?;
-        let owns = |editors: &[OpenEditor]| editors.iter().any(|editor| editor.model_id == *entry);
+        self.group_of_tab(*entry)
+    }
+
+    pub fn group_of_tab(&self, tab: u32) -> Option<u32> {
+        let owns = |editors: &[OpenEditor]| editors.iter().any(|editor| editor.model_id == tab);
         if owns(&self.editors) {
             return Some(self.id);
         }

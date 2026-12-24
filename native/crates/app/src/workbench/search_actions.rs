@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use config::configuration::Overrides;
+use files::watcher::FolderWatch;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{AppContext, ClipboardItem, Context, Keystroke, PromptLevel, Task, Window};
@@ -27,7 +28,7 @@ use crate::history::HistoryNavigator;
 use crate::input_box::InputBox;
 use crate::menus::MenuId;
 use crate::search_editor::SearchConfiguration;
-use crate::search_model::{MessageLink, SearchResult, after_replace_all_message, no_results_message, replace_all_confirmation_message, result_count_message};
+use crate::search_model::{LastSearch, MessageLink, SearchResult, after_replace_all_message, no_results_message, replace_all_confirmation_message, result_count_message, search_watches};
 use crate::workbench::editor_options::{FIND_SEED_SEARCH_STRING_FROM_SELECTION, WORD_SEPARATORS};
 
 #[cfg(test)]
@@ -37,6 +38,8 @@ mod tests;
 const SEARCH_HISTORY_KEY: &str = "workbench.search.history";
 /// `SearchUIState` turns slow after this long (`doSearch`'s slowTimer).
 const SLOW_SEARCH: Duration = Duration::from_secs(2);
+/// Longer than the system takes to tell the file watcher of a change.
+const FILE_CHANGE_DELAY: Duration = Duration::from_secs(1);
 /// replaceService.ts `toReplaceResource`: the file's path with the `private` scheme and its scheme in the query.
 const REPLACE_PREVIEW_QUERY: &str = r#"{"scheme":"file"}"#;
 
@@ -811,7 +814,7 @@ impl Workbench {
     pub(super) fn trigger_search(&mut self, preserve_focus: bool, delay: Option<Duration>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(delay) = delay else {
             self.search.delayed = None;
-            self.run_search(preserve_focus, window, cx);
+            self.run_search(preserve_focus, false, window, cx);
             return;
         };
         if self.setting("search.searchOnType") != true {
@@ -819,13 +822,13 @@ impl Workbench {
         }
         self.search.delayed = Some(cx.spawn_in(window, async move |workbench, cx| {
             cx.background_executor().timer(delay).await;
-            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.run_search(preserve_focus, window, cx));
+            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.run_search(preserve_focus, true, window, cx));
         }));
     }
 
     /// `_onQueryChanged`, `validateQuery` and `doSearch`: the text search over the workspace folders, the open editors'
-    /// models in place of their files.
-    fn run_search(&mut self, preserve_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// models in place of their files. A `typed` search reads only the files that can still match, when they are known.
+    fn run_search(&mut self, preserve_focus: bool, typed: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.validation.is_some() {
             return;
         }
@@ -860,7 +863,11 @@ impl Workbench {
         self.search.pattern = query.content_pattern.clone();
         self.update_result_count_message();
         cx.notify();
-        let (cancellation, mut receiver, search) = self.spawn_text_search(query, local, cx);
+        let watches = self.search_watches(&query);
+        let files = self.search.last.take().filter(|_| typed).and_then(|last| last.files_for(&query, &watches));
+        self.search.last = Some(LastSearch { query: query.clone(), watches, files: None });
+        let narrowed = files.is_some();
+        let (cancellation, mut receiver, search) = self.spawn_text_search(query, files, local, cx);
         self.search.cancellation = Some(cancellation.clone());
         let slow = cx.spawn_in(window, async move |workbench, cx| {
             cx.background_executor().timer(SLOW_SEARCH).await;
@@ -892,7 +899,28 @@ impl Workbench {
             let finished = search.await;
             drop(slow);
             let _ = workbench.update(cx, |workbench, cx| workbench.search_complete(finished, &cancellation, &include, &exclude, cx));
+            if !narrowed {
+                return;
+            }
+            // A file written just before the search started is heard of only now, and can match outside the list.
+            cx.background_executor().timer(FILE_CHANGE_DELAY).await;
+            let _ = workbench.update_in(cx, |workbench, window, cx| {
+                let Some(last) = workbench.search.last.as_ref().filter(|_| !cancellation.is_cancelled()) else { return };
+                if last.watches != workbench.search_watches(&last.query) && workbench.still_asks_for_last_search() {
+                    workbench.run_search(true, false, window, cx);
+                }
+            });
         }));
+    }
+
+    /// Find in Files can have filled in a query that nobody submitted, or a setting can have changed.
+    fn still_asks_for_last_search(&self) -> bool {
+        let last = self.search.last.as_ref();
+        last.is_some_and(|last| self.text_query(&self.search.configuration()).is_ok_and(|query| query == last.query))
+    }
+
+    fn search_watches(&self, query: &search::query::Query) -> Option<Vec<FolderWatch>> {
+        search_watches(query, self.text_files.watcher.as_ref()?)
     }
 
     /// `queryBuilder.text` over the workspace folders, restricted to the open editors when asked, and `validateQuery`:
@@ -968,8 +996,9 @@ impl Workbench {
         local
     }
 
-    /// Runs the text search on a background thread; the files it finds, except `skip`, arrive on the receiver.
-    pub(super) fn spawn_text_search(&self, query: search::query::Query, skip: Vec<PathBuf>, cx: &mut Context<Self>) -> (Arc<Cancellation>, UnboundedReceiver<(PathBuf, Vec<Value>)>, Task<Result<search::text_search::Complete, String>>) {
+    /// Runs the text search on a background thread, narrowed to `files`; the files it finds, except `skip`, arrive on
+    /// the receiver.
+    pub(super) fn spawn_text_search(&self, query: search::query::Query, files: Option<Vec<Vec<String>>>, skip: Vec<PathBuf>, cx: &mut Context<Self>) -> (Arc<Cancellation>, UnboundedReceiver<(PathBuf, Vec<Value>)>, Task<Result<search::text_search::Complete, String>>) {
         let rg = search::ripgrep::rg_path(&self.app_root);
         let cancellation = Arc::new(Cancellation::default());
         let (sender, receiver) = futures::channel::mpsc::unbounded::<(PathBuf, Vec<Value>)>();
@@ -977,7 +1006,7 @@ impl Workbench {
         let search = cx.background_spawn(async move {
             match query.folder_queries.is_empty() {
                 true => Ok(Default::default()),
-                false => search::text_search::search(&query, &rg, &search_cancellation, &mut |path, results| {
+                false => search::text_search::search(&query, &rg, &search_cancellation, files.as_deref(), &mut |path, results| {
                     if !skip.iter().any(|known| known == path) {
                         let _ = sender.unbounded_send((path.to_path_buf(), results));
                     }
@@ -1013,6 +1042,9 @@ impl Workbench {
         if completed {
             self.search.warnings.extend(complete.messages);
         }
+        if let Some(last) = &mut self.search.last {
+            last.files = complete.files;
+        }
         cx.notify();
     }
 
@@ -1041,9 +1073,12 @@ impl Workbench {
         self.search.message = Some(parts);
     }
 
-    /// `cancelSearch`: a running search stops; its results stay.
+    /// `cancelSearch`: a running search stops, or the check that can start an ended one again; its results stay.
     fn cancel_search(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cancellation) = self.search.cancellation.as_ref() else { return };
+        let Some(cancellation) = self.search.cancellation.as_ref() else {
+            self.search.run = None;
+            return;
+        };
         cancellation.cancel();
         if focus {
             self.focus_search_widget(true, false, window, cx);
@@ -1070,6 +1105,7 @@ impl Workbench {
             cancellation.cancel();
         }
         self.search.run = None;
+        self.search.last = None;
         self.search.state = SearchUiState::Idle;
         cx.notify();
     }
@@ -1391,15 +1427,26 @@ impl Workbench {
 
     /// `replaceAll`: confirmed, every match is replaced, the results go and the message tells what was replaced.
     fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let result = &self.search.result;
-        if !self.search.replace_active || result.is_empty() {
+        if !self.search.replace_active || self.search.result.is_empty() {
             return Outcome::done();
         }
-        let (occurrences, files) = (result.count(), result.file_count());
+        // What is confirmed is what is on screen: a search that can still change it stops, and starts over after a no.
+        let [typed, ran] = [self.search.delayed.take(), self.search.run.take()].map(|task| task.is_some_and(|task| !task.is_ready()));
+        if let Some(cancellation) = self.search.cancellation.take() {
+            cancellation.cancel();
+        }
+        self.search.state = SearchUiState::Idle;
+        cx.notify();
+        let (occurrences, files) = (self.search.result.count(), self.search.result.file_count());
         let replace_value = self.search.value(SearchField::Replace).to_string();
         let message = replace_all_confirmation_message(occurrences, files, &replace_value);
         cx.spawn_in(window, async move |workbench, cx| {
             if !confirm(&workbench, cx, PromptLevel::Info, message, None, &crate::nls::localize_key(Some("vs/workbench/contrib/search/browser/searchView#replaceAll.confirm.button"), "&&Replace")).await {
+                let _ = workbench.update_in(cx, |workbench, window, cx| {
+                    if typed || ran && workbench.still_asks_for_last_search() {
+                        workbench.run_search(true, typed, window, cx);
+                    }
+                });
                 return;
             }
             let _ = workbench.update(cx, |workbench, cx| {

@@ -415,7 +415,7 @@ impl Workbench {
         let Ok(query) = self.text_query(&config) else { return };
         let mut result = SearchResult::default();
         let local = self.add_open_editor_matches(&query, config.only_open_editors, &mut result);
-        let (cancellation, mut receiver, search) = self.spawn_text_search(query, local, cx);
+        let (cancellation, mut receiver, search) = self.spawn_text_search(query, None, local, cx);
         let editor = self.search_editors.get_mut(&path).expect("searched while open");
         if let Some(previous) = editor.cancellation.replace(cancellation) {
             previous.cancel();

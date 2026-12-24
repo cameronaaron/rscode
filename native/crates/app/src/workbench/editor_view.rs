@@ -1916,11 +1916,11 @@ impl Workbench {
         let minimap_changed = self.minimap.info != minimap;
         self.editors.viewport = viewport;
         self.minimap.info = minimap;
-        // A reveal waits for the focused editor's layout, not one an unfocused editor drawn before it.
-        let reveal = if self.editors.drawn.is_none() { self.editors.reveal_after_layout.take() } else { None };
         let mut rewrapped = self.configure_word_wrap();
-        if let Some(line) = reveal {
-            self.editors.active_mut().expect("laid out only with an editor open").reveal_range(line, line, VerticalReveal::CenterIfOutsideViewport, viewport);
+        if let Some(editor) = self.editors.active_mut()
+            && let Some(line) = editor.reveal_after_layout.take()
+        {
+            editor.reveal_range(line, line, VerticalReveal::CenterIfOutsideViewport, viewport);
         }
         if let Some((metrics, window)) = window {
             for _ in 0..2 {
@@ -3369,9 +3369,8 @@ impl Workbench {
         let border = self.theme.color("editorOverviewRuler.border").filter(|_| !in_multi_diff);
         let background = self.overview_ruler_background(editor);
         // editorOptions.ts `computeLayout`: the overview ruler is as wide as the vertical scrollbar.
-        let Viewport { top_whitespace, line_height, vertical_scrollbar_width: ruler_width, .. } = self.editors.viewport;
-        let zones = editor.shown_zones();
-        let line_top = move |line: usize| top_whitespace + line as f32 * line_height + zones.iter().filter(|zone| zone.0 <= line).map(|zone| zone.1).sum::<f32>();
+        let Viewport { line_height, vertical_scrollbar_width: ruler_width, .. } = self.editors.viewport;
+        let line_top = editor.line_tops(self.editors.viewport);
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {

@@ -447,7 +447,7 @@ impl Workbench {
         let entry = self.quick_diffs.entries.get(&(scheme.clone(), path.clone()));
         let mut information = Vec::new();
         if let Some(diff) = diff {
-            let version = diff.diff.as_ref().map(|computed| computed.versions.1);
+            let version = diff.diff.as_ref().map(|computed| computed.shown.1);
             let version = version.or_else(|| self.editors.model(scheme, path).map(|model| model.text_model().version_id)).unwrap_or_default();
             let changes: Vec<Value> = diff.diff.iter().flat_map(|computed| &computed.diff.changes).map(|change| json!([change.original.start, change.original.end, change.modified.start, change.modified.end])).collect();
             let original = crate::editor::uri_value(&diff.original.scheme, &diff.original.path);

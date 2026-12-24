@@ -14,6 +14,10 @@ use crate::quick_input::path_label;
 
 /// `AnythingQuickAccessProvider.MAX_RESULTS`, also the `maxResults` of its file search.
 pub const MAX_RESULTS: usize = 512;
+/// The most threads that score files. Eight saved 3 to 4 ms more, on cores the extension host and ripgrep need.
+const MAX_SCORING_THREADS: usize = 4;
+/// Fewer files are scored on one thread.
+const MIN_FILES_FOR_THREADS: usize = 4096;
 
 /// `IRange`, 1-based.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -135,13 +139,7 @@ pub fn file_search_results(files: &[FileEntry], query: &PreparedQuery) -> Vec<Pa
 /// `FileMatchItemAccessor`. Each match is scored once, and only the best `maxResults` are sorted (`arrays.top`).
 fn sorted_file_search(files: &[FileEntry], file_pattern: &str) -> (Vec<PathBuf>, bool) {
     let query = fuzzy_scorer::prepare_query(file_pattern);
-    let mut matches = Vec::new();
-    for file in files {
-        if search::file_search::fuzzy_contains(&file.relative_path, &query.piece.normalized_lowercase) {
-            let item = file_match_item(file);
-            matches.push(ScoredFile { index: matches.len(), item, score: fuzzy_scorer::score_item_uncached(&item, &query, true), path: &file.path });
-        }
-    }
+    let mut matches = scored_matches(files, &query);
     // The index breaks ties, so the unstable selection keeps the order a stable sort gives.
     let compare = |a: &ScoredFile, b: &ScoredFile| fuzzy_scorer::compare_item_scores(&a.item, &a.score, &b.item, &b.score, &query).then(a.index.cmp(&b.index));
     let limit_hit = matches.len() > MAX_RESULTS;
@@ -158,6 +156,30 @@ struct ScoredFile<'a> {
     item: ScorerItem<'a>,
     score: ItemScore,
     path: &'a PathBuf,
+}
+
+/// The matches in the order of the files, whatever the number of threads.
+fn scored_matches<'a>(files: &'a [FileEntry], query: &PreparedQuery) -> Vec<ScoredFile<'a>> {
+    let threads = if files.len() < MIN_FILES_FOR_THREADS { 1 } else { std::thread::available_parallelism().map_or(1, usize::from).min(MAX_SCORING_THREADS) };
+    let chunk_length = files.len().div_ceil(threads).max(1);
+    let score_chunk = |start: usize| {
+        let mut matches = Vec::new();
+        for (index, file) in files.iter().enumerate().skip(start).take(chunk_length) {
+            if search::file_search::fuzzy_contains(&file.relative_path, &query.piece.normalized_lowercase) {
+                let item = file_match_item(file);
+                matches.push(ScoredFile { index, item, score: fuzzy_scorer::score_item_uncached(&item, query, true), path: &file.path });
+            }
+        }
+        matches
+    };
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (chunk_length..files.len()).step_by(chunk_length).map(|start| scope.spawn(move || score_chunk(start))).collect();
+        let mut matches = score_chunk(0);
+        for other in others {
+            matches.extend(other.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        matches
+    })
 }
 
 /// `FileMatchItemAccessor`: `basename` and `dirname` of the relative path; dirname is "." for a bare name and "/"

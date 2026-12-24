@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use search::text_search::SearchRange;
+use files::watcher::{FolderWatch, Watcher};
+use search::query::{FolderQuery, Query};
+use search::text_search::{SearchRange, narrows};
 use serde_json::Value;
 
 use crate::editor::{Position, utf16_column};
@@ -52,9 +54,42 @@ pub struct SearchResult {
     pub files: Vec<FileMatch>,
 }
 
+/// The view's last search. One typed after it can only match in the files this one matched in, as long as nothing else
+/// changed; upstream keeps such a list for file searches only (rawSearchService.ts `getCacheRow`).
+pub struct LastSearch {
+    pub query: Query,
+    /// `search_watches` as the search started.
+    pub watches: Option<Vec<FolderWatch>>,
+    /// `Complete::files`, once the search ended.
+    pub files: Option<Vec<Vec<String>>>,
+}
+
 const MAX_PREVIEW_CHARS: usize = 250;
 /// `DEFAULT_MAX_SEARCH_RESULTS`.
 const DEFAULT_MAX_SEARCH_RESULTS: usize = 20000;
+
+impl LastSearch {
+    /// The files `query` can match in; `None` when only a search of the folders tells.
+    pub fn files_for(self, query: &Query, watches: &Option<Vec<FolderWatch>>) -> Option<Vec<Vec<String>>> {
+        let unchanged = watches.is_some() && self.watches == *watches;
+        self.files.filter(|_| unchanged && narrows(&self.query, query))
+    }
+}
+
+/// The watches of the folders `query` searches; `None` when a change there could give it another file unheard.
+pub fn search_watches(query: &Query, watcher: &Watcher) -> Option<Vec<FolderWatch>> {
+    let watch = |folder_query: &FolderQuery| watcher.folder_watch(&folder_query.folder).filter(|watch| hears_every_change(folder_query, &watch.excludes));
+    query.folder_queries.iter().map(watch).collect()
+}
+
+fn hears_every_change(folder_query: &FolderQuery, watch_excludes: &[String]) -> bool {
+    // What `files.watcherExclude` leaves out by default, as long as the search leaves it out too.
+    let is_default = |pattern: &String| matches!(pattern.trim_start_matches(['*', '/']), ".git/objects/**" | ".git/subtree-cache/**" | ".hg/store/**");
+    let is_excluded = |pattern: &str| folder_query.exclude_pattern.as_ref().is_some_and(|excludes| excludes.get(pattern) == Some(&Value::Bool(true)));
+    // The ignore files above the folder and the user's own have no watch.
+    let ignore_files_inside = folder_query.disregard_ignore_files || (folder_query.disregard_parent_ignore_files && folder_query.disregard_global_ignore_files);
+    watch_excludes.iter().all(is_default) && is_excluded("**/.git") && is_excluded("**/.hg") && ignore_files_inside
+}
 
 impl Match {
     pub fn new(preview_lines: impl Into<Arc<[String]>>, preview_range: SearchRange, range: SearchRange) -> Self {

@@ -114,7 +114,7 @@ impl MainThreadWorkspace {
         let query = search::query::text_query(&json(0), &self.search_folders(&json(1)), &json(2), &|folder, key| self.setting(folder, key));
         let request_id = json(3);
         std::thread::spawn(move || {
-            let result = search::text_search::search(&query, &rg, &cancellation, &mut |path, results| {
+            let result = search::text_search::search(&query, &rg, &cancellation, None, &mut |path, results| {
                 let file_match = json!({ "resource": file_uri(path), "results": results });
                 let _ = sender.send((req, Outgoing::TextSearchResult(vec![file_match, request_id.clone()])));
             });
