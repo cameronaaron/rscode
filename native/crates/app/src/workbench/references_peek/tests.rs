@@ -90,6 +90,21 @@ fn the_preview_is_an_editor_of_the_reference_model_that_takes_the_focus(cx: &mut
     workbench.read_with(cx, |workbench, _| assert!(workbench.editors.peek_editor(crate::editor::PeekOwner::References).is_none()));
 }
 
+/// A provider's range past the end of the model, whose file changed since or shows as a placeholder, is kept inside it.
+#[gpui::test]
+fn a_reference_past_the_end_of_the_model_previews_its_last_line(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, dir) = open(cx, "peek-past-end", "foo\nbar");
+    run(&workbench, cx, "editor.action.revealDefinition");
+    answer(&receiver, "$provideDefinition", json!([link(&dir, 1, 1, 4), link(&dir, 9, 5, 8)]), cx);
+    workbench.update(cx, |workbench, cx| workbench.reveal_peek_reference(1, cx));
+    workbench.read_with(cx, |workbench, _| {
+        let preview = workbench.editors.peek_editor(crate::editor::PeekOwner::References).unwrap();
+        assert_eq!(preview.selection().head, Position::new(1, 3));
+        let decorated: Vec<_> = preview.text_decorations.iter().map(|decoration| (decoration.start, decoration.end)).collect();
+        assert_eq!(decorated, [(Position::new(0, 0), Position::new(0, 3)), (Position::new(1, 3), Position::new(1, 3))]);
+    });
+}
+
 /// mainThreadDocumentsAndEditors.ts `_updateState`: the preview is a text editor of the host without a view column
 /// (`_findEditorPosition`), the active one while it has the text focus, addressable by its id, and gone with the peek.
 #[gpui::test]

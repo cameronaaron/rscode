@@ -9,7 +9,7 @@ use super::Workbench;
 use super::peek_view::{LayoutStorage, PeekKind, PeekLayout, UI_FONT};
 use crate::commands::Outcome;
 use crate::editor::decoration_types::{Stickiness, TextDecoration};
-use crate::editor::{OpenEditor, PeekOwner, Position, TextDocument, VerticalReveal, Viewport, char_column, utf16_column};
+use crate::editor::{OpenEditor, PeekOwner, Position, TextDocument, VerticalReveal, Viewport, utf16_column};
 use crate::hierarchy_model::{Direction, HierarchyItem, HierarchyKind, HierarchyTree};
 use crate::language_features::Candidate;
 
@@ -303,7 +303,7 @@ impl Workbench {
         let peek = self.editors.peek_editors.iter_mut().find(|peek| peek.owner == PeekOwner::Hierarchy).expect("just shown");
         peek.viewport = viewport;
         let preview = &mut peek.editor;
-        let position = |(line, column): (usize, usize)| Position::new(line - 1, char_column(&preview.document().lines[line - 1], column - 1));
+        let position = |(line, column): (usize, usize)| preview.document().validate_position(line - 1, column - 1);
         // callHierarchyPeek.ts and typeHierarchyPeek.ts decorations.
         let decorations = ranges.iter().map(|range| TextDecoration { stickiness: Stickiness::NeverGrowsWhenTypingAtEdges, ..TextDecoration::new(HIERARCHY_DECORATION, position(range.start), position(range.end)) }).collect();
         let full_range = ranges.iter().map(|range| range.start).min().zip(ranges.iter().map(|range| range.end).max()).map(|(start, end)| (position(start), position(end)));

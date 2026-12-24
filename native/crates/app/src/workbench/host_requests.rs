@@ -84,13 +84,7 @@ impl Workbench {
         // textModel.ts `_validateRangeRelaxedNoAllocations`: an extension's range is kept inside the model and ordered,
         // its UTF-16 columns as chars.
         let document = editor.document();
-        let clamp = |position: Position| match document.lines.get(position.line) {
-            Some(text) => Position::new(position.line, char_column(text, position.column)),
-            None => {
-                let last = document.lines.len() - 1;
-                Position::new(last, document.lines[last].chars().count())
-            }
-        };
+        let clamp = |position: Position| document.validate_position(position.line, position.column);
         for decoration in &mut decorations {
             let (start, end) = (clamp(decoration.start), clamp(decoration.end));
             (decoration.start, decoration.end) = (start.min(end), start.max(end));
