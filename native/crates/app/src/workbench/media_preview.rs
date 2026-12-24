@@ -25,6 +25,12 @@ const AUDIO_PREVIEW_EDITOR_ID: &str = "vscode.audioPreview";
 const IMAGE_PREVIEW_FILE_PATTERN: &str = "*.{jpg,jpe,jpeg,png,bmp,gif,ico,webp,avif,svg}";
 const VIDEO_PREVIEW_FILE_PATTERN: &str = "*.{mp4,webm}";
 const AUDIO_PREVIEW_FILE_PATTERN: &str = "*.{mp3,wav,ogg,oga}";
+/// Media types past upstream's (port/notes.md, "Media types past VS Code's"), each with a glob of its own so the ones
+/// above stay as users' `workbench.editorAssociations` name them. Only types the platform's webview decodes: another
+/// one shows a load error where the text editor's placeholder offers Open Anyway.
+const ADDED_IMAGE_FILE_PATTERN: &str = if cfg!(target_os = "macos") { "*.{apng,jfif,heic,heif,tif,tiff}" } else { "*.{apng,jfif}" };
+const ADDED_VIDEO_FILE_PATTERN: &str = "*.{mov,m4v,3gp}";
+const ADDED_AUDIO_FILE_PATTERN: &str = if cfg!(target_os = "macos") { "*.{m4a,m4b,flac,aac,opus,aif,aiff,caf}" } else { "*.{m4a,m4b,flac,aac,opus}" };
 const SELECT_IMAGE_ZOOM_LEVEL_COMMAND_ID: &str = "imagePreview.selectZoomLevel";
 /// `webviewGenericCspSource`.
 const CSP_SOURCE: &str = "'self' https://*.vscode-cdn.net";
@@ -67,11 +73,11 @@ pub(super) struct MediaPreview {
 
 /// The built-in previews as the editor resolver ranks them (`RegisteredEditorPriority.builtin`).
 pub(super) fn media_preview_contributions() -> Vec<Contribution> {
-    let contribution = |view_type: &str, display_name: &str, pattern: &str| Contribution {
+    let contribution = |view_type: &str, display_name: &str, patterns: [&str; 2]| Contribution {
         view_type: view_type.to_owned(),
         display_name: display_name.to_owned(),
         provider: crate::nls::localize_key(Some("vs/workbench/contrib/customEditor/common/contributedCustomEditors#builtinProviderDisplayName"), "Built-in").into_owned(),
-        patterns: vec![pattern.to_owned()],
+        patterns: patterns.map(str::to_owned).to_vec(),
         rank: RANK_BUILTIN,
         diff_rank: RANK_BUILTIN,
         when: None,
@@ -79,9 +85,9 @@ pub(super) fn media_preview_contributions() -> Vec<Contribution> {
         accessibility_help: None,
     };
     vec![
-        contribution(IMAGE_PREVIEW_EDITOR_ID, &crate::nls::localize_key(Some("vs/workbench/contrib/mediaPreview/browser/mediaPreview.contribution#imagePreview.displayName"), "Image Preview"), IMAGE_PREVIEW_FILE_PATTERN),
-        contribution(VIDEO_PREVIEW_EDITOR_ID, &crate::nls::localize_key(Some("vs/workbench/contrib/mediaPreview/browser/mediaPreview.contribution#videoPreview.displayName"), "Video Preview"), VIDEO_PREVIEW_FILE_PATTERN),
-        contribution(AUDIO_PREVIEW_EDITOR_ID, &crate::nls::localize_key(Some("vs/workbench/contrib/mediaPreview/browser/mediaPreview.contribution#audioPreview.displayName"), "Audio Preview"), AUDIO_PREVIEW_FILE_PATTERN),
+        contribution(IMAGE_PREVIEW_EDITOR_ID, &crate::nls::localize_key(Some("vs/workbench/contrib/mediaPreview/browser/mediaPreview.contribution#imagePreview.displayName"), "Image Preview"), [IMAGE_PREVIEW_FILE_PATTERN, ADDED_IMAGE_FILE_PATTERN]),
+        contribution(VIDEO_PREVIEW_EDITOR_ID, &crate::nls::localize_key(Some("vs/workbench/contrib/mediaPreview/browser/mediaPreview.contribution#videoPreview.displayName"), "Video Preview"), [VIDEO_PREVIEW_FILE_PATTERN, ADDED_VIDEO_FILE_PATTERN]),
+        contribution(AUDIO_PREVIEW_EDITOR_ID, &crate::nls::localize_key(Some("vs/workbench/contrib/mediaPreview/browser/mediaPreview.contribution#audioPreview.displayName"), "Audio Preview"), [AUDIO_PREVIEW_FILE_PATTERN, ADDED_AUDIO_FILE_PATTERN]),
     ]
 }
 
@@ -715,6 +721,45 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| workbench.open_startup_file(image, &[], false, window, cx));
         let scheme = workbench.read_with(cx, |workbench, _| workbench.editors.active().map(|editor| editor.document().scheme.clone()));
         assert_eq!(scheme.as_deref(), Some(WEBVIEW_PANEL_SCHEME));
+    }
+
+    /// port/notes.md, "Media types past VS Code's": upstream's types keep their glob, the added ones open where the
+    /// platform's webview decodes them, and look-alikes of other kinds of files stay in the text editor.
+    #[gpui::test]
+    fn the_added_media_types_open_in_their_previews(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        let on_macos = |editor| if cfg!(target_os = "macos") { editor } else { "default" };
+        let expected = [
+            (IMAGE_PREVIEW_EDITOR_ID, "png apng jfif JFIF"),
+            (VIDEO_PREVIEW_EDITOR_ID, "mp4 webm mov MOV m4v 3gp"),
+            (AUDIO_PREVIEW_EDITOR_ID, "mp3 m4a m4b flac aac opus"),
+            (on_macos(IMAGE_PREVIEW_EDITOR_ID), "heic HEIC heif tif tiff"),
+            (on_macos(AUDIO_PREVIEW_EDITOR_ID), "aif aiff caf"),
+            ("default", "ts mts mkv avi psd txt"),
+        ];
+        workbench.read_with(cx, |workbench, _| {
+            for (editor, extensions) in expected {
+                for extension in extensions.split(' ') {
+                    let path = PathBuf::from(format!("/w/a.{extension}"));
+                    assert_eq!(workbench.default_editor("file", &path, true, false).0, editor, "{extension}");
+                    assert_eq!(workbench.default_editor("file", &path, true, true).0, editor, "{extension} in a diff");
+                }
+            }
+            // Configure Default Editor writes the glob to the settings: upstream's stays as it is.
+            assert_eq!(workbench.default_editor("file", Path::new("/w/a.png"), true, false).1, IMAGE_PREVIEW_FILE_PATTERN);
+        });
+    }
+
+    /// Open File on a codec warning is offered for files with a media type (`_canOpenExternally`).
+    #[test]
+    fn the_added_audio_and_video_types_open_externally() {
+        for extension in "mov m4v 3gp m4a m4b flac aac opus aif aiff caf".split(' ') {
+            assert!(can_open_externally(&files::Resource::file(&format!("/w/a.{extension}"))), "{extension}");
+        }
+        assert!(!can_open_externally(&files::Resource::file("/w/a.command")));
     }
 
     /// The `git` file system of the git extension, with a Git LFS pointer and an image.
