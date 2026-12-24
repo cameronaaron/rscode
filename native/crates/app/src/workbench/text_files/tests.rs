@@ -391,7 +391,7 @@ fn save_as_over_an_open_placeholder_changes_nothing(cx: &mut TestAppContext) {
 }
 
 /// A Save As to a missing file whose placeholder is open. A read-only path keeps the placeholder. After a write that
-/// fails the tab has the text, which Retry writes, but not over a file created since.
+/// fails the tab has the text, which Retry writes. A file created since the placeholder opened is a conflict.
 #[gpui::test]
 fn save_as_to_a_missing_file_with_a_placeholder(cx: &mut TestAppContext) {
     use crate::editor::OpenError;
@@ -410,16 +410,14 @@ fn save_as_to_a_missing_file_with_a_placeholder(cx: &mut TestAppContext) {
             (saved, workbench.editors.model("file", target).unwrap().document().open_error.clone())
         })
     };
-    let (locked, new, late, text) = (dir.join("locked.txt"), dir.join("new.txt"), dir.join("late.bin"), dir.join("late.txt"));
+    let (locked, new, late) = (dir.join("locked.txt"), dir.join("new.txt"), dir.join("late.txt"));
     assert_eq!(save_as(&locked, &|| (), cx), (false, Some(OpenError::NotFound)));
     assert!(!locked.exists());
     assert_eq!(save_as(&new, &|| (), cx), (true, None));
     assert_eq!(std::fs::read_to_string(&new).unwrap(), "one");
-    assert_eq!(save_as(&late, &|| std::fs::write(&late, b"a\0\0\0b").unwrap(), cx), (false, Some(OpenError::NotFound)));
-    assert_eq!(std::fs::read(&late).unwrap(), b"a\0\0\0b");
-    assert_eq!(save_as(&text, &|| std::fs::write(&text, "late").unwrap(), cx), (true, None));
-    assert_eq!(std::fs::read_to_string(&text).unwrap(), "one");
-    for (folder, created, left) in [("retry", None, "one"), ("conflict", Some("someone else's"), "someone else's")] {
+    assert_eq!(save_as(&late, &|| std::fs::write(&late, "late").unwrap(), cx), (false, None));
+    assert_eq!(std::fs::read_to_string(&late).unwrap(), "late");
+    for (folder, created, left) in [("retry", None, "one"), ("conflict", Some("someone else's"), "someone else's"), ("empty", Some(""), "")] {
         let target = dir.join(folder).join("b.txt");
         assert_eq!(save_as(&target, &|| (), cx), (false, None), "{folder}");
         std::fs::create_dir(dir.join(folder)).unwrap();

@@ -758,26 +758,17 @@ impl Workbench {
             // shortcut: a binary or too large target open as a placeholder is refused, upgrade by replacing it so that a
             // failed save keeps its bytes (upstream deletes it first).
             if !self.editors.resolve_placeholder_from_open("file", &target) {
-                let mut error = self.editors.model("file", &target).and_then(|model| model.document().open_error.clone());
-                if error == Some(OpenError::NotFound) {
-                    // The file may be there by now.
-                    let mut document = self.read_file_editor_document("file", &target, false, false);
-                    error = document.open_error.take();
-                    if error == Some(OpenError::NotFound) {
-                        error = None;
-                        // A file that shows up before the write, or before a retry of it, is a conflict.
-                        self.text_files.stats.insert(("file".into(), target.clone()), (std::time::SystemTime::UNIX_EPOCH, 0));
-                    }
-                    if error.is_none() {
-                        self.editors.resolve_placeholder(document);
-                    }
-                }
-                if let Some(error) = error {
+                let error = self.editors.model("file", &target).and_then(|model| model.document().open_error.clone()).expect("a placeholder");
+                if error != OpenError::NotFound {
                     let name = target.file_name().unwrap_or(target.as_os_str()).to_string_lossy();
                     self.notify_error(crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#genericSaveError", "Failed to save '{0}': {1}", &[&name, &super::editor_placeholder::label(&error)]));
                     cx.notify();
                     return false;
                 }
+                let document = TextDocument::from_text("file", &target, "", encoding.clone(), None, &self.languages, &self.settings.lock().unwrap());
+                self.editors.resolve_placeholder(document);
+                // No file has this stat: one that is there by the write, or by a retry of it, is a conflict.
+                self.text_files.stats.insert(("file".into(), target.clone()), (std::time::SystemTime::UNIX_EPOCH, u64::MAX));
             }
             self.editors_changed(cx);
         }
