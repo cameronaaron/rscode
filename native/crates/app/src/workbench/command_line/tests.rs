@@ -292,11 +292,10 @@ fn the_wait_marker_stays_while_reopen_with_replaces_the_editor(cx: &mut TestAppC
     std::fs::write(&marker, "").unwrap();
     std::fs::write(&image, "not an image").unwrap();
     open(&workbench, cx, command_line(&["--wait", "--waitMarkerFilePath", &marker.to_string_lossy(), "a.png"], &dir));
-    for (from, to) in [("imagePreview.previewEditor", "default"), ("default", "imagePreview.previewEditor")] {
-        workbench.update_in(cx, |workbench, window, cx| drop(workbench.reopen_with(&crate::editor::uri_value("file", &image), from, to, false, window, cx)));
-        cx.run_until_parked();
-        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().scheme == "file"), to == "default");
-        assert!(marker.exists(), "{from} to {to}");
+    for (command, scheme) in [("imagePreview.reopenAsText", "file"), ("imagePreview.reopenAsPreview", crate::workbench::webview_panels::WEBVIEW_PANEL_SCHEME)] {
+        run(&workbench, cx, command);
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().scheme.clone()), scheme);
+        assert!(marker.exists(), "{command}");
     }
     run(&workbench, cx, "workbench.action.closeActiveEditor");
     assert!(!marker.exists());
