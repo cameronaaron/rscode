@@ -263,10 +263,8 @@ impl Workbench {
         if !preview.document().is(&scheme, &path) {
             return preview.replace_decorations(REFERENCE_DECORATION, Vec::new());
         }
-        let position = |(line, column): (usize, usize)| {
-            let line = line - 1;
-            Position::new(line, char_column(&preview.document().lines[line], column - 1))
-        };
+        // The model can be shorter than the file the provider read: edited since, or the empty one of a placeholder.
+        let position = |(line, column): (usize, usize)| preview.document().validate_position(line - 1, column - 1);
         // referencesWidget.ts `DecorationsManager.DecorationOptions`.
         let decorations = decorated.into_iter().map(|range| TextDecoration { stickiness: Stickiness::NeverGrowsWhenTypingAtEdges, ..TextDecoration::new(REFERENCE_DECORATION, position(range.start), position(range.end)) }).collect();
         let start = position(location.selection().start);

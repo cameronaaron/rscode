@@ -213,6 +213,17 @@ impl TextDocument {
         self.scheme == scheme && self.path == path
     }
 
+    /// textModel.ts `_validatePosition`: a position from outside, its column in UTF-16 units, kept inside the text.
+    pub fn validate_position(&self, line: usize, utf16_column: usize) -> Position {
+        match self.lines.get(line) {
+            Some(text) => Position::new(line, char_column(text, utf16_column)),
+            None => {
+                let last = self.lines.len() - 1;
+                Position::new(last, self.lines[last].chars().count())
+            }
+        }
+    }
+
     /// For a Windows file tab, URI.toString folds the UNC host but preserves the share and file path.
     pub fn matches_tab_resource(&self, scheme: &str, path: &Path) -> bool {
         self.is(scheme, path) || cfg!(windows) && scheme == "file" && self.scheme == scheme

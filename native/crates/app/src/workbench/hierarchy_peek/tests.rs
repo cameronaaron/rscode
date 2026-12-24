@@ -58,6 +58,22 @@ fn the_call_hierarchy_peek_lists_the_callers_and_flips_direction(cx: &mut TestAp
     assert!(receiver.try_iter().any(|message| message.method == "$releaseCallHierarchy"), "the session is released");
 }
 
+/// A call past the end of the caller's model, whose file changed since, is kept inside it.
+#[gpui::test]
+fn a_call_past_the_end_of_the_model_previews_its_last_line(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, dir) = open(cx, "hierarchy-past-end", "function main() {}\nend");
+    workbench.update(cx, |workbench, _| workbench.language_features.register(CALLS.register, vec![json!(9), json!("*")]));
+    run(&workbench, cx, "editor.showCallHierarchy");
+    answer(&receiver, "$prepareCallHierarchy", json!([item(&dir, "main", 1)]), cx);
+    let call = json!({ "startLineNumber": 9, "startColumn": 20, "endLineNumber": 9, "endColumn": 24 });
+    answer(&receiver, "$provideCallHierarchyIncomingCalls", json!([{ "from": item(&dir, "other", 2), "fromRanges": [call] }]), cx);
+    workbench.read_with(cx, |workbench, _| {
+        let preview = workbench.editors.peek_editor(crate::editor::PeekOwner::Hierarchy).unwrap();
+        let decorated: Vec<_> = preview.text_decorations.iter().map(|decoration| (decoration.start, decoration.end)).collect();
+        assert_eq!(decorated, [(Position::new(1, 3), Position::new(1, 3))]);
+    });
+}
+
 /// Types: supertypes asked for the root; the API commands resolve through the prepared session.
 #[gpui::test]
 fn the_type_hierarchy_api_commands_use_the_prepared_session(cx: &mut TestAppContext) {
