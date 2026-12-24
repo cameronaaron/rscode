@@ -594,3 +594,67 @@ fn save_as_waits_for_the_formatter(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// While a Save As waits for the formatter, its draft can be closed, moved or overtaken by another Save As to the same
+/// file. Only the draft whose text was written goes.
+#[gpui::test]
+fn a_waiting_save_as_closes_only_its_own_draft(cx: &mut TestAppContext) {
+    let mut s = untitled("save-as-own-draft", r#"{ "editor.formatOnSave": true }"#, cx);
+    s.workbench.update(s.cx, |workbench, _| workbench.language_features.register("$registerDocumentFormattingSupport", vec![json!(1), json!("*"), json!({ "value": "a.b" }), json!("B")]));
+    fn draft(s: &mut Untitled, text: &str) -> PathBuf {
+        s.new_untitled_file(None);
+        let path = s.read(|workbench| workbench.editors.active().unwrap().document().path.clone());
+        s.set_value(path.to_str().unwrap(), text);
+        path
+    }
+    fn save_as(s: &mut Untitled, draft: &Path, target: &Path) -> futures::channel::oneshot::Receiver<bool> {
+        let mut saved = s.workbench.update(s.cx, |workbench, cx| workbench.save_as_to("untitled".into(), draft.to_path_buf(), target.to_path_buf(), super::SaveOptions::default(), cx));
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv(), Ok(None), "the formatter still runs");
+        saved
+    }
+    fn format(s: &mut Untitled) {
+        for request in s.host.try_iter().filter(|message| message.method == "$provideDocumentFormattingEdits").collect::<Vec<_>>() {
+            let _ = request.reply.unwrap().send(Ok(json!([])));
+        }
+        s.cx.run_until_parked();
+    }
+    fn tabs(s: &mut Untitled) -> Vec<Vec<PathBuf>> {
+        s.read(|workbench| workbench.groups_in_grid_order().into_iter().map(|group| workbench.editors.group_tabs(group).0.iter().map(|tab| tab.document().path.clone()).collect()).collect())
+    }
+    let other = draft(&mut s, "other");
+
+    // Closed, and a new draft has its name and as many edits.
+    let (first, target) = (draft(&mut s, "a=1"), s.dir.join("closed.txt"));
+    let mut saved = save_as(&mut s, &first, &target);
+    s.run("workbench.action.revertAndCloseActiveEditor", vec![]);
+    s.workbench.update(s.cx, |workbench, _| workbench.editors.release_models(Instant::now()));
+    assert_eq!(draft(&mut s, "b=2"), first, "the name is free again");
+    format(&mut s);
+    assert_eq!(saved.try_recv(), Ok(Some(true)));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "a=1");
+    assert!(s.is_dirty(&first));
+    assert_eq!(s.read(|workbench| workbench.editors.model("untitled", &first).unwrap().document().lines.concat()), "b=2");
+
+    // Overtaken: the file gets the second draft's text, so the first stays.
+    let (second, target) = (draft(&mut s, "c=3"), s.dir.join("shared.txt"));
+    let mut overtaken = save_as(&mut s, &first, &target);
+    let mut saved = save_as(&mut s, &second, &target);
+    format(&mut s);
+    assert_eq!((overtaken.try_recv(), saved.try_recv()), (Ok(Some(false)), Ok(Some(true))));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "c=3");
+    assert_eq!(tabs(&mut s), [vec![other.clone(), first.clone(), target.clone()]]);
+    assert!(s.is_dirty(&first));
+
+    // Moved to another group, while the first group is the active one.
+    let (moved, target) = (draft(&mut s, "d=4"), s.dir.join("moved.txt"));
+    let mut saved = save_as(&mut s, &moved, &target);
+    s.run("workbench.action.moveEditorToNextGroup", vec![]);
+    s.run("workbench.action.focusFirstEditorGroup", vec![]);
+    let before = tabs(&mut s);
+    assert_eq!(before[1], [moved.clone()]);
+    format(&mut s);
+    assert_eq!(saved.try_recv(), Ok(Some(true)));
+    assert_eq!(tabs(&mut s), [before[0].clone(), vec![target.clone()]]);
+    assert_eq!(s.read(|workbench| workbench.editors.id), s.read(|workbench| workbench.groups_in_grid_order()[0]), "the focus stays");
+}
