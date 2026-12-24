@@ -1105,26 +1105,26 @@ mod tests {
             workbench.open_file(text.clone(), true, window, cx);
         });
         cx.run_until_parked();
-        // The resource each tab shows, and the active one.
+        // The resource each tab shows, whether as a page that does not display it, and the active one.
         let tabs = |cx: &mut gpui::VisualTestContext| {
             workbench.read_with(cx, |workbench, _| {
                 let resource = |editor: &crate::editor::OpenEditor| match workbench.webview_panels.panels.iter().find(|panel| panel.shows(editor)) {
-                    Some(panel) => (panel.view_type.clone(), PathBuf::from(&panel.media.as_ref().unwrap().resource.path)),
-                    None => (String::new(), editor.document().path.clone()),
+                    Some(panel) => (panel.view_type.clone(), PathBuf::from(&panel.media.as_ref().unwrap().resource.path), false),
+                    None => (String::new(), editor.document().path.clone(), editor.document().open_error.is_some()),
                 };
                 (workbench.editors.editors.iter().map(resource).collect::<Vec<_>>(), workbench.editors.active_index())
             })
         };
-        let preview = |path: &Path| (IMAGE_PREVIEW_EDITOR_ID.to_owned(), path.to_path_buf());
-        let text_tab = |path: &Path| (String::new(), path.to_path_buf());
-        for (target, first) in [(None, preview(&image)), (Some(&image), preview(&image)), (Some(&dir.join("b.png")), preview(&dir.join("b.png"))), (Some(&dir.join("c.bin")), text_tab(&dir.join("c.bin")))] {
+        let preview = |path: &Path| (IMAGE_PREVIEW_EDITOR_ID.to_owned(), path.to_path_buf(), false);
+        let text_tab = |path: &Path, is_page| (String::new(), path.to_path_buf(), is_page);
+        for (target, first) in [(None, preview(&image)), (Some(&image), preview(&image)), (Some(&dir.join("b.png")), preview(&dir.join("b.png"))), (Some(&dir.join("c.bin")), text_tab(&dir.join("c.bin"), true))] {
             workbench.update_in(cx, |workbench, window, cx| {
                 workbench.editors.activate(0);
                 drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
             });
             cx.simulate_new_path_selection(|_| target.cloned());
             cx.run_until_parked();
-            assert_eq!(tabs(cx), (vec![first, text_tab(&text)], Some(0)), "{target:?}");
+            assert_eq!(tabs(cx), (vec![first, text_tab(&text, false)], Some(0)), "{target:?}");
             for path in target.into_iter().chain([&image]) {
                 assert_eq!(std::fs::read(path).unwrap(), bytes, "{}", path.display());
             }
