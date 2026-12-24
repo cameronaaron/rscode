@@ -559,8 +559,9 @@ impl Workbench {
         if scheme == super::webview_panels::WEBVIEW_PANEL_SCHEME {
             return self.save_custom_document_as(&path, cx);
         }
-        // shortcut: Save As of an editor placeholder does nothing, upgrade by copying the file as `doSaveAs` does.
-        if self.editors.model(&scheme, &path).is_some_and(|model| model.document().open_error.is_some()) {
+        // A binary or too large file is copied. Any other placeholder has no file to save.
+        let copied = |error: &OpenError| on_disk(&scheme) && matches!(error, OpenError::Binary(_) | OpenError::TooLarge(_));
+        if self.editors.model(&scheme, &path).is_some_and(|model| model.document().open_error.as_ref().is_some_and(|error| !copied(error))) {
             return saved_already(false);
         }
         let (sender, receiver) = oneshot::channel();
@@ -640,6 +641,9 @@ impl Workbench {
                         }
                         if close_to.is_some() {
                             return workbench.save_model_with(scheme, path, SaveReason::Explicit, SaveOptions { destination: close_to, ..options }, cx);
+                        }
+                        if workbench.editors.model(&scheme, &path).is_some_and(|model| model.document().open_error.is_some()) {
+                            return workbench.copy_file_as(&scheme, &path, target, cx);
                         }
                         saved_already(workbench.do_save_as(&scheme, &path, target, options, cx))
                     });
@@ -727,6 +731,40 @@ impl Workbench {
     fn close_destination_unavailable(&mut self, path: &Path) {
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
         self.notify_error(format!("Cannot safely save '{name}' while closing. The destination is open, read-only, or has changed. Try Save As or choose a different destination."));
+    }
+
+    /// `doSaveAs` of a file without a text model: `fileService.copy`, and the target opens in place of the placeholder.
+    fn copy_file_as(&mut self, scheme: &str, path: &Path, target: PathBuf, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+        let (sender, receiver) = oneshot::channel();
+        let shows = |editor: &OpenEditor| editor.document().is(scheme, path) && editor.document().open_error.is_some();
+        let tab = self.editors.group_ids_mru().into_iter().find_map(|group| Some((group, self.editors.group_tabs(group).0.iter().find(|editor| shows(editor))?.model_id)));
+        let saving = self.track_file_save(&target);
+        let (from, to) = (path.to_path_buf(), target.clone());
+        let copied = cx.background_executor().spawn(async move { files::disk::copy_over(&from, &to) });
+        cx.spawn(async move |workbench, cx| {
+            let copied = copied.await;
+            drop(saving);
+            let saved = copied.is_ok();
+            let _ = workbench.update(cx, |workbench, cx| match copied {
+                Ok(()) => {
+                    let open = workbench.editors.model("file", &target).filter(|model| model.document().open_error.is_none());
+                    match open.map(|model| model.is_dirty()) {
+                        Some(false) => workbench.reload_model("file", &target, cx),
+                        // Unsaved text of the target stays, and its next save finds the file changed. The time does not
+                        // show that: a copy on macOS keeps the source's.
+                        Some(true) => _ = workbench.text_files.stats.insert(("file".into(), target.clone()), (std::time::SystemTime::UNIX_EPOCH, u64::MAX)),
+                        None => {}
+                    }
+                    if let Some((group, tab)) = tab {
+                        workbench.in_window(cx, move |workbench, window, cx| workbench.replace_tab_with_file(group, tab, &target, window, cx));
+                    }
+                }
+                Err(error) => workbench.notify_copy_failed(&target, &error.to_string(), cx),
+            });
+            let _ = sender.send(saved);
+        })
+        .detach();
+        receiver
     }
 
     /// A Save As that copies the file has no model for `show_save_error` to retry.
