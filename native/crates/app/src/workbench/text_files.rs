@@ -528,10 +528,11 @@ impl Workbench {
         self.in_window(cx, move |workbench, window, cx| workbench.close_notification(key, window, cx));
     }
 
-    /// Runs `run` with the workbench's window, for work a caller without one must do there.
+    /// Runs `run` with this workbench's window, for work a caller without one must do there.
     pub(super) fn in_window(&self, cx: &mut Context<Self>, run: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static) {
-        cx.spawn(async move |_, cx| {
-            let window = cx.update(|cx| cx.windows().into_iter().find_map(|window| window.downcast::<Workbench>()));
+        cx.spawn(async move |this, cx| {
+            let shows_this = |window: &gpui::WindowHandle<Workbench>, cx: &gpui::App| window.entity(cx).is_ok_and(|workbench| workbench.downgrade() == this);
+            let window = cx.update(|cx| cx.windows().into_iter().filter_map(|window| window.downcast::<Workbench>()).find(|window| shows_this(window, cx)));
             if let Some(window) = window {
                 let _ = window.update(cx, |workbench, window, cx| run(workbench, window, cx));
             }
