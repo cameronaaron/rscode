@@ -281,7 +281,7 @@ impl Workbench {
 
     /// `_updatePreview`: the focused row's file (`createModelReference`: a file no editor has open becomes a model) in
     /// the preview editor, its ranges decorated and revealed in the center.
-    fn update_hierarchy_preview(&mut self) {
+    pub(super) fn update_hierarchy_preview(&mut self) {
         let Some(widget) = self.hierarchy_peek.widget.as_ref() else { return };
         let (Some(tree), Some(focused)) = (&widget.tree, widget.focused) else { return };
         let (uri, resource, ranges) = tree.preview(focused);
