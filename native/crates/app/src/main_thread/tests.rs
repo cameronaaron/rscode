@@ -335,6 +335,36 @@ fn requests_are_answered_while_an_open_waits_for_its_provider() {
     assert_eq!(next(), answer(3));
 }
 
+/// A provider that refuses the bytes ends the save in the workbench too, and the request fails with the provider's error.
+#[test]
+fn a_save_its_provider_refuses_is_over() {
+    use exthost::main_thread::MainThread;
+    use futures::StreamExt;
+    let (host, _peer) = ExtensionHost::silent(Inbox::default());
+    let mut session = Session::new(host);
+    let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), std::env::temp_dir().join("User"), None)));
+    session.files = Some(exthost::main_thread_files::MainThreadFiles::new(&Default::default(), &[], settings, Inbox::default().waker(), std::sync::Arc::new(|_| {})));
+    let (requests, mut asked) = futures::channel::mpsc::unbounded::<super::HostRequest>();
+    let extensions = WindowExtensions { builtins: Vec::new(), user: UserExtensions::new(std::env::temp_dir(), "1.151.0"), running: Vec::new(), proposed_api: ProposedApi::unbuilt() };
+    let mut main_thread = WorkbenchMainThread::new(requests, WorkbenchOutbox::new(std::sync::mpsc::channel().1, futures::channel::mpsc::unbounded().0), extensions);
+    let workbench = std::thread::spawn(move || {
+        let mut methods = Vec::new();
+        while let Some(request) = futures::executor::block_on(asked.next()) {
+            let answer = if request.method == "providerSaveText" { json!([1]) } else { json!(false) };
+            request.reply.send(Ok(answer)).unwrap();
+            methods.push(request.method);
+        }
+        methods
+    });
+    // No layout has this path, so nothing can be written to it.
+    let uri = json!({ "scheme": config::service::layout::LAYOUT_SETTINGS_SCHEME, "path": "/" });
+    let answer = main_thread.handle(&mut session, "MainThreadDocuments", "$trySaveDocument", &[Arg::Json(uri)]);
+    drop(main_thread);
+    let Some(Err(error)) = answer else { panic!("the save fails") };
+    assert!(error["message"].as_str().unwrap().starts_with("Unable to write file"), "{error}");
+    assert_eq!(workbench.join().unwrap(), ["isDirty", "providerSaveText", "providerSaveFailed"]);
+}
+
 /// The workbench's queue waits for a content provider, which awaits two saves: one was answered before, the other needs
 /// its formatter first. The messages, the formatter's result and the answers pass meanwhile, the queue's own work does not.
 #[test]

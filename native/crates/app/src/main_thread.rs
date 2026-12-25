@@ -402,6 +402,7 @@ impl HostRequests {
             saved_or_missing => return Ok(saved_or_missing),
         };
         if let Err(error) = files::write_file(&mut Providers { session }, &resource(uri), &bytes) {
+            _ = self.ask("workbench", "providerSaveFailed", vec![uri.clone()]);
             return Err(serialized_error(&format!("Unable to write file '{}' ({error})", uri_text(uri))));
         }
         self.ask("workbench", "providerSaved", vec![uri.clone()])

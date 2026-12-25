@@ -325,6 +325,7 @@ fn route(proxy: &str, method: &str) -> Option<(Path, Handler)> {
         ("workbench", "hasModel") => (Blocking, |workbench, request, _, _| Outcome::Ready(uri_parts(&arg(&request, 0)).map(|(scheme, path)| json!(workbench.editors.model(scheme, &path).is_some())))),
         ("workbench", "providerSaveText") => (Blocking, |workbench, request, _, cx| Outcome::Ready(workbench.provider_save_bytes(&arg(&request, 0), cx))),
         ("workbench", "providerSaved") => (Blocking, |workbench, request, _, cx| Outcome::Ready(workbench.provider_saved(&arg(&request, 0), cx))),
+        ("workbench", "providerSaveFailed") => (Blocking, |workbench, request, _, _| Outcome::Ready(workbench.provider_save_failed(&arg(&request, 0)))),
         ("workbench", "debugMemory") => (Forwarded, |workbench, request, _, cx| workbench.debug_memory_request(&request.args, cx)),
         ("workbench", "defaultSettingsContent") => (Forwarded, |workbench, request, _, _| Outcome::Ready(Ok(workbench.default_settings_content(&arg(&request, 0))))),
         ("workbench", "previewWorkspaceEdit") => (Forwarded, |workbench, request, window, cx| workbench.preview_workspace_edit(&arg(&request, 0), window, cx)),

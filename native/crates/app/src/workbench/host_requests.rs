@@ -476,6 +476,13 @@ impl Workbench {
         Ok(json!(model.saved_bytes()))
     }
 
+    /// The provider did not write the bytes: the model stays dirty.
+    pub(crate) fn provider_save_failed(&mut self, uri: &Value) -> HostResult {
+        let (scheme, path) = uri_parts(uri)?;
+        self.text_files.provider_saves.remove(&(scheme.to_string(), path));
+        Ok(Value::Null)
+    }
+
     /// Second half, textFileEditorModel.ts `handleSaveSuccess`: the provider wrote the bytes, so the model is clean unless
     /// it changed meanwhile.
     pub(crate) fn provider_saved(&mut self, uri: &Value, cx: &mut Context<Self>) -> HostResult {
