@@ -226,6 +226,11 @@ fn an_edit_during_a_provider_save_stays_dirty(cx: &mut TestAppContext) {
         workbench.try_open_document(&uri, &json!({}), &json!(b"three"), false, cx).unwrap();
         workbench.provider_saved(&uri, cx).unwrap();
         assert!(!is_dirty(workbench), "the new document has no edit");
+
+        edit("five", workbench, cx);
+        workbench.provider_save_bytes(&uri, cx).unwrap();
+        workbench.provider_save_failed(&uri).unwrap();
+        assert_eq!((is_dirty(workbench), workbench.text_files.provider_saves.len()), (true, 0));
     });
     std::fs::remove_dir_all(dir).unwrap();
 }
