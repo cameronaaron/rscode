@@ -490,6 +490,39 @@ fn a_workspace_edit_of_a_too_large_file_edits_its_text(cx: &mut TestAppContext) 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// modelService.ts `_createModelData` gives a closed file's model its version back when the text is the same:
+/// `_validateTasks` compares an edit with that version, and one that is refused opens nothing.
+#[gpui::test]
+fn a_workspace_edit_of_a_closed_file_is_checked_at_the_version_it_reopens_with(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("edit-closed", "{}", cx);
+    let (file, other) = (dir.join("a.txt"), dir.join("other.txt"));
+    std::fs::write(&file, "one").unwrap();
+    std::fs::write(&other, "one").unwrap();
+    open(&workbench, &file, cx);
+    type_text(&workbench, "two ", cx);
+    run(&workbench, "workbench.action.files.save", Vec::new(), cx);
+    let version = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &file).unwrap().text_model().version_id);
+    assert_ne!(version, 1);
+    run(&workbench, "workbench.action.closeActiveEditor", Vec::new(), cx);
+    let is_open = |path: &Path, cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.model("file", path).is_some());
+    assert!(!is_open(&file, cx));
+
+    let range = json!({ "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 });
+    let edit = |path: &Path, version: Option<u32>| json!({ "resource": { "scheme": "file", "path": path.to_string_lossy() }, "versionId": version, "textEdit": { "range": range, "text": "new " } });
+    let apply = |edits: serde_json::Value, cx: &mut VisualTestContext| {
+        let applied = workbench.update(cx, |workbench, cx| workbench.apply_workspace_text_edits(&edits, &json!([]), files::operations::new_undo_group(), None, cx));
+        cx.run_until_parked();
+        applied
+    };
+    assert!(apply(json!([edit(&other, None), edit(&file, Some(1))]), cx).is_err());
+    assert_eq!((is_open(&other, cx), is_open(&file, cx)), (false, false), "a refused edit opens nothing");
+
+    apply(json!([edit(&file, Some(version))]), cx).unwrap();
+    let text = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &file).unwrap().document().lines.concat());
+    assert_eq!(text, "new two one");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Open Anyway gave one group the file's text, and the other still shows the page: both show the edited text.
 #[gpui::test]
 fn a_workspace_edit_shows_its_text_in_place_of_another_group_s_page(cx: &mut TestAppContext) {

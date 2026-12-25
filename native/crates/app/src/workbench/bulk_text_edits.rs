@@ -48,11 +48,16 @@ impl Workbench {
                 None => resources.push((scheme, path, vec![edit])),
             }
         }
-        // `_validateBeforePrepare`: a model that changed refuses the edit before anything opens. One that opens is at version 1.
-        for (scheme, path, group) in &resources {
-            let version_id = self.editors.model(scheme, path).filter(|model| model.document().open_error.is_none()).map_or(1, |model| model.text_model().version_id);
-            if group.iter().any(|edit| edit["versionId"].as_u64().is_some_and(|expected| expected != u64::from(version_id))) {
-                return Err(serialized_error(&format!("{} has changed in the meantime", uri_string(scheme, path))));
+        let validate = |scheme: &str, path: &Path, version_id: u32| match resources.iter().find(|(known_scheme, known_path, _)| *known_scheme == scheme && known_path == path) {
+            Some((_, _, group)) if group.iter().any(|edit| edit["versionId"].as_u64().is_some_and(|expected| expected != u64::from(version_id))) => {
+                Err(serialized_error(&format!("{} has changed in the meantime", uri_string(scheme, path))))
+            }
+            _ => Ok(()),
+        };
+        // `_validateBeforePrepare`: a loaded model that changed refuses the edit before a file is read.
+        for (scheme, path, _) in &resources {
+            if let Some(model) = self.editors.model(scheme, path).filter(|model| model.document().open_error.is_none()) {
+                validate(scheme, path, model.text_model().version_id)?;
             }
         }
         // An editor placeholder's empty document is not the file's text. The limit of a too large one is the editor's, not
@@ -69,6 +74,11 @@ impl Workbench {
                 Some(Some(_)) => return Err(rejected()),
                 None => read.push((self.resolve_document(scheme, path, provider_files)?, false)),
             }
+        }
+        // `_validateTasks`: a file that was read is checked at the version its model gets, before any of them opens.
+        for (document, placeholder) in &read {
+            let version_id = if *placeholder { 1 } else { self.editors.disposed.version_id(document) };
+            validate(&document.scheme, &document.path, version_id)?;
         }
         let mut changed = !read.is_empty();
         for (document, placeholder) in read {

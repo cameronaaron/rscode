@@ -13,7 +13,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::edit_stack::UndoService;
-use super::{OpenEditor, Position, Replace};
+use super::{OpenEditor, Position, Replace, TextDocument};
 use crate::undo_redo::ResourceEditStackSnapshot;
 
 /// `ModelService.MAX_MEMORY_FOR_CLOSED_FILES_UNDO_STACK`.
@@ -30,6 +30,13 @@ struct DisposedModel {
     digest: [u8; 32],
     time: Instant,
     heap_size: usize,
+}
+
+impl DisposedModel {
+    fn has_text_of(&self, document: &TextDocument) -> bool {
+        let text = document.lines.join(document.eol);
+        text.len() <= MAX_MODEL_SIZE && digest(&text) == self.digest
+    }
 }
 
 #[derive(Default)]
@@ -79,6 +86,12 @@ impl DisposedModels {
         }
     }
 
+    /// The version id `restore` gives a new model of `document`.
+    pub fn version_id(&self, document: &TextDocument) -> u32 {
+        let disposed = self.models.get(&document.uri_string()).filter(|disposed| disposed.has_text_of(document));
+        disposed.map_or(1, |disposed| disposed.version_id)
+    }
+
     /// `_createModelData`: a new model of a disposed one's resource makes its elements valid again and takes back its
     /// version ids when the text is the same, else the stack goes back to before the old model's first edit; either
     /// way the disposed entry goes.
@@ -86,8 +99,7 @@ impl DisposedModels {
         let key = model.document().uri_string();
         let Some(disposed) = self.models.remove(&key) else { return };
         self.heap_size -= disposed.heap_size;
-        let text = model.document().lines.join(model.document().eol);
-        if text.len() > MAX_MODEL_SIZE || digest(&text) != disposed.digest {
+        if !disposed.has_text_of(&model.document()) {
             if let Some(snapshot) = &disposed.initial_undo_redo_snapshot {
                 disposed.undo_redo.borrow_mut().restore_snapshot(snapshot);
             }
