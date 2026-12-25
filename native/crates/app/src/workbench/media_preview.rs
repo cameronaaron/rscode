@@ -275,7 +275,7 @@ impl Workbench {
                 let read = workbench.update(cx, |workbench, _| workbench.host.read_file(media));
                 match read {
                     Ok(read) => match read.await {
-                        Ok(Ok(bytes)) => cx.background_executor().spawn(async move { files::disk::write_over(&copy, &bytes).map_err(|error| error.to_string()) }).await,
+                        Ok(Ok(bytes)) => cx.background_executor().spawn(async move { files::disk::write_over(&copy, &bytes).map(|()| true).map_err(|error| error.to_string()) }).await,
                         Ok(Err(error)) => Err(error.to_string()),
                         Err(_) => Err("Canceled".to_owned()),
                     },
@@ -284,8 +284,10 @@ impl Workbench {
             };
             let saved = copied.is_ok();
             let _ = workbench.update(cx, |workbench, cx| match copied {
-                Ok(()) => {
-                    workbench.file_copied_over(&target, cx);
+                Ok(wrote) => {
+                    if wrote {
+                        workbench.file_copied_over(&target, cx);
+                    }
                     workbench.in_window(cx, move |workbench, window, cx| {
                         // The preview may have closed or moved to another group meanwhile.
                         let Some((group, index)) = workbench.webview_editor_group(&handle) else { return };
@@ -1252,6 +1254,30 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.files.save", Vec::new(), window, cx)));
         cx.run_until_parked();
         assert_eq!(std::fs::read_to_string(dir.join("dirty.txt")).unwrap(), "image");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The file itself as the target writes nothing, so a text editor's unsaved text of it still saves.
+    #[gpui::test]
+    fn save_as_onto_the_file_itself_leaves_its_text_editor(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-itself", &[("a.png", "image")]);
+        let image = dir.join("a.png");
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(image.clone(), true, window, cx);
+            let document = workbench.resolve_document("file", &image, &Value::Null).unwrap();
+            workbench.editors.open_model(document);
+            workbench.update_model("file", &image, "edited", false, cx);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+        });
+        cx.simulate_new_path_selection(|_| Some(image.clone()));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&image).unwrap(), "image");
+        for command in ["imagePreview.reopenAsText", "workbench.action.files.save"] {
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
+            cx.run_until_parked();
+        }
+        assert_eq!(std::fs::read_to_string(&image).unwrap(), "edited", "the save finds the file it last saw");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
