@@ -747,8 +747,10 @@ impl Workbench {
             drop(saving);
             let saved = copied.is_ok();
             let _ = workbench.update(cx, |workbench, cx| match copied {
-                Ok(()) => {
-                    workbench.file_copied_over(&target, cx);
+                Ok(wrote) => {
+                    if wrote {
+                        workbench.file_copied_over(&target, cx);
+                    }
                     if let Some((group, tab)) = tab {
                         workbench.in_window(cx, move |workbench, window, cx| workbench.replace_tab_with_file(group, tab, &target, window, cx));
                     }

@@ -419,6 +419,29 @@ fn save_as_of_a_placeholder_copies_the_file(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Another name of the same file as the target writes nothing, so unsaved text open under that name still saves.
+#[gpui::test]
+fn save_as_of_a_placeholder_onto_the_same_file_leaves_its_text(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("save-as-copy-same", r#"{ "workbench.editorLargeFileConfirmation": 0.001 }"#, cx);
+    let (large, link) = (dir.join("large.txt"), dir.join("link.txt"));
+    std::fs::write(&large, "a".repeat(4096)).unwrap();
+    std::fs::hard_link(&large, &link).unwrap();
+    open(&workbench, &large, cx);
+    let saved = workbench.update(cx, |workbench, cx| {
+        let document = workbench.resolve_document("file", &link, &json!(null)).unwrap();
+        workbench.editors.open_model(document);
+        workbench.update_model("file", &link, "edited", false, cx);
+        workbench.save_as("file".into(), large.clone(), Default::default(), cx)
+    });
+    cx.simulate_new_path_selection(|_| Some(link.clone()));
+    cx.run_until_parked();
+    assert_eq!(super::saved_now(saved), Some(true));
+    assert_eq!(active_text(&workbench, cx), ("edited".to_owned(), true));
+    run(&workbench, "workbench.action.files.save", Vec::new(), cx);
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "edited", "the save finds the file it last saw");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The copy is what the target's open editors show: a missing file's page becomes the page of the new file, and clean
 /// text is read again though the copy has the size and time of the file it replaced.
 #[gpui::test]
