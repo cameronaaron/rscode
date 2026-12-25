@@ -157,15 +157,16 @@ fn validate_move_copy(from: &Path, to: &Path, copy: bool, overwrite: bool) -> Re
 }
 
 /// fileService.ts `doMoveCopy` with `overwrite`, for a file: an existing `target` is replaced, so a link goes and the file
-/// it points to stays. A target that is the source, under this name or another one (a link, another case), stays as it is.
-pub fn copy_over(source: &Path, target: &Path) -> std::io::Result<()> {
+/// it points to stays. A target that is the source, under this name or another one (a link, another case), stays as it is
+/// (`false`).
+pub fn copy_over(source: &Path, target: &Path) -> std::io::Result<bool> {
     check_access(source)?;
     check_access(target)?;
     // A target that does not open is another file, or none.
     if same_file::is_same_file(source, target).unwrap_or(false) {
-        return Ok(());
+        return Ok(false);
     }
-    replace_file(target, |temporary| std::fs::copy(source, temporary).map(drop))
+    replace_file(target, |temporary| std::fs::copy(source, temporary).map(drop)).map(|()| true)
 }
 
 /// diskFileSystemProvider.ts `doWriteFileAtomic`: `write` creates a file next to `target`, which is then renamed over it.
@@ -429,8 +430,9 @@ mod tests {
         let _ = std::fs::remove_file(&link);
         std::fs::hard_link(&source, &link).unwrap();
         // Another file where names are case sensitive: it gets the bytes too.
-        for target in [&source, &link, &dir.join("A.PNG"), &other, &dir.join("new.png")] {
-            copy_over(&source, target).unwrap();
+        for (target, copied) in [(&source, Some(false)), (&link, Some(false)), (&dir.join("A.PNG"), None), (&other, Some(true)), (&dir.join("new.png"), Some(true))] {
+            let wrote = copy_over(&source, target).unwrap();
+            assert_eq!(wrote, copied.unwrap_or(wrote), "{}", target.display());
             assert_eq!((std::fs::read(&source).unwrap(), std::fs::read(target).unwrap()), (b"image".to_vec(), b"image".to_vec()), "{}", target.display());
         }
         assert!(copy_over(&dir.join("missing.png"), &other).is_err());
@@ -446,6 +448,7 @@ mod tests {
         std::fs::write(&target, "image").unwrap();
         assert!(copy_over(&dir.join("folder"), &target).is_err(), "a folder has no bytes to copy");
         assert!(copy_over(&target, &dir.join("folder")).is_err());
+        assert!(write_over(&dir.join("folder"), b"bytes").is_err());
         let half_written = replace_file(&target, |temporary| {
             #[cfg(unix)]
             assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(temporary.parent().unwrap())?.permissions()) & 0o777, 0o700);
@@ -495,7 +498,7 @@ mod tests {
         std::fs::write(&file, "image").unwrap();
         let unc = Path::new(r"\\server\share\a.png");
         crate::unc::restrict_unc_access_on_this_thread(Some(&[]));
-        let errors = [copy_over(&file, unc), copy_over(unc, &file), write_over(unc, b"image")].map(|copied| copied.unwrap_err());
+        let errors = [copy_over(&file, unc).unwrap_err(), copy_over(unc, &file).unwrap_err(), write_over(unc, b"image").unwrap_err()];
         crate::unc::restrict_unc_access_on_this_thread(None);
         for error in errors {
             assert_eq!(error.kind(), ErrorKind::PermissionDenied);
