@@ -156,9 +156,8 @@ fn validate_move_copy(from: &Path, to: &Path, copy: bool, overwrite: bool) -> Re
     Ok(from_stat)
 }
 
-/// fileService.ts `doMoveCopy` with `overwrite`, for a file: an existing `target` is deleted first, so a link is replaced
-/// and the file it points to stays. A target that is the source, under this name or another one (a link, another case),
-/// stays as it is.
+/// fileService.ts `doMoveCopy` with `overwrite`, for a file: an existing `target` is replaced, so a link goes and the file
+/// it points to stays. A target that is the source, under this name or another one (a link, another case), stays as it is.
 pub fn copy_over(source: &Path, target: &Path) -> std::io::Result<()> {
     for path in [source, target] {
         crate::unc::check_unc_access(path).map_err(|error| std::io::Error::new(error.kind(), crate::unc::provider_message(&error)))?;
@@ -167,13 +166,25 @@ pub fn copy_over(source: &Path, target: &Path) -> std::io::Result<()> {
     if same_file::is_same_file(source, target).unwrap_or(false) {
         return Ok(());
     }
-    // The source has to open before the target goes.
-    std::fs::File::open(source)?;
-    match std::fs::remove_file(target) {
-        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-        _ => {}
+    replace_file(target, |temporary| std::fs::copy(source, temporary).map(drop))
+}
+
+/// diskFileSystemProvider.ts `doWriteFileAtomic`: `write` creates a file next to `target`, which is then renamed over it.
+/// Upstream's copy deletes the target first; here a failure leaves the target as it was. The file is made in a folder only
+/// this user can write to, so that in a shared folder nobody can put a link in its place.
+fn replace_file(target: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    // Refused before the bytes are written, not by the rename.
+    if std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(ErrorKind::IsADirectory.into());
     }
-    std::fs::copy(source, target).map(drop)
+    let mut folder = tempfile::Builder::new();
+    folder.prefix(".").suffix(".vsctmp");
+    #[cfg(unix)]
+    folder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let folder = folder.tempdir_in(target.parent().unwrap_or(Path::new("")))?;
+    let temporary = folder.path().join("copy");
+    write(&temporary)?;
+    std::fs::rename(temporary, target)
 }
 
 /// pfs.ts `copy` with `preserveSymlinks`: links are recreated, not followed.
@@ -415,6 +426,28 @@ mod tests {
         }
         assert!(copy_over(&dir.join("missing.png"), &other).is_err());
         assert_eq!(std::fs::read(&other).unwrap(), b"image", "a source that is gone leaves the target");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_that_fails_leaves_the_target_and_no_other_file() {
+        let dir = std::env::temp_dir().join(format!("files-copy-over-fails-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        let target = dir.join("a.png");
+        std::fs::write(&target, "image").unwrap();
+        assert!(copy_over(&dir.join("folder"), &target).is_err(), "a folder has no bytes to copy");
+        assert!(copy_over(&target, &dir.join("folder")).is_err());
+        let half_written = replace_file(&target, |temporary| {
+            #[cfg(unix)]
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(temporary.parent().unwrap())?.permissions()) & 0o777, 0o700);
+            std::fs::write(temporary, "im")?;
+            Err(ErrorKind::StorageFull.into())
+        });
+        assert_eq!(half_written.unwrap_err().kind(), ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&target).unwrap(), b"image");
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["a.png", "folder"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
