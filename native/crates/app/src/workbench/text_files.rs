@@ -1196,6 +1196,9 @@ impl Workbench {
         if !dirty {
             self.reload_model("file", path, cx);
         }
+        // Another group can show the page beside the text model.
+        self.editors.resolve_placeholder_from_open("file", path);
+        self.editors_changed(cx);
     }
 
     /// `resolveFromFile` after a change on disk: a file with the stat the model last saw is not read again

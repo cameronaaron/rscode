@@ -474,6 +474,38 @@ fn save_as_of_a_placeholder_refreshes_the_open_target(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// One group shows the page of a missing file, the other the text it has since. The copy's text shows in both.
+#[gpui::test]
+fn save_as_of_a_placeholder_refreshes_a_page_beside_the_text_model(cx: &mut TestAppContext) {
+    use crate::editor::OpenError;
+    let (dir, workbench, cx) = workbench_in("save-as-copy-two-groups", "{}", cx);
+    let (source, target) = (dir.join("a.bin"), dir.join("missing.txt"));
+    std::fs::write(&source, b"a\0\0\0b").unwrap();
+    workbench.update(cx, |workbench, cx| {
+        let document = workbench.read_file_editor_document("file", &target, false, false);
+        workbench.editors.open(document, false);
+        workbench.editors_changed(cx);
+    });
+    run(&workbench, "workbench.action.splitEditor", Vec::new(), cx);
+    std::fs::write(&target, "older").unwrap();
+    workbench.update(cx, |workbench, cx| workbench.reopen_file_editor("file", &target, false, true, cx));
+    let shown = |cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            let tabs = workbench.editors.all_tabs().filter(|tab| tab.document().path == target);
+            tabs.map(|tab| (tab.document().open_error.clone(), tab.document().lines.concat())).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(shown(cx), [(None, "older".to_owned()), (Some(OpenError::NotFound), String::new())]);
+    open(&workbench, &source, cx);
+    let saved = workbench.update(cx, |workbench, cx| workbench.save_as("file".into(), source.clone(), Default::default(), cx));
+    cx.simulate_new_path_selection(|_| Some(target.clone()));
+    cx.run_until_parked();
+    assert_eq!(super::saved_now(saved), Some(true));
+    let tabs = shown(cx);
+    assert!(tabs.len() > 1 && tabs.iter().all(|tab| *tab == (None, "a\0\0\0b".to_owned())), "{tabs:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A binary file open as a placeholder is not replaced by a Save As: nothing changes until its tab is closed.
 #[gpui::test]
 fn save_as_over_an_open_placeholder_changes_nothing(cx: &mut TestAppContext) {
