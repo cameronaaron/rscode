@@ -423,4 +423,15 @@ mod tests {
         expected.sort_by_key(|(range, _)| range.start);
         assert_eq!(expanded_column_ranges(text, 4, styled.collect()), expected);
     }
+
+    /// A minified line's markers. With the line expanded from its start for each of their ends this takes seconds.
+    #[test]
+    fn a_long_line_is_walked_once_for_all_its_markers() {
+        let text = "f(a);".repeat(20_000);
+        let styles = (0..20_000).map(|index| (index * 5..index * 5 + 1, HighlightStyle::default())).collect();
+        let start = std::time::Instant::now();
+        let ranges = expanded_column_ranges(&text, 4, styles);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+        assert_eq!(ranges.last().map(|(range, _)| range.clone()), Some(99_995..99_996));
+    }
 }
