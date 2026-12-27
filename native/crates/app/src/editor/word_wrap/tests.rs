@@ -639,3 +639,12 @@ fn wrapped_mapping_skips_an_entire_hidden_chunk_after_shaping() {
         }
     }
 }
+
+#[test]
+fn a_view_line_touches_the_columns_it_shows_and_those_at_its_ends() {
+    let segment = |start: usize, end: usize, first: bool, last: bool| Segment { line: 0, start, end, start_injected: 0., end_injected: 0., indent: 0, first, last };
+    let middle = segment(10, 20, false, false);
+    let touched = [0..9, 0..10, 5..15, 10..20, 0..30, 15..15, 20..25, 21..25].map(|columns| middle.touches(&columns));
+    assert_eq!(touched, [false, true, true, true, true, true, true, false]);
+    assert!(segment(0, 5, true, true).touches(&(8..9)), "a line on one view line shows all its columns");
+}

@@ -58,11 +58,23 @@ use crate::editor::{
     Indentation, OpenEditor, PeekOwner, Position, Reveal, Scrollbar, Selection, VERTICAL_SCROLLBAR_WIDTH, VerticalReveal, Viewport, commands,
     expand_tabs, line_overflow, show_more_width,
 };
+use crate::editor::decoration_types::TextDecoration;
 use crate::editor::folding::FoldDecoration;
+use crate::editor::injected_text::LineLayouts;
 use crate::editor::whitespace::whitespace_marks;
 use crate::multi_diff_editor::MULTI_DIFF_EDITOR_SCHEME;
+use crate::syntax::BracketPairColorization;
 use crate::theme::ThemeKind;
 use crate::workbench::editor_options::{COLUMN_SELECTION, CURSOR_STYLE, DOUBLE_CLICK_SELECTS_BLOCK, FAST_SCROLL_SENSITIVITY, FONT_LIGATURES, GUIDES_BRACKET_PAIRS, GUIDES_BRACKET_PAIRS_HORIZONTAL, GUIDES_HIGHLIGHT_ACTIVE_BRACKET_PAIR, GUIDES_HIGHLIGHT_ACTIVE_INDENTATION, GUIDES_INDENTATION, MOUSE_WHEEL_SCROLL_SENSITIVITY, MOUSE_WHEEL_ZOOM, MULTI_CURSOR_MODIFIER, OVERTYPE_CURSOR_STYLE, RENDER_CONTROL_CHARACTERS, RENDER_WHITESPACE, ROUNDED_SELECTION, SCROLL_BEYOND_LAST_LINE};
+
+#[cfg(test)]
+thread_local! {
+    /// The lines whose text styles were collected, for the test that wrapped view lines share them.
+    pub(super) static LINE_TEXT_RUNS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Text styles by byte range.
+type TextRuns = Vec<(Range<usize>, gpui::HighlightStyle)>;
 
 /// The editor font when neither `editor.fontFamily` nor the platform's monospace families name an installed family
 /// (`font_info.rs` `first_installed`), and of the widgets that do not read it yet.
@@ -1987,16 +1999,20 @@ impl Workbench {
         if font_changed || visible_lines == (0..editor.view_line_count()) {
             editor.forget_line_widths();
         }
-        for view_line in visible_lines {
+        let layouts = LineLayouts::new(editor);
+        let widths = visible_lines.map(|view_line| {
+            if editor.wraps() {
+                let segment = editor.segment(view_line);
+                return segment.width(&layouts.line(segment.line)) * viewport.char_width;
+            }
             let model_line = editor.model_line(view_line);
-            let overflow = line_overflow(&editor.document().lines[model_line], self.stop_rendering_line_after);
-            let width = match overflow {
-                _ if editor.wraps() => editor.wrapped_line_width(view_line).unwrap_or_default() * viewport.char_width,
-                None => editor.line_layout(model_line).width() * viewport.char_width,
+            match line_overflow(&editor.document().lines[model_line], self.stop_rendering_line_after) {
+                None => layouts.line(model_line).width() * viewport.char_width,
                 Some((limit, _, label)) => editor.column_x_of(model_line, limit) * viewport.char_width + show_more_width(&label, viewport.char_width),
-            };
-            editor.saw_line_width(width);
-        }
+            }
+        });
+        let widest = widths.fold(0., f32::max);
+        editor.saw_line_width(widest);
         let model_id = editor.model_id;
         let before_scroll = editor.scroll;
         let moved = editor.set_scroll(editor.scroll.top, editor.scroll.left, viewport);
@@ -2463,6 +2479,7 @@ impl Workbench {
         let view_line_count = editor.view_line_count();
         // viewLines.ts linesVisibleRangesForRange: a selected line break is one typicalHalfwidthCharacterWidth wide.
         // With word wrap each view line gets the part of the selection on its segment, in the view line's x.
+        let layouts = LineLayouts::new(editor);
         let selection_range = |index: usize, selection: Selection, view_line: usize| {
             let segment = editor.segment(view_line);
             let text = &editor.document().lines[segment.line];
@@ -2472,7 +2489,7 @@ impl Workbench {
             if start > end || (start == end && !line_break && !segment.first) {
                 return None;
             }
-            let layout = editor.line_layout(segment.line);
+            let layout = layouts.line(segment.line);
             let (left, right) = editor.selection_x(index, &layout, segment.line, start, end);
             let segment_left = segment.indent as f32 - segment.start_x(&layout);
             Some(((segment_left + left) * char_width, (segment_left + right) * char_width + if line_break { char_width } else { 0. }))
@@ -2488,13 +2505,15 @@ impl Workbench {
         let word_highlights: Vec<_> = visible_model_lines.filter(|_| !stacked || focused).map_or_else(Vec::new, |(start, end)| {
             editor.highlights.iter().filter(|(line, _)| (start..=end).contains(line)).collect()
         });
+        // The last line's text styles, for the line's next view line.
+        let mut line_runs: Option<(usize, Rc<TextRuns>)> = None;
         let drawn = range
             .map(|view_line| {
                 let segment = editor.segment(view_line);
                 let index = segment.line;
                 let model_id = editor.model_id;
                 let text = &editor.document().lines[index];
-                let layout = editor.line_layout(index);
+                let layout = layouts.line(index);
                 // The x of the segment's first char in the model line's x, which the line's decorations use.
                 let shift = (segment.start_x(&layout) - segment.indent as f32) * char_width;
                 let collapsed = fold_starts.get(&index).copied().filter(|_| segment.first);
@@ -2574,7 +2593,7 @@ impl Workbench {
                 content = content.children(inner_corners).children(pieces);
                 // view.ts: the rulers are over the selection and the current line, under the text. The ones a wrapped line
                 // clips away are drawn beside its text.
-                let clip = self.wrapped_segment_bounds(segment, scroll_left, char_width);
+                let clip = self.wrapped_segment_bounds(segment, &layout, scroll_left, char_width);
                 let ruler = |index: usize, left: f32, part: &'static str| ruler_line(left, rulers[index].1).debug_selector(move || format!("ruler-{model_id}-{index}-{part}-{view_line}"));
                 let (in_text, beside_text): (Vec<usize>, Vec<usize>) = (0..rulers.len()).partition(|&index| {
                     let x = rulers[index].0 - scroll_left;
@@ -2630,7 +2649,7 @@ impl Workbench {
                 if collapsed == Some(true) {
                     content = content.child(div().absolute().inset_0().left(px(scroll_left)).bg(fold_background));
                 }
-                let (find_whole_lines, find_matches, find_colors) = self.find_line_decorations(editor, index, char_width, scroll_left);
+                let (find_whole_lines, find_matches, find_colors) = self.find_line_decorations(editor, segment, &layout, char_width, scroll_left);
                 content = content.children(find_whole_lines);
                 content = content.children(self.diff_line_decorations(editor, index, char_width, scroll_left));
                 content = content.children(self.merge_line_decorations(editor, index, char_width, scroll_left));
@@ -2648,7 +2667,7 @@ impl Workbench {
                 let selection_highlights = self.find.selection_highlights.as_ref().filter(|_| focused).map_or(&[][..], |(_, ranges)| ranges);
                 let first = selection_highlights.partition_point(|range| range.end.line < index);
                 let on_line = selection_highlights[first..].iter().take_while(|range| range.start.line <= index);
-                for (start, end, _) in on_line.filter_map(|range| selected_columns(Selection { anchor: range.start, head: range.end }, index, text)) {
+                for (start, end, _) in on_line.filter_map(|range| selected_columns(Selection { anchor: range.start, head: range.end }, index, text)).filter(|(start, end, _)| segment.touches(&(*start..*end))) {
                     let (start, end) = layout.range(start, end);
                     let (start, end) = (start * char_width, end * char_width);
                     let mut highlight = div().absolute().top_0().h_full().left(px(start)).w(px(end - start));
@@ -2661,7 +2680,7 @@ impl Workbench {
                     }
                     content = content.child(highlight);
                 }
-                for (_, columns) in word_highlights.iter().copied().filter(|(line, _)| *line == index) {
+                for (_, columns) in word_highlights.iter().copied().filter(|(line, columns)| *line == index && segment.touches(columns)) {
                     let (start, end) = layout.range(columns.start, columns.end);
                     let (start, end) = (start * char_width, end * char_width);
                     let mut highlight = div().absolute().top_0().h_full().left(px(start)).w(px(end - start));
@@ -2723,31 +2742,19 @@ impl Workbench {
                     let marks: Vec<_> = marks.into_iter().map(|mark| (layout.char_x(mark) * char_width, text.chars().nth(mark) == Some('\t'))).collect();
                     content = content.child(whitespace_canvas(marks, char_width, line_height, whitespace_color));
                 }
-                let mut highlights = editor.document().tokens.highlights(&self.theme, &self.languages, &editor.document().lines, index, tab_size, colorization);
-                // bracketMatching.ts theming participant: `editorBracketMatch.foreground` over the bracket pair colors.
-                if let Some(color) = self.theme.color("editorBracketMatch.foreground") {
-                    let expanded = |byte: usize| expand_tabs(&text[..byte], tab_size).len();
-                    let matched = bracket_matches.iter().flat_map(|(pair, _)| pair).filter(|(line, _)| *line == index);
-                    let colored: Vec<_> = matched.map(|(_, bytes)| (expanded(bytes.start)..expanded(bytes.end), gpui::Hsla::from(color))).collect();
-                    highlights = crate::syntax::overlay_colors(highlights, &colored);
-                }
-                let highlights = super::semantic_tokens::overlay_semantic_styles(highlights, &self.semantic_token_styles(editor, index, tab_size));
-                let highlights = gpui::combine_highlights(highlights, self.link_styles(editor, index, tab_size));
-                let highlights = gpui::combine_highlights(highlights, self.linked_editing_styles(editor, index, tab_size));
-                let highlights = text_decorations::overlay_text_decoration_styles(highlights.collect(), &self.text_decoration_styles(editor, &decorations, index, tab_size));
-                let runs = gpui::combine_highlights(highlights, find_colors);
-                let runs = gpui::combine_highlights(runs, self.search_editor_text_styles(editor, index, tab_size));
-                let runs = gpui::combine_highlights(runs, self.code_action_text_styles(editor, index, tab_size));
-                let runs = gpui::combine_highlights(runs, self.marker_text_styles(editor, index, tab_size));
-                let runs = gpui::combine_highlights(runs, self.definition_link_styles(editor, index, tab_size));
+                let runs = match &line_runs {
+                    Some((line, runs)) if *line == index => runs.clone(),
+                    _ => Rc::new(self.line_text_runs(editor, index, colorization, &bracket_matches, &decorations, find_colors)),
+                };
+                line_runs = (!segment.last).then(|| (index, runs.clone()));
                 let mut show_more = None;
                 match line_overflow(text, self.stop_rendering_line_after) {
-                    None => content = content.children(injected_text_view::line_text_pieces(runs.collect(), text, &layout, tab_size, char_width)),
+                    None => content = content.children(injected_text_view::line_text_pieces(Rc::unwrap_or_clone(runs), text, &layout, tab_size, char_width)),
                     Some((limit, byte, label)) => {
                         // viewLineRenderer.ts: the first `stopRenderingLineAfter` chars, then the .mtkoverflow "Show more" span.
                         let rendered = expand_tabs(&text[..byte], tab_size);
                         let len = rendered.len();
-                        let runs: Vec<_> = runs.filter(|(range, _)| range.start < len).map(|(range, style)| (range.start..range.end.min(len), style)).collect();
+                        let runs: Vec<_> = runs.iter().take_while(|(range, _)| range.start < len).map(|(range, style)| (range.start..range.end.min(len), *style)).collect();
                         content = content.child(div().absolute().top_0().left_0().whitespace_nowrap().child(StyledText::new(rendered).with_highlights(runs)));
                         let foreground = self.theme.color("button.foreground").unwrap_or(colors.text);
                         let span = div()
@@ -3112,6 +3119,31 @@ impl Workbench {
             }
         }
         colors
+    }
+
+    /// The text styles of model line `index`, by bytes of its tab-expanded text: the tokens' under the decorations'.
+    fn line_text_runs(&self, editor: &OpenEditor, index: usize, colorization: BracketPairColorization, bracket_matches: &[([BracketRange; 2], bool)], decorations: &[&TextDecoration], find_colors: TextRuns) -> TextRuns {
+        #[cfg(test)]
+        LINE_TEXT_RUNS.set(LINE_TEXT_RUNS.get() + 1);
+        let text = &editor.document().lines[index];
+        let tab_size = editor.document().indentation.tab_size;
+        let mut highlights = editor.document().tokens.highlights(&self.theme, &self.languages, &editor.document().lines, index, tab_size, colorization);
+        // bracketMatching.ts theming participant: `editorBracketMatch.foreground` over the bracket pair colors.
+        if let Some(color) = self.theme.color("editorBracketMatch.foreground") {
+            let expanded = |byte: usize| expand_tabs(&text[..byte], tab_size).len();
+            let matched = bracket_matches.iter().flat_map(|(pair, _)| pair).filter(|(line, _)| *line == index);
+            let colored: Vec<_> = matched.map(|(_, bytes)| (expanded(bytes.start)..expanded(bytes.end), gpui::Hsla::from(color))).collect();
+            highlights = crate::syntax::overlay_colors(highlights, &colored);
+        }
+        let highlights = super::semantic_tokens::overlay_semantic_styles(highlights, &self.semantic_token_styles(editor, index, tab_size));
+        let highlights = gpui::combine_highlights(highlights, self.link_styles(editor, index, tab_size));
+        let highlights = gpui::combine_highlights(highlights, self.linked_editing_styles(editor, index, tab_size));
+        let highlights = text_decorations::overlay_text_decoration_styles(highlights.collect(), &self.text_decoration_styles(editor, decorations, index, tab_size));
+        let runs = gpui::combine_highlights(highlights, find_colors);
+        let runs = gpui::combine_highlights(runs, self.search_editor_text_styles(editor, index, tab_size));
+        let runs = gpui::combine_highlights(runs, self.code_action_text_styles(editor, index, tab_size));
+        let runs = gpui::combine_highlights(runs, self.marker_text_styles(editor, index, tab_size));
+        gpui::combine_highlights(runs, self.definition_link_styles(editor, index, tab_size)).collect()
     }
 
     /// bracketMatching.ts `_recomputeBrackets`: the brackets matched at each empty cursor, none past 100 selections;

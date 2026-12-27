@@ -1,7 +1,6 @@
 //! Word wrap settings for the active editor (editorOptions.ts `EditorLayoutInfoComputer` wrapping info) and
 //! View: Toggle Word Wrap with its context keys (toggleWordWrap.ts).
 
-
 use config::configuration::Overrides;
 use serde_json::{Value, json};
 
@@ -10,8 +9,12 @@ use crate::commands::Outcome;
 use crate::workbench::editor_options::WORD_WRAP_INDICATOR;
 use gpui::{Div, ParentElement, Styled, div, px};
 
+use crate::editor::injected_text::LineLayout;
 use crate::editor::word_wrap::{BREAK_AFTER, BREAK_BEFORE, Segment, WrapOptions, WrappingIndent};
 use crate::editor::{OpenEditor, Viewport};
+
+#[cfg(test)]
+mod tests;
 
 impl Workbench {
     pub(super) fn register_word_wrap_commands(&mut self) {
@@ -57,16 +60,12 @@ impl Workbench {
 
     /// The left and the width of the clip of a wrapped view line, whose last one goes to the right edge; none for a line
     /// that does not wrap.
-    pub(super) fn wrapped_segment_bounds(&self, segment: Segment, scroll_left: f32, char_width: f32) -> Option<(f32, Option<f32>)> {
+    pub(super) fn wrapped_segment_bounds(&self, segment: Segment, layout: &LineLayout, scroll_left: f32, char_width: f32) -> Option<(f32, Option<f32>)> {
         if segment.first && segment.last {
             return None;
         }
         let left = segment.indent as f32 * char_width - scroll_left - 1.;
-        let width = (!segment.last).then(|| {
-            let editor = self.editors.active().expect("a wrapped view line has an editor");
-            let layout = editor.line_layout(segment.line);
-            (segment.end_x(&layout) - segment.start_x(&layout)) * char_width + 1.
-        });
+        let width = (!segment.last).then(|| (segment.end_x(layout) - segment.start_x(layout)) * char_width + 1.);
         Some((left, width))
     }
 

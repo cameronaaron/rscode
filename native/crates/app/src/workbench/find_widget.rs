@@ -20,6 +20,8 @@ use crate::commands::Outcome;
 use crate::editor::find::controller::{AutoFindInSelection, FindController, FindOptions, FocusAction, QueryOptions, SeedFromSelection};
 use crate::editor::find::multicursor::{self, MultiCursorContext, SelectionHighlightOptions, SelectionHighlightQuery};
 use crate::editor::find::state::{MATCHES_LIMIT, NewFindState};
+use crate::editor::injected_text::LineLayout;
+use crate::editor::word_wrap::Segment;
 use crate::editor::{ContentChanged, OpenEditor, Position, Selection, Viewport, expand_tabs, word_operations};
 use crate::history::HistoryNavigator;
 use crate::input_box::InputBox;
@@ -730,8 +732,10 @@ impl Workbench {
 
     /// findDecorations.ts on one line, after Go to Line's range highlight: the find scopes and the range highlight across the line, then the matches,
     /// the current one on top. Returns the whole-line boxes, which decorations.ts draws under every other decoration,
-    /// the match boxes (zIndex 10 and 13, over the zIndex 0 ones) and the text colors of the matches (`findMatchInline`).
-    pub(super) fn find_line_decorations(&self, editor: &OpenEditor, index: usize, char_width: f32, scroll_left: f32) -> (Vec<Div>, Vec<Div>, Vec<(Range<usize>, HighlightStyle)>) {
+    /// the boxes of the matches on view line `segment` (zIndex 10 and 13, over the zIndex 0 ones) and the text colors of all the line's matches
+    /// (`findMatchInline`).
+    pub(super) fn find_line_decorations(&self, editor: &OpenEditor, segment: Segment, layout: &LineLayout, char_width: f32, scroll_left: f32) -> (Vec<Div>, Vec<Div>, Vec<(Range<usize>, HighlightStyle)>) {
+        let index = segment.line;
         let (mut whole_lines, mut boxes, mut text_colors) = (Vec::new(), Vec::new(), Vec::new());
         let high_contrast = self.theme.kind.is_high_contrast();
         // Accepted platform difference: GPUI has no dotted border; high contrast dotted borders are dashed.
@@ -774,24 +778,27 @@ impl Workbench {
 
         let text = &editor.document().lines[index];
         let tab_size = editor.document().indentation.tab_size;
-        let layout = editor.line_layout(index);
         let byte = |column: usize| expand_tabs(&text.chars().take(column).collect::<String>(), tab_size).len();
         let first = matches.partition_point(|range| range.end.line < index);
         let mut current = None;
         for (match_index, range) in matches.iter().enumerate().skip(first).take_while(|(_, range)| range.start.line <= index) {
             let Some((start, end, line_break)) = selected_columns(Selection { anchor: range.start, head: range.end }, index, text) else { continue };
             let is_current = highlighted == Some(match_index);
+            let foreground = if is_current { "editor.findMatchForeground" } else { "editor.findMatchHighlightForeground" };
+            if let Some(color) = self.theme.color(foreground) {
+                text_colors.push((byte(start)..byte(end), HighlightStyle::from(color)));
+            }
+            if !segment.touches(&(start..end)) {
+                continue;
+            }
             // `linesVisibleRangesForRange` includes the line break for `findMatch` only.
             let (left, right) = layout.range(start, end);
             let (left, right) = (left * char_width, right * char_width + if line_break && !is_current { char_width } else { 0. });
             let decoration = div().absolute().top_0().h_full().left(px(left)).w(px(right - left));
-            let (decoration, foreground) = match is_current {
-                true => (bordered(decoration, self.theme.color("editor.findMatchBackground"), self.theme.color("editor.findMatchBorder"), 2.), "editor.findMatchForeground"),
-                false => (bordered(decoration, self.theme.color("editor.findMatchHighlightBackground"), self.theme.color("editor.findMatchHighlightBorder"), 1.), "editor.findMatchHighlightForeground"),
+            let decoration = match is_current {
+                true => bordered(decoration, self.theme.color("editor.findMatchBackground"), self.theme.color("editor.findMatchBorder"), 2.),
+                false => bordered(decoration, self.theme.color("editor.findMatchHighlightBackground"), self.theme.color("editor.findMatchHighlightBorder"), 1.),
             };
-            if let Some(color) = self.theme.color(foreground) {
-                text_colors.push((byte(start)..byte(end), HighlightStyle::from(color)));
-            }
             match is_current {
                 true => current = Some(decoration),
                 false => boxes.push(decoration),

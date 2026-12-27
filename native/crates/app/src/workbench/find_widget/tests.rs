@@ -330,7 +330,7 @@ fn large_match_sets_keep_the_match_foreground_decoration(cx: &mut TestAppContext
     cx.run_until_parked();
     let (count, foregrounds) = workbench.read_with(cx, |workbench, _| {
         let editor = workbench.editors.active().unwrap();
-        let (_, _, colors) = workbench.find_line_decorations(editor, 0, 7., 0.);
+        let (_, _, colors) = workbench.find_line_decorations(editor, editor.segment(0), &editor.line_layout(0), 7., 0.);
         let mut foregrounds: Vec<_> = colors.iter().map(|(_, style)| style.color).collect();
         foregrounds.dedup();
         (colors.len(), foregrounds)

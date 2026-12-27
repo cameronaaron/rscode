@@ -561,6 +561,16 @@ impl Segment {
     pub fn end_x(&self, layout: &LineLayout) -> f32 {
         layout.x(self.end) + self.end_injected
     }
+
+    /// The view line's width in columns, the indent included.
+    pub fn width(&self, layout: &LineLayout) -> f32 {
+        self.end_x(layout) - self.start_x(layout) + self.indent as f32
+    }
+
+    /// Whether the view line shows some of the model line's `columns` or touches them: its clip is wider than its text.
+    pub fn touches(&self, columns: &Range<usize>) -> bool {
+        (self.first && self.last) || (columns.start <= self.end && self.start <= columns.end)
+    }
 }
 
 impl WordWrap {
@@ -986,8 +996,7 @@ impl OpenEditor {
             return None;
         }
         let segment = self.segment(view_line);
-        let layout = self.line_layout(segment.line);
-        Some(segment.end_x(&layout) - segment.start_x(&layout) + segment.indent as f32)
+        Some(segment.width(&self.line_layout(segment.line)))
     }
 }
 

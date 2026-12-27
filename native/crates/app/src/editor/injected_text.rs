@@ -3,6 +3,7 @@
 //! its line right, so every x of a model column goes through `LineLayout`. A cursor head keeps its model position
 //! plus how many injections at its column it sits after (upstream's view position).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -642,6 +643,8 @@ impl OpenEditor {
     }
 
     fn line_layout_with_shaped(&self, line: usize, shaped: Option<Rc<[f32]>>) -> LineLayout {
+        #[cfg(test)]
+        LINE_LAYOUTS.set(LINE_LAYOUTS.get() + 1);
         let document = self.document();
         // A caller holding a line of another, longer model (#482: a copy on Windows) gets an empty line, not an index
         // panic: the panic runs inside the window procedure, where it cannot unwind and aborts the app.
@@ -689,6 +692,36 @@ impl OpenEditor {
             injection.position = tracked(injection.position, start, end, new_end, injection.at_range_start);
         }
         self.injected_text.sort_by_key(|injection| injection.position);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The lines laid out, for the tests of the passes that share a layout.
+    pub(crate) static LINE_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `OpenEditor::line_layout` for a pass over view lines: a line's view lines follow each other and share its layout. A
+/// wrapped minified line fills the window, and laying it out for each view line took a second per frame.
+pub struct LineLayouts<'a> {
+    editor: &'a OpenEditor,
+    last: RefCell<Option<(usize, Rc<LineLayout>)>>,
+}
+
+impl<'a> LineLayouts<'a> {
+    pub fn new(editor: &'a OpenEditor) -> Self {
+        Self { editor, last: RefCell::new(None) }
+    }
+
+    pub fn line(&self, line: usize) -> Rc<LineLayout> {
+        if let Some((last, layout)) = &*self.last.borrow()
+            && *last == line
+        {
+            return layout.clone();
+        }
+        let layout = Rc::new(self.editor.line_layout(line));
+        *self.last.borrow_mut() = Some((line, layout.clone()));
+        layout
     }
 }
 
