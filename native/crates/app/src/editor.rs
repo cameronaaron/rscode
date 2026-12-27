@@ -823,6 +823,7 @@ pub fn drawn_bytes(c: char, columns: usize) -> usize {
 pub struct ExpandedCursor<'a> {
     rest: std::str::Chars<'a>,
     tab_size: usize,
+    column: usize,
     utf16: usize,
     visible: usize,
     byte: usize,
@@ -830,16 +831,26 @@ pub struct ExpandedCursor<'a> {
 
 impl<'a> ExpandedCursor<'a> {
     pub fn new(line: &'a str, tab_size: usize) -> Self {
-        ExpandedCursor { rest: line.chars(), tab_size, utf16: 0, visible: 0, byte: 0 }
+        ExpandedCursor { rest: line.chars(), tab_size, column: 0, utf16: 0, visible: 0, byte: 0 }
     }
 
     /// Moves to UTF-16 column `utf16`, at or after the last one, and returns its byte offset in `expand_tabs`. As in
     /// `char_column`, a column inside a surrogate pair lands after the pair and one past the end on the end.
-    pub fn advance_to(&mut self, utf16: usize) -> usize {
-        while self.utf16 < utf16
+    pub fn advance_to_utf16(&mut self, utf16: usize) -> usize {
+        self.advance_while(|cursor| cursor.utf16 < utf16)
+    }
+
+    /// `advance_to_utf16` for a char column.
+    pub fn advance_to_column(&mut self, column: usize) -> usize {
+        self.advance_while(|cursor| cursor.column < column)
+    }
+
+    fn advance_while(&mut self, before: impl Fn(&Self) -> bool) -> usize {
+        while before(self)
             && let Some(c) = self.rest.next()
         {
             let columns = char_columns(c, self.visible, self.tab_size);
+            self.column += 1;
             self.utf16 += c.len_utf16();
             self.visible += columns;
             self.byte += drawn_bytes(c, columns);

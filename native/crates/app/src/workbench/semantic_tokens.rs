@@ -774,9 +774,9 @@ fn highlight(style: &TokenStyle) -> HighlightStyle {
 fn expanded_token_ranges<'a>(text: &str, tab_size: usize, tokens: impl Iterator<Item = &'a SemanticToken>) -> impl Iterator<Item = (Range<usize>, &'a SemanticToken)> {
     let mut cursor = ExpandedCursor::new(text, tab_size);
     tokens.filter_map(move |token| {
-        let start = cursor.advance_to(token.start as usize);
+        let start = cursor.advance_to_utf16(token.start as usize);
         // From a copy: a char typed between two tokens makes the first one reach into the second (`accept_insert_text`).
-        let end = cursor.clone().advance_to(token.end as usize);
+        let end = cursor.clone().advance_to_utf16(token.end as usize);
         (start < end).then_some((start..end, token))
     })
 }

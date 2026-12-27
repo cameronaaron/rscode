@@ -12,7 +12,7 @@ use super::hover::{HoverContent, HoverOptions};
 use super::host_requests::uri_parts;
 use crate::editor::injected_text::LineLayout;
 use crate::editor::marker_decorations::{MAX_MARKER_DECORATIONS, MarkerDecoration};
-use crate::editor::{OpenEditor, expand_tabs};
+use crate::editor::{ExpandedCursor, OpenEditor};
 use crate::markers::{DEPRECATED, ERROR, HINT, INFO, MarkerService, MarkerStatistics, ReadOptions, UNNECESSARY, WARNING};
 use crate::workbench::editor_options::{SHOW_DEPRECATED, SHOW_UNUSED};
 
@@ -177,7 +177,6 @@ impl Workbench {
     /// with `editor.showDeprecated`.
     pub(super) fn marker_text_styles(&self, editor: &OpenEditor, line: usize, tab_size: usize) -> Vec<(Range<usize>, HighlightStyle)> {
         let text = &editor.document().lines[line];
-        let byte = |column: usize| expand_tabs(&text.chars().take(column).collect::<String>(), tab_size).len();
         let fade = match self.editor_option(editor, &SHOW_UNUSED) {
             true => self.theme.color("editorUnnecessaryCode.opacity").map(|opacity| 1. - opacity.a),
             false => None,
@@ -193,11 +192,10 @@ impl Workbench {
             let from = if line == decoration.start.line { decoration.start.column } else { 0 };
             let to = if line == decoration.end.line { decoration.end.column } else { text.chars().count() };
             if from < to {
-                styles.push((byte(from)..byte(to), style));
+                styles.push((from..to, style));
             }
         }
-        styles.sort_by_key(|(range, _)| range.start);
-        styles
+        expanded_column_ranges(text, tab_size, styles)
     }
 
     /// The marker decorations' `overviewRuler` line ranges in `OverviewRulerLane.Right` by z-index: infos, warnings, errors.
@@ -331,6 +329,18 @@ fn hint_decoration(left: f32, width: f32, foreground: Option<Rgba>, border: Opti
     decoration.into_any_element()
 }
 
+/// The styles of char column ranges as byte ranges of the tab-expanded line, by start: the line is walked once for all.
+fn expanded_column_ranges(text: &str, tab_size: usize, mut styles: Vec<(Range<usize>, HighlightStyle)>) -> Vec<(Range<usize>, HighlightStyle)> {
+    styles.sort_by_key(|(range, _)| range.start);
+    let mut cursor = ExpandedCursor::new(text, tab_size);
+    for (range, _) in &mut styles {
+        let start = cursor.advance_to_column(range.start);
+        // From a copy: an unused function's range holds those of its parameters.
+        *range = start..cursor.clone().advance_to_column(range.end);
+    }
+    styles
+}
+
 /// `getMarkersTooltip`.
 fn markers_tooltip(stats: MarkerStatistics) -> String {
     let mut titles = Vec::new();
@@ -363,6 +373,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::editor::expand_tabs;
     use crate::workbench::goto_symbol::tests::open;
 
     fn uri(name: &str) -> Value {
@@ -397,5 +408,19 @@ mod tests {
             workbench.marker_resources_of("tsc")
         });
         assert_eq!(resources, ["b.ts", "a.ts"].map(|name| PathBuf::from(crate::uri::json_fs_path(&uri(name)))));
+    }
+
+    /// Nested, equal and unsorted ranges: each end is the length of the text before it, expanded on its own, and equal
+    /// starts keep their order.
+    #[test]
+    fn column_ranges_are_offsets_in_the_expanded_line() {
+        let text = "\ta😀\t中\u{202e}b\u{1}\tc";
+        let expanded = |column: usize| expand_tabs(&text.chars().take(column).collect::<String>(), 4).len();
+        let end = text.chars().count() + 1;
+        let columns: Vec<_> = (0..end).rev().flat_map(|from| (from + 1..=end).map(move |to| from..to)).collect();
+        let styled = columns.iter().enumerate().map(|(index, range)| (range.clone(), HighlightStyle { fade_out: Some(index as f32), ..Default::default() }));
+        let mut expected: Vec<_> = styled.clone().map(|(range, style)| (expanded(range.start)..expanded(range.end), style)).collect();
+        expected.sort_by_key(|(range, _)| range.start);
+        assert_eq!(expanded_column_ranges(text, 4, styled.collect()), expected);
     }
 }
