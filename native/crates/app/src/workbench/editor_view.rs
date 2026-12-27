@@ -2694,7 +2694,7 @@ impl Workbench {
                     }
                     content = content.child(bracket);
                 }
-                content = content.children(self.unicode_highlight_boxes(editor, index, unicode.as_ref(), char_width));
+                content = content.children(self.unicode_highlight_boxes(editor, index, unicode.as_ref(), char_width, &layout));
                 content = content.children(self.keybinding_mark_boxes(editor, index, |column| layout.x(column) * char_width));
                 content = content.children(self.marker_line_decorations(editor, index, char_width, &layout));
                 content = content.children(find_matches);

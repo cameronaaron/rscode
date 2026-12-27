@@ -13,6 +13,7 @@ use super::Workbench;
 use super::content_hover::{code_point_to_hex, format_code_point_markdown};
 use super::editor_status::{StatusPick, label_item};
 use crate::editor::OpenEditor;
+use crate::editor::injected_text::LineLayout;
 use crate::editor::unicode_highlighter::{CodePointHighlighter, HighlightReason, UnicodeHighlighterOptions, UnicodeHighlights, compute_unicode_highlights, is_invisible_character};
 use crate::quick_input::{Entry, Kind, QuickInput};
 use crate::workbench::editor_options::UNICODE_HIGHLIGHT_ALLOWED_CHARACTERS;
@@ -111,15 +112,18 @@ impl Workbench {
     }
 
     /// unicodeHighlighter.css `.unicode-highlight` on the marks of model line `line`; `hideInCommentTokens` and
-    /// `hideInStringTokens` drop a mark in a comment or a string unless `includeComments` or `includeStrings`.
-    pub(super) fn unicode_highlight_boxes(&self, editor: &OpenEditor, line: usize, unicode: Option<&(UnicodeHighlighterOptions, Rc<UnicodeHighlights>)>, char_width: f32) -> Vec<Div> {
+    /// `hideInStringTokens` drop a mark in a comment or a string unless `includeComments` or `includeStrings`. `layout` is the line's.
+    pub(super) fn unicode_highlight_boxes(&self, editor: &OpenEditor, line: usize, unicode: Option<&(UnicodeHighlighterOptions, Rc<UnicodeHighlights>)>, char_width: f32, layout: &LineLayout) -> Vec<Div> {
         let Some((options, highlights)) = unicode else { return Vec::new() };
         let document = &editor.document();
         let text = &document.lines[line];
         let first = highlights.ranges.partition_point(|(start, _)| start.line < line);
+        // The marks are in text order: one walk finds the offsets of them all.
+        let mut offsets = text.char_indices().map(|(offset, _)| offset).enumerate().peekable();
         let mut boxes = Vec::new();
         for (start, end) in highlights.ranges[first..].iter().take_while(|(start, _)| start.line == line) {
-            let offset = text.char_indices().nth(start.column).map_or(text.len(), |(offset, _)| offset);
+            while offsets.next_if(|(column, _)| *column < start.column).is_some() {}
+            let offset = offsets.peek().map_or(text.len(), |(_, offset)| *offset);
             let hidden = match document.tokens.token_type_at(&document.lines, line, offset) {
                 StandardTokenType::Comment => !options.include_comments,
                 StandardTokenType::String => !options.include_strings,
@@ -128,7 +132,7 @@ impl Workbench {
             if hidden {
                 continue;
             }
-            let (left, right) = editor.line_layout(line).range(start.column, end.column);
+            let (left, right) = layout.range(start.column, end.column);
             let (left, right) = (left * char_width, right * char_width);
             let mut mark = div().absolute().top_0().h_full().left(px(left)).w(px(right - left)).border_1().border_color(self.color("editorUnicodeHighlight.border"));
             if let Some(background) = self.theme.color("editorUnicodeHighlight.background") {

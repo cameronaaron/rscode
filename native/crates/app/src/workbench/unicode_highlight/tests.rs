@@ -47,6 +47,34 @@ fn the_banner_action_takes_the_focus_out_of_the_editor_with_the_banner(cx: &mut 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A minified line with a mark in each of its strings. With the line laid out for each mark this takes seconds.
+#[gpui::test]
+fn a_long_line_is_laid_out_once_for_all_its_marks(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-unicode-long-line-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("long.ts");
+    std::fs::write(&file, ("a".repeat(198) + "x\u{430}").repeat(900)).unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), None)));
+    let (workbench, cx) = cx.add_window_view(|window, cx| {
+        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.open_file(file.clone(), true, window, cx);
+        workbench.editors.active_mut().unwrap().document_mut().language_id = "typescript".into();
+        workbench
+    });
+    workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        let unicode = workbench.unicode_highlights(editor);
+        let layout = editor.line_layout(0);
+        let start = std::time::Instant::now();
+        assert_eq!(workbench.unicode_highlight_boxes(editor, 0, unicode.as_ref(), 8., &layout).len(), 900);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn non_basic_ascii_defaults_on_only_in_an_untrusted_workspace(cx: &mut TestAppContext) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
