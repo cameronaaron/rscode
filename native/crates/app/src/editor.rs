@@ -812,6 +812,42 @@ pub fn push_drawn_char(out: &mut String, c: char, visible: usize, tab_size: usiz
     }
 }
 
+/// The bytes `expand_tabs` draws char `c` in, `columns` being its `char_columns`: a tab and a bidi format character
+/// become spaces, a control character one space, any other char stays.
+pub fn drawn_bytes(c: char, columns: usize) -> usize {
+    if c == '\t' || is_bidi_format_character(c) { columns } else { c.len_utf8() }
+}
+
+/// A place in a line that only moves forward, so asking for ascending columns walks the line once.
+#[derive(Clone)]
+pub struct ExpandedCursor<'a> {
+    rest: std::str::Chars<'a>,
+    tab_size: usize,
+    utf16: usize,
+    visible: usize,
+    byte: usize,
+}
+
+impl<'a> ExpandedCursor<'a> {
+    pub fn new(line: &'a str, tab_size: usize) -> Self {
+        ExpandedCursor { rest: line.chars(), tab_size, utf16: 0, visible: 0, byte: 0 }
+    }
+
+    /// Moves to UTF-16 column `utf16`, at or after the last one, and returns its byte offset in `expand_tabs`. As in
+    /// `char_column`, a column inside a surrogate pair lands after the pair and one past the end on the end.
+    pub fn advance_to(&mut self, utf16: usize) -> usize {
+        while self.utf16 < utf16
+            && let Some(c) = self.rest.next()
+        {
+            let columns = char_columns(c, self.visible, self.tab_size);
+            self.utf16 += c.len_utf16();
+            self.visible += columns;
+            self.byte += drawn_bytes(c, columns);
+        }
+        self.byte
+    }
+}
+
 /// The text model (textModel.ts) with what lives on it rather than on an editor: its version, its undo stack,
 /// its indent guides, its marker decorations. Every editor of the resource shares it.
 pub struct TextModel {

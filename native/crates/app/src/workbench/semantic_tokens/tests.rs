@@ -272,3 +272,46 @@ fn a_language_change_drops_the_tokens_and_asks_again(cx: &mut TestAppContext) {
     let request = sent.iter().find(|(method, _)| *method == "$provideDocumentSemanticTokens").expect("the provider is asked at once");
     assert_eq!(request.1[2], json!(0));
 }
+
+fn token(start: u32, end: u32) -> SemanticToken {
+    SemanticToken { line: 0, start, end, style: TokenStyle::default() }
+}
+
+fn ranges(text: &str, tab_size: usize, tokens: &[SemanticToken]) -> Vec<Range<usize>> {
+    expanded_token_ranges(text, tab_size, tokens.iter()).map(|(range, _)| range).collect()
+}
+
+/// The byte ranges are those of the text before each column, expanded on its own, for every pair of columns: inside
+/// tabs, control, bidi, full-width and surrogate pair characters, and past the end of the line.
+#[test]
+fn token_ranges_are_offsets_in_the_expanded_line() {
+    use crate::editor::{char_column, expand_tabs};
+    for text in ["", "let x = 1;", "\ta\tbc\t", "a\u{1}\tb\u{7f}", "é中\t文", "a😀\t😀b", "\u{202e}a\t\u{200f}\tb"] {
+        let expanded = |utf16: u32| expand_tabs(&text.chars().take(char_column(text, utf16 as usize)).collect::<String>(), 4).len();
+        let past_end = text.encode_utf16().count() as u32 + 2;
+        for (start, end) in (0..=past_end).flat_map(|start| (start..=past_end).map(move |end| (start, end))) {
+            let tokens = [token(0, start), token(start, end), token(end, past_end)];
+            let expected: Vec<_> = tokens.iter().map(|token| expanded(token.start)..expanded(token.end)).filter(|range| range.start < range.end).collect();
+            assert_eq!(ranges(text, 4, &tokens), expected, "{text:?} {start}..{end}");
+        }
+    }
+}
+
+/// `accept_insert_text`: a word character typed between two adjacent tokens grows the first into the second.
+#[test]
+fn a_token_that_reaches_into_the_next_one_keeps_both_ranges() {
+    assert_eq!(ranges("\tabcd", 4, &[token(1, 4), token(3, 5)]), [4..7, 6..8]);
+}
+
+/// A minified line: walking it again for each token froze the window on every draw (one of 670,000 chars for minutes).
+#[test]
+fn a_long_line_is_walked_once_for_all_its_tokens() {
+    let count = 10_000;
+    let text = "ab=c;".repeat(count);
+    let tokens: Vec<_> = (0..count as u32).map(|index| token(index * 5, index * 5 + 2)).collect();
+    let started = std::time::Instant::now();
+    let ranges = ranges(&text, 4, &tokens);
+    let elapsed = started.elapsed();
+    assert_eq!((ranges.len(), ranges.last()), (count, Some(&(text.len() - 5..text.len() - 3))));
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+}

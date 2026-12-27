@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::Workbench;
 use crate::commands::Outcome;
-use crate::editor::{ContentChange, OpenEditor, SharedModel, TextModel, char_column, expand_tabs};
+use crate::editor::{ContentChange, ExpandedCursor, OpenEditor, SharedModel, TextModel};
 use crate::language_feature_debounce::FeatureDebounce;
 use crate::language_features::{Candidate, LanguageFeatures};
 use crate::semantic_tokens::{
@@ -214,15 +214,7 @@ impl Workbench {
         let tokens = &model.semantic_tokens.tokens;
         let first = tokens.partition_point(|token| token.line < index);
         let text = &model.document.lines[index];
-        let expanded = |utf16: u32| expand_tabs(&text.chars().take(char_column(text, utf16 as usize)).collect::<String>(), tab_size).len();
-        let mut styles = Vec::new();
-        for token in tokens[first..].iter().take_while(|token| token.line == index) {
-            let (start, end) = (expanded(token.start), expanded(token.end));
-            if start < end {
-                styles.push((start..end, highlight(&token.style)));
-            }
-        }
-        styles
+        expanded_token_ranges(text, tab_size, tokens[first..].iter().take_while(|token| token.line == index)).map(|(range, token)| (range, highlight(&token.style))).collect()
     }
 
     /// inspectEditorTokens.ts `_computeSemanticTokens`: the first document provider's full tokens, else the first
@@ -775,6 +767,18 @@ fn highlight(style: &TokenStyle) -> HighlightStyle {
         strikethrough: style.strikethrough.map(|on| StrikethroughStyle { thickness: line_thickness(on), color: None }),
         ..HighlightStyle::default()
     }
+}
+
+/// The bytes the tokens of one line cover in its tab-expanded text, without the empty ranges. The view asks on every
+/// draw and a minified line has a token every few chars, so the line is walked once for all of them.
+fn expanded_token_ranges<'a>(text: &str, tab_size: usize, tokens: impl Iterator<Item = &'a SemanticToken>) -> impl Iterator<Item = (Range<usize>, &'a SemanticToken)> {
+    let mut cursor = ExpandedCursor::new(text, tab_size);
+    tokens.filter_map(move |token| {
+        let start = cursor.advance_to(token.start as usize);
+        // From a copy: a char typed between two tokens makes the first one reach into the second (`accept_insert_text`).
+        let end = cursor.clone().advance_to(token.end as usize);
+        (start < end).then_some((start..end, token))
+    })
 }
 
 /// The semantic styles over the TextMate ones (`SparseTokensStore.addSparseTokens`): each property a semantic token

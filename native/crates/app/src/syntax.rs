@@ -1005,8 +1005,7 @@ fn expanded_offsets(text: &str, tab_size: usize) -> Vec<usize> {
             offsets[index + byte] = expanded;
         }
         let width = crate::editor::char_columns(c, visible, tab_size);
-        // `expand_tabs` draws a tab and a bidi format character as spaces.
-        expanded += if c == '\t' || crate::editor::is_bidi_format_character(c) { width } else { c.len_utf8() };
+        expanded += crate::editor::drawn_bytes(c, width);
         visible += width;
     }
     offsets[text.len()] = expanded;
