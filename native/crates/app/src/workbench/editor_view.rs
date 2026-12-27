@@ -2728,7 +2728,10 @@ impl Workbench {
                 if let Some(color) = self.theme.color("editorBracketMatch.foreground") {
                     let expanded = |byte: usize| expand_tabs(&text[..byte], tab_size).len();
                     let matched = bracket_matches.iter().flat_map(|(pair, _)| pair).filter(|(line, _)| *line == index);
-                    let colored: Vec<_> = matched.map(|(_, bytes)| (expanded(bytes.start)..expanded(bytes.end), gpui::Hsla::from(color))).collect();
+                    let mut colored: Vec<_> = matched.map(|(_, bytes)| (expanded(bytes.start)..expanded(bytes.end), gpui::Hsla::from(color))).collect();
+                    // Each cursor adds its pair, the inner or an equal one after the outer.
+                    colored.sort_by_key(|(range, _)| range.start);
+                    colored.dedup();
                     highlights = crate::syntax::overlay_colors(highlights, &colored);
                 }
                 let highlights = super::semantic_tokens::overlay_semantic_styles(highlights, &self.semantic_token_styles(editor, index, tab_size));

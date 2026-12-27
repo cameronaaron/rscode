@@ -909,12 +909,16 @@ fn bracket_colors(theme: &Theme) -> Vec<Hsla> {
     (1..=6).filter_map(|n| theme.color(&format!("editorBracketHighlight.foreground{n}"))).filter(|color| color.a > 0.).map(Into::into).collect()
 }
 
-/// The bracket colors over the token styles: a bracket keeps its token's font style.
-pub(crate) fn overlay_colors(highlights: Vec<(Range<usize>, HighlightStyle)>, colors: &[(Range<usize>, Hsla)]) -> Vec<(Range<usize>, HighlightStyle)> {
-    let mut result = Vec::new();
+/// The bracket colors over the token styles: a bracket keeps its token's font style. Both are in text order without
+/// overlaps, so one walk over each is enough.
+pub(crate) fn overlay_colors(highlights: Vec<(Range<usize>, HighlightStyle)>, mut colors: &[(Range<usize>, Hsla)]) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut result = Vec::with_capacity(highlights.len() + 2 * colors.len());
     for (range, style) in highlights {
         let mut start = range.start;
-        for (bracket, color) in colors.iter().filter(|(bracket, _)| bracket.start < range.end && bracket.end > range.start) {
+        while let Some(((bracket, _), rest)) = colors.split_first() && bracket.end <= range.start {
+            colors = rest;
+        }
+        for (bracket, color) in colors.iter().take_while(|(bracket, _)| bracket.start < range.end) {
             let (bracket_start, bracket_end) = (bracket.start.max(range.start), bracket.end.min(range.end));
             if start < bracket_start {
                 result.push((start..bracket_start, style));
@@ -1218,6 +1222,31 @@ mod tests {
         let transparent: serde_json::Map<String, serde_json::Value> = (1..=6).map(|n| (format!("editorBracketHighlight.foreground{n}"), serde_json::json!("#00000000"))).collect();
         uncolored.set_customizations(&serde_json::Value::Object(transparent), &serde_json::Value::Null);
         assert_eq!(fresh.span_starts(&uncolored, &languages, &lines, 0, shared), off_starts);
+    }
+
+    #[test]
+    fn bracket_colors_cut_the_token_styles_in_text_order() {
+        let style = |weight: f32| HighlightStyle { font_weight: Some(gpui::FontWeight(weight)), ..Default::default() };
+        let color = |hue: f32| gpui::hsla(hue, 1., 0.5, 1.);
+        let colored = |weight: f32, hue: f32| HighlightStyle { color: Some(color(hue)), ..style(weight) };
+        // A gap between tokens, a bracket over a token border and one past the last token.
+        let highlights = vec![(0..4, style(100.)), (4..6, style(200.)), (8..12, style(300.))];
+        let brackets = [(1..2, color(0.1)), (3..5, color(0.2)), (6..7, color(0.3)), (11..12, color(0.4)), (14..15, color(0.5))];
+        assert_eq!(
+            overlay_colors(highlights.clone(), &brackets),
+            [(0..1, style(100.)), (1..2, colored(100., 0.1)), (2..3, style(100.)), (3..4, colored(100., 0.2)), (4..5, colored(200., 0.2)), (5..6, style(200.)), (8..11, style(300.)), (11..12, colored(300., 0.4))]
+        );
+        assert_eq!(overlay_colors(highlights.clone(), &[]), highlights);
+    }
+
+    /// The brackets of a minified line. With all of them searched for each token this takes tens of seconds.
+    #[test]
+    fn a_long_line_is_walked_once_for_all_its_brackets() {
+        let highlights: Vec<_> = (0..200_000).map(|i| (i..i + 1, HighlightStyle::default())).collect();
+        let brackets: Vec<_> = (0..200_000).step_by(2).map(|i| (i..i + 1, gpui::red())).collect();
+        let start = std::time::Instant::now();
+        assert_eq!(overlay_colors(highlights, &brackets).len(), 200_000);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
     }
 
     #[test]
