@@ -175,6 +175,34 @@ fn minimap_sampling(editor: &OpenEditor, viewport: Viewport, pixel_ratio: f64, o
     MinimapSampling::compute(editor.view_line_count(), contained_minimap_line_count(&input).minimap_line_count as usize, old)
 }
 
+/// `convertModelPositionToViewPosition` for the decorations: the 1-based view line and the column of a model line and
+/// column, a hidden position at the end of its fold line. The last line's length is kept: a minified file's line holds
+/// thousands of highlights, and counting its chars for both ends of each froze the window.
+fn view_positions(editor: &OpenEditor) -> impl Fn(usize, usize) -> (usize, usize) + '_ {
+    let last_len = Cell::new((usize::MAX, 0));
+    let line_len = move |line: usize| {
+        if last_len.get().0 != line {
+            last_len.set((line, editor.document().lines[line].chars().count()));
+        }
+        last_len.get().1
+    };
+    move |line, column| {
+        let (line, column) = if editor.folding.is_hidden(line) {
+            let fold_line = editor.model_line(editor.view_line(line));
+            (fold_line, line_len(fold_line))
+        } else {
+            (line, column)
+        };
+        if editor.wraps() {
+            let (view_line, column) = editor.view_column(Position::new(line, column));
+            return (view_line + 1, column);
+        }
+        // `view_line` takes the last line for one past the end, as a stale marker's.
+        let view_line = editor.view_line(line);
+        (view_line + 1, column.min(line_len(editor.model_line(view_line))))
+    }
+}
+
 /// viewModelLines.ts `projectedModelLineLineCounts`: the view lines of each model line, none for a hidden one.
 #[derive(Clone)]
 struct ViewLineCounts {
@@ -499,17 +527,7 @@ impl Workbench {
     /// `minimap.selectionOccurrenceHighlight`, the collapsed folds' whole lines in `editor.foldBackground` and the find
     /// matches in `minimap.findMatchHighlight`.
     fn minimap_decorations(&self, editor: &OpenEditor, info: &MinimapLayoutInfo, layout: &MinimapLayout, sampling: Option<&MinimapSampling>, cx: &mut Context<Self>) -> Vec<crate::editor::minimap::Fill> {
-        // convertModelPositionToViewPosition: a hidden position shows at the end of its fold line.
-        let view = |line: usize, column: usize| {
-            if editor.folding.is_hidden(line) {
-                let view_line = editor.view_line(line);
-                let fold_line = editor.segment(view_line).line;
-                let (view_line, column) = editor.view_column(Position::new(fold_line, editor.document().lines[fold_line].chars().count()));
-                return (view_line + 1, column);
-            }
-            let (view_line, column) = editor.view_column(Position::new(line, column));
-            (view_line + 1, column)
-        };
+        let view = view_positions(editor);
         let cursor_selections = if editor.cursor_changed { editor.selections.as_slice() } else { &[] };
         let mut selections: Vec<MinimapRange> = cursor_selections.iter().map(|selection| MinimapRange { start: view(selection.start().line, selection.start().column), end: view(selection.end().line, selection.end().column) }).collect();
         selections.sort_by_key(|range| range.start);
@@ -913,5 +931,33 @@ mod tests {
         expected.on_lines_deleted(6, 6);
         expected.on_lines_inserted(8, 8);
         assert_eq!(followed.lines, expected.lines);
+    }
+
+    #[test]
+    fn decoration_positions_follow_folds_and_wraps() {
+        use crate::editor::folding::{FoldRange, FoldingRegions};
+        use crate::editor::word_wrap::{BREAK_AFTER, BREAK_BEFORE, WrapOptions, WrappingIndent};
+        let mut editor = test_editor("aaaa bbbb cccc\nhead\nhidden\nlast", "\n");
+        editor.folding.update_post(FoldingRegions::new(vec![FoldRange { collapsed: true, ..FoldRange::new(2, 3) }]));
+        let positions = [(0, 3), (0, 12), (0, 99), (1, 2), (2, 1), (3, 4)];
+        let view = |editor: &OpenEditor| positions.map(|(line, column)| view_positions(editor)(line, column));
+        assert_eq!(view(&editor), [(1, 3), (1, 12), (1, 14), (2, 2), (2, 4), (3, 4)]);
+        assert_eq!(view_positions(&editor)(99, 1), (3, 1), "a line past the end is the last one");
+        let options = WrapOptions { column: 10, viewport_wrapping: false, tab_size: 4, indent: WrappingIndent::None, keep_all: false, wrap_on_escaped_line_feeds: false, columns_for_full_width_char: 2., two_cell_full_width: false, break_before: BREAK_BEFORE.into(), break_after: BREAK_AFTER.into() };
+        let lines = editor.document().lines.clone();
+        editor.word_wrap.configure(Some(options), &lines, &[]);
+        assert_eq!(view(&editor), [(1, 3), (2, 2), (2, 4), (3, 2), (3, 4), (4, 4)]);
+    }
+
+    /// A word highlighted all over a minified line. With the line counted for each position this takes tens of seconds.
+    #[test]
+    fn a_long_line_is_counted_once_for_all_its_decorations() {
+        let editor = test_editor(&"f(a);".repeat(200_000), "\n");
+        let view = view_positions(&editor);
+        let start = Instant::now();
+        for column in (0..1_000_000).step_by(5) {
+            assert_eq!(view(0, column), (1, column));
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
     }
 }

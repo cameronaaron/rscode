@@ -785,17 +785,22 @@ pub fn decoration_fills<'a>(info: &MinimapLayoutInfo, layout: &MinimapLayout, se
             fills.push(Fill { x: MINIMAP_GUTTER_WIDTH, y: layout.y_for_line_number(line_number, line_height), width: canvas_width, height: line_height, color: half(*color) });
         }
     }
-    let on_line = |fills: &mut Vec<Fill>, range: &MinimapRange, color: Rgba, line_number: usize| {
+    // The last line's text is kept: the highlights of a line follow each other.
+    let mut last_text = None;
+    let mut on_line = |fills: &mut Vec<Fill>, range: &MinimapRange, color: Rgba, line_number: usize| {
         let y = layout.y_for_line_number(line_number, line_height);
         if y + line_height < 0. || y > info.canvas_inner_height {
             return;
         }
-        let text = line(line_number);
+        if last_text.as_ref().is_none_or(|(number, _)| *number != line_number) {
+            last_text = Some((line_number, line(line_number)));
+        }
+        let text = &last_text.as_ref().expect("set above").1;
         let start_column = if range.start.0 == line_number { range.start.1 } else { 0 };
         let end_column = if range.end.0 == line_number { range.end.1 } else { text.chars().count() };
         let char_width = (BASE_CHAR_WIDTH * info.scale) as f64;
-        let x1 = x_offset_for_column(&text, start_column, tab_size, char_width, canvas_width);
-        let x2 = x_offset_for_column(&text, end_column, tab_size, char_width, canvas_width);
+        let x1 = x_offset_for_column(text, start_column, tab_size, char_width, canvas_width);
+        let x2 = x_offset_for_column(text, end_column, tab_size, char_width, canvas_width);
         fills.push(Fill { x: x1, y, width: x2 - x1, height: line_height, color });
     };
     let colored = selections.iter().filter_map(|range| selection_color.map(|color| (range, color))).chain(decorations.iter().filter(|(_, color)| color.a > 0.).map(|(range, color)| (range, *color)));
@@ -1034,5 +1039,22 @@ mod tests {
         assert!(from_cut.image.data == whole.data);
         assert!(render_lines(&info, &layout, &renderer, &colors, 4, Some(&rendered), |_| (std::borrow::Cow::Borrowed(cut), runs.clone())).is_none());
         assert_eq!(&from_cut.lines[0].0, &rendered.lines[0].0, "the same text and runs are kept");
+    }
+
+    #[test]
+    fn the_decorations_of_one_line_read_its_text_once() {
+        let info = info(0., 60., true, false, 1, 2., (60., 40.));
+        let layout = MinimapLayout { scroll_top: 0., scroll_height: 0., slider_needed: false, computed_slider_ratio: 1., slider_top: 0., slider_height: 0., top_padding_line_count: 0, start_line_number: 1, end_line_number: 2 };
+        let color = Rgba { r: 1., g: 0., b: 0., a: 1. };
+        let mark = |line: usize, start: usize| (MinimapRange { start: (line, start), end: (line, start + 1) }, color);
+        let reads = std::cell::RefCell::new(Vec::new());
+        let fills = decoration_fills(&info, &layout, None, &[], &[mark(1, 0), mark(1, 1), mark(1, 3), mark(2, 1)], 4, |number| {
+            reads.borrow_mut().push(number);
+            std::borrow::Cow::Borrowed(["a\tb中c", "xyz"][number - 1])
+        });
+        assert_eq!(*reads.borrow(), [1, 2]);
+        // The two line highlights, then each mark: a tab is 4 columns wide, a full-width character 2.
+        let marks: Vec<_> = fills[2..].iter().map(|fill| (fill.x - MINIMAP_GUTTER_WIDTH, fill.y, fill.width)).collect();
+        assert_eq!(marks, [(0., 0., 1.), (1., 0., 4.), (6., 0., 2.), (1., 2., 1.)]);
     }
 }
