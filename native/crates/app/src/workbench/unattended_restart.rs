@@ -312,6 +312,8 @@ struct UnattendedRestart {
     /// `hasArgumentsLostOnRelaunch` and `isLaunchedFromCli` of this process, which do not change.
     launch_blockers: Vec<&'static str>,
     user_data: PathBuf,
+    /// Whether the machine runs on battery, and its thermal state; the tests bring their own.
+    power_state: fn() -> (bool, &'static str),
 }
 
 struct GlobalUnattendedRestart(Entity<UnattendedRestart>);
@@ -355,7 +357,7 @@ impl Workbench {
             let launch_blockers = launch_blockers(&args, &raw, std::env::var("VSCODE_CLI").is_ok_and(|cli| cli == "1"));
             let user_data = app.user_data.clone();
             let scheduler = Scheduler::new(failed_update_version(&user_data, product_commit()));
-            UnattendedRestart { scheduler, evaluation: Task::ready(()), keep_awake: None, launch_blockers, user_data }
+            UnattendedRestart { scheduler, evaluation: Task::ready(()), keep_awake: None, launch_blockers, user_data, power_state: || (crate::power::on_battery_power(), crate::power::thermal_state()) }
         });
         cx.set_global(GlobalUnattendedRestart(entity));
     }
@@ -439,7 +441,8 @@ impl UnattendedRestart {
             State::Ready { update, .. } => Some(update.version.clone()),
             _ => None,
         };
-        let checks = Checks { readiness: readiness(blockers), idle_state: crate::power::system_idle_state(60), on_battery: crate::power::on_battery_power(), thermal_state: crate::power::thermal_state() };
+        let (on_battery, thermal_state) = (self.power_state)();
+        let checks = Checks { readiness: readiness(blockers), idle_state: crate::power::system_idle_state(60), on_battery, thermal_state };
         let step = self.scheduler.evaluate(Instant::now(), update.as_deref(), enabled, checks);
         self.follow(step, cx);
     }
@@ -525,7 +528,7 @@ mod tests {
     }
 
     /// The host feeds the lock to the scheduler and runs its first evaluation, which keeps the machine awake while
-    /// every window could be restored and no native dialog shows; the unlock lets it sleep again.
+    /// every window could be restored, no native dialog shows and the power state allows it; the unlock lets it sleep again.
     #[gpui::test]
     #[cfg(target_os = "macos")]
     fn a_locked_screen_keeps_the_machine_awake_until_it_is_unlocked(cx: &mut gpui::TestAppContext) {
@@ -542,11 +545,26 @@ mod tests {
         });
         let host = cx.update(|_, cx| cx.global::<GlobalUnattendedRestart>().0.clone());
         let keeps_awake = |cx: &mut gpui::VisualTestContext| host.read_with(cx, |host, _| host.keep_awake.is_some());
-        host.update(cx, |host, cx| host.power_event("$onDidLockScreen", &[], cx));
+        host.update(cx, |host, cx| {
+            host.power_state = || (false, "nominal");
+            host.power_event("$onDidLockScreen", &[], cx);
+        });
         cx.run_until_parked();
         assert!(keeps_awake(cx));
         host.update(cx, |host, cx| host.power_event("$onDidUnlockScreen", &[], cx));
         assert!(!keeps_awake(cx));
+
+        let constrained: [fn() -> (bool, &'static str); 2] = [|| (true, "nominal"), || (false, "serious")];
+        for power_state in constrained {
+            host.update(cx, |host, cx| {
+                host.power_state = power_state;
+                host.power_event("$onDidLockScreen", &[], cx);
+            });
+            cx.run_until_parked();
+            assert!(!keeps_awake(cx));
+            host.update(cx, |host, cx| host.power_event("$onDidUnlockScreen", &[], cx));
+        }
+        host.update(cx, |host, _| host.power_state = || (false, "nominal"));
 
         // unattendedRestartScheduler.ts `app.dialogOpen`: a file panel showing blocks until it is answered.
         let picked = cx.update(|_, cx| crate::file_dialog::show_save_dialog(crate::file_dialog::FileDialog::default(), cx));
