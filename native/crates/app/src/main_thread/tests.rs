@@ -244,10 +244,12 @@ fn a_waiting_save_holds_back_no_other_request() {
 /// that needs a provider waits for the first one.
 #[test]
 fn requests_are_answered_while_an_open_waits_for_its_provider() {
+    // Its activation on a scheme with a built-in provider holds no request of the scheme back.
+    let watches_files = exthost::scan::ScannedExtension { id: "pub.watches-files".into(), location: std::env::temp_dir(), description: std::sync::Arc::new(json!({ "activationEvents": ["onFileSystem:file"] })) };
     let (host, mut peer) = ExtensionHost::silent(Inbox::default());
     let mut session = Session::new(host);
     let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), std::env::temp_dir().join("User"), None)));
-    session.files = Some(exthost::main_thread_files::MainThreadFiles::new(&Default::default(), &[], settings, Inbox::default().waker(), std::sync::Arc::new(|_| {})));
+    session.files = Some(exthost::main_thread_files::MainThreadFiles::new(&Default::default(), &[watches_files], settings, Inbox::default().waker(), std::sync::Arc::new(|_| {})));
     let (answers, replies) = std::sync::mpsc::channel();
     session.forward(crate::main_thread_commands::path, move |request| drop(answers.send((request.req, Ok(json!(request.method))))), replies);
     let (to_session, messages) = std::sync::mpsc::channel();
@@ -311,6 +313,7 @@ fn requests_are_answered_while_an_open_waits_for_its_provider() {
     ask("hasModel", json!(false));
     send(request(4, "MainThreadDocuments", "$tryOpenDocument", uri("file", "/config.json")));
     ask("$tryOpenDocument", json!("opened"));
+    assert_eq!(next().0, "$activateByEvent");
     assert_eq!(next().0, "$acceptDocumentsAndEditorsDelta", "the host knows the document before the open answers");
     assert_eq!(next(), answer(4));
     send(request(5, "MainThreadDocuments", "$trySaveDocument", uri("file", "/config.json")));

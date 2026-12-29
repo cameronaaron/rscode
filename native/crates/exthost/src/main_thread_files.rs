@@ -174,14 +174,26 @@ fn files(session: &mut Session) -> &mut MainThreadFiles {
     session.files.as_mut().expect("main_thread_files::serve runs only with files")
 }
 
+/// The capabilities of the providers that are there without an extension.
+fn built_in_capabilities(scheme: &str) -> Option<u32> {
+    match scheme {
+        "file" | files::user_data::SCHEME => Some(files::disk::CAPABILITIES),
+        "vscode" => Some(settings_file_system::CAPABILITIES),
+        LAYOUT_SETTINGS_SCHEME => Some(LAYOUT_CAPABILITIES),
+        DEBUG_MEMORY_SCHEME => Some(files::PATH_CASE_SENSITIVE | files::FILE_OPEN_READ_WRITE_CLOSE),
+        _ => None,
+    }
+}
+
 /// Whether an extension serves the scheme's files: a read of one waits for the host.
 pub fn host_serves(session: &Session, scheme: &str) -> bool {
     scheme == DEBUG_MEMORY_SCHEME || session.files.as_ref().is_some_and(|main_thread| main_thread.providers.contains_key(scheme))
 }
 
-/// Whether `capabilities` of the scheme can wait for an extension that is to serve it.
+/// Whether `capabilities` of the scheme can wait for an extension that is to serve it. An extension can activate on a
+/// scheme that is served here too, but nothing waits for it.
 pub fn host_activates(session: &Session, scheme: &str) -> bool {
-    !host_serves(session, scheme) && session.files.as_ref().is_some_and(|main_thread| main_thread.activation_schemes.contains(scheme))
+    built_in_capabilities(scheme).is_none() && !host_serves(session, scheme) && session.files.as_ref().is_some_and(|main_thread| main_thread.activation_schemes.contains(scheme))
 }
 
 fn call(session: &mut Session, method: &str, args: &[Arg]) -> Result<Reply, FileError> {
@@ -417,13 +429,7 @@ impl FileSystem for Providers<'_> {
     /// `FileService.activateProvider`: asks the host to activate `onFileSystem:<scheme>` extensions once, and waits
     /// for them only while the scheme has no provider yet.
     fn capabilities(&mut self, scheme: &str) -> Option<u32> {
-        let registered = |main_thread: &MainThreadFiles| match scheme {
-            "file" | files::user_data::SCHEME => Some(files::disk::CAPABILITIES),
-            "vscode" => Some(settings_file_system::CAPABILITIES),
-            LAYOUT_SETTINGS_SCHEME => Some(LAYOUT_CAPABILITIES),
-            DEBUG_MEMORY_SCHEME => Some(files::PATH_CASE_SENSITIVE | files::FILE_OPEN_READ_WRITE_CLOSE),
-            _ => main_thread.providers.get(scheme).map(|provider| provider.capabilities),
-        };
+        let registered = |main_thread: &MainThreadFiles| built_in_capabilities(scheme).or_else(|| main_thread.providers.get(scheme).map(|provider| provider.capabilities));
         let main_thread = files(self.session);
         if main_thread.activation_schemes.contains(scheme) && main_thread.activated_schemes.insert(scheme.to_owned()) {
             let event = json!(format!("onFileSystem:{scheme}"));
@@ -683,6 +689,20 @@ mod tests {
     use config::registry::Registry;
 
     use super::*;
+
+    /// `FileService.activateProvider`: a scheme whose provider is there activates its extensions too, but only one
+    /// without a provider waits for them.
+    #[test]
+    fn only_a_scheme_without_a_provider_waits_for_an_activation() {
+        let schemes = ["file", files::user_data::SCHEME, "vscode", LAYOUT_SETTINGS_SCHEME, DEBUG_MEMORY_SCHEME, "memfs"];
+        let events: Vec<_> = schemes.iter().map(|scheme| format!("onFileSystem:{scheme}")).collect();
+        let extension = ScannedExtension { id: "pub.files".into(), location: PathBuf::from("/nonexistent"), description: Arc::new(json!({ "activationEvents": events })) };
+        let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), PathBuf::from("/nonexistent/User"), None)));
+        let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+        let mut session = Session::new(host);
+        session.files = Some(MainThreadFiles::new(&FileChanges::default(), &[extension], settings, crate::Inbox::default().waker(), Arc::new(|_| {})));
+        assert_eq!(schemes.map(|scheme| host_activates(&session, scheme)), [false, false, false, false, false, true]);
+    }
 
     /// fileUserDataProvider.test.ts 'file added change event': a disk change under a watched user data resource
     /// reaches the extensions as a `vscode-userdata` change.
