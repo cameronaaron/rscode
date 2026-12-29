@@ -132,6 +132,31 @@ fn a_peek_of_a_placeholder_shows_the_text_a_custom_text_editor_opened(cx: &mut T
     assert_eq!(workbench.read_with(cx, |workbench, _| shown(workbench)), (id, true, "a\0\0\0bfoo".to_owned(), vec![range]));
 }
 
+/// The same once Open Anyway gave the placeholder's own group the text.
+#[gpui::test]
+fn a_peek_of_a_placeholder_shows_the_text_open_anyway_read(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, dir) = open(cx, "peek-open-anyway", "foo\nbar");
+    let file = dir.join("data.bin");
+    std::fs::write(&file, b"a\0\0\0b\nfoo").unwrap();
+    let uri = crate::editor::uri_value("file", &file);
+    workbench.update_in(cx, |workbench, window, cx| workbench.try_show_text_document(&uri, &json!({ "position": -2 }), window, cx).unwrap());
+    run(&workbench, cx, "workbench.action.focusFirstEditorGroup");
+    run(&workbench, cx, "editor.action.revealDefinition");
+    let reference = json!({ "uri": exthost::scan::file_uri(&file), "range": { "startLineNumber": 2, "startColumn": 1, "endLineNumber": 2, "endColumn": 4 } });
+    answer(&receiver, "$provideDefinition", json!([link(&dir, 1, 1, 4), reference]), cx);
+    workbench.update(cx, |workbench, cx| workbench.reveal_peek_reference(1, cx));
+    let shown = |workbench: &Workbench| {
+        let preview = workbench.editors.peek_editor(crate::editor::PeekOwner::References).expect("the peek stays open");
+        let decorated: Vec<_> = preview.text_decorations.iter().map(|decoration| (decoration.start, decoration.end)).collect();
+        (preview.document().lines.concat(), decorated)
+    };
+    assert_eq!(workbench.read_with(cx, |workbench, _| shown(workbench).0), "", "the preview has the placeholder's model");
+
+    run(&workbench, cx, "workbench.action.focusSecondEditorGroup");
+    workbench.update(cx, |workbench, cx| workbench.reopen_file_editor("file", &file, false, true, cx));
+    assert_eq!(workbench.read_with(cx, |workbench, _| shown(workbench)), ("a\0\0\0bfoo".to_owned(), vec![(Position::new(1, 0), Position::new(1, 3))]));
+}
+
 /// mainThreadDocumentsAndEditors.ts `_updateState`: the preview is a text editor of the host without a view column
 /// (`_findEditorPosition`), the active one while it has the text focus, addressable by its id, and gone with the peek.
 #[gpui::test]

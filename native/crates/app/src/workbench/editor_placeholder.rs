@@ -120,6 +120,7 @@ impl Workbench {
         let Some(index) = self.editors.editors.iter().position(|editor| editor.document().is_on_disk(scheme, path)) else { return };
         let document = self.read_file_editor_document(scheme, path, unlimited, as_text);
         self.editors.reload(index, document);
+        self.show_text_in_peeks(scheme, path);
         self.editors_changed(cx);
         cx.notify();
     }
