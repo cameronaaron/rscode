@@ -1579,13 +1579,22 @@ impl EditorGroup {
         }
     }
 
-    /// The model of `scheme`/`path`, in an editor of any group or not; the active group's editor first.
+    /// The model of `scheme`/`path`, in an editor of any group or not; the active group's editor first. An editor
+    /// placeholder has no model upstream, so one answers only when no editor has the file's text.
     pub fn model(&self, scheme: &str, path: &Path) -> Option<&OpenEditor> {
-        self.all_editors().find(|editor| editor.document().is(scheme, path))
+        let mut placeholder = None;
+        for editor in self.all_editors().filter(|editor| editor.document().is(scheme, path)) {
+            if editor.document().open_error.is_none() {
+                return Some(editor);
+            }
+            placeholder = placeholder.or(Some(editor));
+        }
+        placeholder
     }
 
     pub fn model_mut(&mut self, scheme: &str, path: &Path) -> Option<&mut OpenEditor> {
-        self.all_editors_mut().find(|editor| editor.document().is(scheme, path))
+        let placeholder = self.model(scheme, path)?.document().open_error.is_some();
+        self.all_editors_mut().find(|editor| editor.document().is(scheme, path) && editor.document().open_error.is_some() == placeholder)
     }
 
     /// The tabs of every group, the active group's first; `editors` holds the active group's alone.

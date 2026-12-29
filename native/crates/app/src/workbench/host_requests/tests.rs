@@ -799,6 +799,41 @@ fn open_document_keeps_unsaved_text_beside_a_binary_placeholder(cx: &mut TestApp
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The same with the placeholder's group active: the request is about the text in the other group, not about the
+/// placeholder's empty model.
+#[gpui::test]
+fn open_document_finds_the_text_behind_an_active_placeholder(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("binary-active-placeholder", cx);
+    let file = dir.join("data.txt");
+    std::fs::write(&file, b"a\0\0\0b").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        let document = workbench.read_file_editor_document("file", &file, false, false);
+        workbench.editors.open(document, false);
+        workbench.editors_changed(cx);
+        drop(workbench.execute_command("workbench.action.splitEditor", Vec::new(), window, cx));
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.reopen_file_editor("file", &file, false, true, cx);
+        workbench.editors.active_mut().unwrap().execute_edits(vec![(Position::new(0, 0), Position::new(0, 0), "unsaved ".into(), false)], None, EditReason::ApplyEdits);
+        drop(workbench.execute_command("workbench.action.focusFirstEditorGroup", Vec::new(), window, cx));
+    });
+    cx.run_until_parked();
+    let ask = |options: Value, cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadDocuments", "$tryOpenDocument", &[file_uri(&file), options, Value::Null], window, cx));
+
+    assert_eq!(ask(json!({}), cx), Ok(file_uri(&file)));
+    let error = ask(json!({ "encoding": "iso88591" }), cx).unwrap_err().to_string();
+    assert!(error.contains("Cannot re-open a dirty text document with different encoding"), "{error}");
+    workbench.read_with(cx, |workbench, _| {
+        let placeholder = workbench.editors.active().unwrap();
+        assert!(placeholder.document().open_error.is_some());
+        assert_eq!((placeholder.document().lines.concat(), placeholder.text_model().host_reference), (String::new(), None));
+        let text = workbench.editors.all_editors().find(|editor| editor.document().open_error.is_none()).unwrap();
+        assert!(text.is_dirty() && text.text_model().host_reference.is_some());
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn open_document_keeps_an_edit_made_to_a_binary_placeholder(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("binary-edited", cx);
