@@ -87,6 +87,8 @@ pub(super) struct TextFiles {
     pub(super) stats: HashMap<(String, PathBuf), Stat>,
     pending_files: Vec<Weak<PathBuf>>,
     closing_drafts: Vec<Weak<CloseOrigin>>,
+    /// The untitled models that were reverted, once for each time.
+    reverted_drafts: Vec<Weak<RefCell<TextModel>>>,
     /// textFileEditorModel.ts `preferredLanguageId`: models whose language was picked, which `files.associations`
     /// leaves alone.
     pub preferred_languages: HashSet<(String, PathBuf)>,
@@ -110,9 +112,12 @@ pub(super) struct TextFiles {
     shown_model: Option<u32>,
 }
 
-fn same_draft(before: &Option<Weak<RefCell<TextModel>>>, now: &Option<Weak<RefCell<TextModel>>>) -> bool {
+/// An untitled model, and how often it was reverted: upstream a revert disposes it, here another group can still show it.
+type Draft = (Weak<RefCell<TextModel>>, usize);
+
+fn same_draft(before: &Option<Draft>, now: &Option<Draft>) -> bool {
     match (before, now) {
-        (Some(before), Some(now)) => Weak::ptr_eq(before, now),
+        (Some((before, reverts)), Some((now, reverts_now))) => Weak::ptr_eq(before, now) && reverts == reverts_now,
         (before, now) => before.is_none() && now.is_none(),
     }
 }
@@ -585,9 +590,11 @@ impl Workbench {
     }
 
     /// The model of an untitled editor. Its name is free once it is saved, so a dialog that is still open for it could
-    /// find a new draft there.
-    fn draft(&self, scheme: &str, path: &Path) -> Option<Weak<RefCell<TextModel>>> {
-        self.editors.model(scheme, path).filter(|_| scheme == "untitled").map(|editor| Rc::downgrade(&editor.model))
+    /// find a new draft there, or the emptied one in another group.
+    fn draft(&self, scheme: &str, path: &Path) -> Option<Draft> {
+        let model = Rc::downgrade(&self.editors.model(scheme, path).filter(|_| scheme == "untitled")?.model);
+        let reverts = self.text_files.reverted_drafts.iter().filter(|reverted| Weak::ptr_eq(reverted, &model)).count();
+        Some((model, reverts))
     }
 
     /// `saveAs(source, target)`: a read-only target asks to save anyway, an untitled model's associated file that
@@ -924,6 +931,8 @@ impl Workbench {
         let dirty = model.is_dirty();
         model.text_model_mut().associated_file = false;
         model.text_model_mut().host_reference = None;
+        self.text_files.reverted_drafts.retain(|reverted| reverted.strong_count() > 0);
+        self.text_files.reverted_drafts.push(Rc::downgrade(&model.model));
         if dirty {
             let model = self.editors.model("untitled", path).expect("found above");
             self.host.send_dirty_state(&self.editors, model, false);
