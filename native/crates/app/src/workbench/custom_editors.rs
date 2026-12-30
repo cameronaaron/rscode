@@ -605,6 +605,7 @@ impl Workbench {
             _ => own_tab && !editor.is_dirty(),
         };
         let replaced_at = self.editors.active_index().filter(|&index| diff.is_some() || replaced(&self.editors.editors[index]));
+        let front = self.tabs_in_front(group, replaced_at.unwrap_or_default());
         if let Some(index) = replaced_at {
             self.editors.close(index);
             // The replacement opens in this group, so closing its only editor does not close it (`closeEmptyGroups`).
@@ -614,16 +615,16 @@ impl Workbench {
                 self.editors_changed(cx);
             }
         }
-        let outcome = match diff {
+        let outcome = self.open_in_locked_group(group, |workbench| match diff {
             Some((original, label)) => {
                 let (scheme, path) = uri_parts(resource).expect("a diff side's resource");
-                self.show_diff_editor(original, Side { scheme: scheme.to_owned(), path }, label, None, &options, window, cx);
+                workbench.show_diff_editor(original, Side { scheme: scheme.to_owned(), path }, label, None, &options, window, cx);
                 Outcome::done()
             }
-            None => self.open_with_resolver(resource, Some(editor_id), options, window, cx),
-        };
+            None => workbench.open_with_resolver(resource, Some(editor_id), options, window, cx),
+        });
         if let Some(index) = replaced_at {
-            self.take_replaced_place(group, index, cx);
+            self.take_replaced_place(group, index, &front, cx);
         }
         outcome
     }
@@ -656,13 +657,14 @@ impl Workbench {
             return;
         }
         let focused = window.focused(cx);
+        let front = self.tabs_in_front(group, index);
         self.activate_group(group);
         self.editors.close(index);
         // The file opens in this group, so closing its only editor does not close it (`closeEmptyGroups`).
         self.editors.closed_last_editor = false;
         self.editors_changed(cx);
-        self.open_file_in_active_group("file", target.to_path_buf(), true, window, cx);
-        self.take_replaced_place(group, index, cx);
+        self.open_in_locked_group(group, |workbench| workbench.open_file_in_active_group("file", target.to_path_buf(), true, window, cx));
+        self.take_replaced_place(group, index, &front, cx);
         let Some(shown) = shown_tab.and_then(|shown| self.editors.group_tabs(group).0.iter().position(|editor| editor.model_id == shown)) else { return };
         if self.editors.id == group {
             self.editors.activate(shown);
@@ -676,11 +678,27 @@ impl Workbench {
         self.editors_changed(cx);
     }
 
-    /// The editor a reopen opened in the active group takes the place of the one it closed there, pinned.
-    fn take_replaced_place(&mut self, group: u32, index: usize, cx: &mut Context<Self>) {
+    fn tabs_in_front(&self, group: u32, index: usize) -> Vec<u32> {
+        self.editors.group_tabs(group).0.iter().take(index).map(|editor| editor.model_id).collect()
+    }
+
+    /// `replaceEditors` opens the replacement in the replaced editor's own group, also when that one is locked.
+    fn open_in_locked_group<T>(&mut self, group: u32, open: impl FnOnce(&mut Self) -> T) -> T {
+        let locked = self.editors.locked.remove(&group);
+        let opened = open(self);
+        if locked && (self.editors.id == group || self.editors.group(group).is_some()) {
+            self.editors.locked.insert(group);
+        }
+        opened
+    }
+
+    /// The editor a reopen opened in the active group takes the place of the one it closed there, pinned. One that was
+    /// open already, `front` of the closed one, leaves its own place.
+    fn take_replaced_place(&mut self, group: u32, index: usize, front: &[u32], cx: &mut Context<Self>) {
         if self.editors.id == group
             && let Some(opened) = self.editors.active_index()
         {
+            let index = index - usize::from(front.contains(&self.editors.editors[opened].model_id));
             self.editors.move_editor(opened, index);
             self.editors.pin(index.min(self.editors.editors.len() - 1));
             self.editors_changed(cx);
@@ -1044,15 +1062,17 @@ impl Workbench {
         if previous_tab.is_some() || group != active_group {
             open.options["preserveFocus"] = json!(true);
         }
+        let front = self.tabs_in_front(group, index);
         self.activate_group(group);
-        let shown = self.show_custom_editor_input(open, window, cx);
+        let shown = self.open_in_locked_group(group, |workbench| workbench.show_custom_editor_input(open, window, cx));
         if self.editors.id == group {
             if shown.is_ok() && may_close
                 && let Some(source) = self.editors.editors.iter().position(|editor| editor.model_id == tab)
                 && self.editors.active_index() != Some(source)
             {
                 self.editors.close(source);
-                self.editors.move_editor(self.editors.active_index().expect("the replacement is open"), index);
+                let opened = self.editors.active_index().expect("the replacement is open");
+                self.editors.move_editor(opened, index - usize::from(front.contains(&self.editors.editors[opened].model_id)));
             }
             if let Some(previous) = previous_tab.and_then(|id| self.editors.editors.iter().position(|editor| editor.model_id == id)) {
                 self.editors.activate(previous);

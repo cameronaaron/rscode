@@ -569,6 +569,46 @@ fn a_saved_copy_whose_custom_editor_fails_to_start_shows_the_error(cx: &mut Test
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// `replaceEditors`: the copy's custom editor takes the tab's place in the tab's own group, also when that one is locked
+/// and when the editor was open in front of the tab.
+#[gpui::test]
+fn a_saved_copy_s_custom_editor_takes_the_place_of_the_tab(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    contribute_editor(&workbench, cx);
+    register_provider(&workbench, cx);
+    let group = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_setting("workbench.editorAssociations", json!({ "*.bin": VIEW_TYPE }));
+        let group = workbench.editors.id;
+        let other = workbench.add_group_beside(crate::editor_grid::Direction::Right);
+        workbench.focus_group(group, window, cx);
+        for name in ["b.txt", "c.txt", "d.txt", "e.txt"] {
+            std::fs::write(dir.join("folder").join(name), name).unwrap();
+            workbench.open_file(dir.join("folder").join(name), true, window, cx);
+        }
+        assert_ne!(group, other);
+        workbench.editors.locked.insert(group);
+        group
+    });
+    for (replaced, tabs) in [(1, vec!["b.txt", VIEW_TYPE, "d.txt", "e.txt"]), (2, vec!["b.txt", VIEW_TYPE, "e.txt"])] {
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.editors.activate(replaced);
+            let tab = workbench.editors.active_tab().unwrap().model_id;
+            workbench.replace_tab_with_file(group, tab, &dir.join("folder/a.bin"), window, cx);
+        });
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            let name = |editor: &crate::editor::OpenEditor| match editor.document().scheme.as_str() {
+                WEBVIEW_PANEL_SCHEME => VIEW_TYPE.to_owned(),
+                _ => editor.document().name(),
+            };
+            assert_eq!((workbench.editors.id, workbench.editors.editors.iter().map(name).collect::<Vec<_>>()), (group, tabs.into_iter().map(str::to_owned).collect()));
+            assert!(workbench.editors.locked.contains(&group));
+        });
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[gpui::test]
 fn reopening_with_a_late_text_provider_attaches_to_the_original_tab(cx: &mut TestAppContext) {
     let dir = scratch();

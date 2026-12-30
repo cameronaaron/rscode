@@ -1213,6 +1213,61 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// editorGroupView.ts `replaceEditors` opens the copy in the preview's own group, also when that one is locked.
+    #[gpui::test]
+    fn save_as_stays_in_a_locked_group(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-locked", &[("a.png", "image"), ("a.txt", "text")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        let first = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.txt"), true, window, cx);
+            let first = workbench.editors.id;
+            drop(workbench.execute_command("workbench.action.splitEditorRight", Vec::new(), window, cx));
+            workbench.activate_group(first);
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            workbench.editors.locked.insert(first);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            first
+        });
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.png")));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(group_names(workbench, first), (vec!["a.txt".to_owned(), "b.png".to_owned()], Some(1), true));
+            assert_eq!(workbench.groups_in_grid_order().len(), 2);
+            assert!(workbench.editors.locked.contains(&first));
+        });
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("imagePreview.reopenAsText", Vec::new(), window, cx)));
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("imagePreview.reopenAsPreview", Vec::new(), window, cx)));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(group_names(workbench, first), (vec!["a.txt".to_owned(), "b.png".to_owned()], Some(1), true));
+            assert_eq!(workbench.editors.active_tab().unwrap().document().scheme, WEBVIEW_PANEL_SCHEME);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `replaceEditors` moves a target that is open already to the preview's index before the preview closes.
+    #[gpui::test]
+    fn save_as_over_a_file_open_in_front_of_the_preview_takes_its_place(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-order", &[("a.png", "image"), ("b.png", "older"), ("b.txt", "older"), ("x.txt", "x"), ("y.txt", "y")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        for target in ["b.png", "b.txt"] {
+            workbench.update_in(cx, |workbench, window, cx| {
+                drop(workbench.execute_command("workbench.action.closeAllEditors", Vec::new(), window, cx));
+                for file in [target, "x.txt", "a.png", "y.txt"] {
+                    workbench.open_file(dir.join(file), true, window, cx);
+                }
+                workbench.editors.activate(2);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| Some(dir.join(target)));
+            cx.run_until_parked();
+            let names = workbench.read_with(cx, |workbench, _| group_names(workbench, workbench.editors.id));
+            assert_eq!(names, (["x.txt", target, "y.txt"].map(str::to_owned).to_vec(), Some(1), true));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// With several windows open the copy replaces the preview in the window that shows it.
     #[gpui::test]
     fn save_as_replaces_the_preview_in_its_own_window(cx: &mut gpui::TestAppContext) {
