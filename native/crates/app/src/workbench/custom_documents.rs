@@ -239,6 +239,8 @@ impl Workbench {
                 let _ = sender.send(false);
                 return;
             };
+            // A draft that closes meanwhile is not saved to the target.
+            let Ok(saving) = workbench.update(cx, |workbench, _| workbench.track_file_save(&target)) else { return };
             let target_uri = Uri::file(&target.to_string_lossy()).to_json();
             let saved = match editable {
                 true => {
@@ -251,6 +253,7 @@ impl Workbench {
                 // A read-only document's file is copied over.
                 false => cx.background_executor().spawn(async move { files::disk::copy_over(&source, &target) }).await.is_ok(),
             };
+            drop(saving);
             let _ = workbench.update(cx, |workbench, cx| {
                 if saved && let Some(index) = workbench.custom_document_index(&resource, &view_type) {
                     workbench.change_custom_document(index, CustomDocument::mark_saved, cx);

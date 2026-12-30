@@ -198,6 +198,38 @@ fn close_save_as_preserves_a_dirty_hard_link_destination(cx: &mut TestAppContext
     assert!(s.is_dirty("Untitled-1"));
 }
 
+/// The Save As of a media preview writes its target once the file is read, so a draft that closes meanwhile is not saved
+/// there: the copy would replace it. After the copy it is.
+#[gpui::test]
+fn close_save_as_preserves_the_target_of_a_media_copy(cx: &mut TestAppContext) {
+    let mut s = untitled("close-save-media-copy", r#"{ "window.dialogStyle": "custom" }"#, cx);
+    let (image, target) = (s.dir.join("a.png"), s.dir.join("copy.png"));
+    std::fs::write(&image, "image").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.skip_dialogs = false;
+        w.open_file(image.clone(), true, window, cx);
+    });
+    s.cx.run_until_parked();
+    // Another provider's file is read by the host, which waits for the test.
+    s.workbench.update(s.cx, |w, _| w.webview_panels.panels[0].media.as_mut().unwrap().resource.scheme = "git".into());
+    s.run("workbench.action.files.saveAs", vec![]);
+    s.cx.simulate_new_path_selection(|_| Some(target.clone()));
+    s.cx.run_until_parked();
+
+    s.new_untitled_file(None);
+    s.set_value("Untitled-1", "draft");
+    close_save_as(&mut s, Some(target.clone()));
+    assert!(s.is_dirty("Untitled-1"), "a pending copy must not consume the draft");
+    assert!(!target.exists());
+
+    // The disk has no provider for the scheme, so the copy fails and the target is free again.
+    s.host.try_iter().filter_map(|message| message.files).for_each(|work| work.run(&mut files::disk::Disk));
+    s.cx.run_until_parked();
+    assert!(!target.exists());
+    close_save_as(&mut s, Some(target.clone()));
+    assert_eq!(std::fs::read(&target).unwrap(), b"draft");
+}
+
 #[gpui::test]
 fn close_save_as_checks_target_and_waits_for_the_standard_participants(cx: &mut TestAppContext) {
     let mut s = untitled("close-save-participants", r#"{ "window.dialogStyle": "custom", "workbench.editor.closeEmptyGroups": false, "editor.formatOnSave": true, "editor.codeActionsOnSave": { "source.organizeImports": "explicit" } }"#, cx);
