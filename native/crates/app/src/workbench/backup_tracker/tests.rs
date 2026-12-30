@@ -346,6 +346,33 @@ fn notebook_data(source: &str) -> Value {
     json!({ "metadata": {}, "cells": [{ "cellKind": 2, "language": "python", "source": source, "outputs": [], "metadata": {} }] })
 }
 
+/// A file saved as a notebook: its tab stays until the serializer answers, and the notebook then takes its place.
+#[gpui::test]
+fn a_notebook_replaces_the_saved_tab_once_it_is_resolved(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let path = dir.join("folder/a.tnb");
+    for name in ["a.tnb", "b.txt", "c.txt"] {
+        std::fs::write(dir.join("folder").join(name), "saved").unwrap();
+    }
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    let names = |cx: &mut VisualTestContext| workbench.read_with(cx, |w, _| w.editors.editors.iter().map(|tab| tab.document().name()).collect::<Vec<_>>());
+    workbench.update_in(cx, |w, window, cx| {
+        for name in ["b.txt", "c.txt"] {
+            w.open_file(dir.join("folder").join(name), true, window, cx);
+        }
+        w.editors.activate(0);
+        let tab = w.editors.active_tab().unwrap().model_id;
+        w.replace_tab_with_file(w.editors.id, tab, &path, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(names(cx), ["a.txt", "b.txt", "c.txt"]);
+    answer(next_message(&receiver, "resolveTextContent"), json!("saved"), cx);
+    answer(next_message(&receiver, "$dataToNotebook"), notebook_data("x"), cx);
+    assert_eq!(names(cx), ["a.tnb", "b.txt", "c.txt"]);
+    workbench.read_with(cx, |w, _| assert_eq!(w.editors.active_index(), Some(0)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn a_resolving_notebook_keeps_its_source_after_focus_and_column_change(cx: &mut TestAppContext) {
     let dir = scratch();

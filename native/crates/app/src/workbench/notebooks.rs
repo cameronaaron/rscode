@@ -731,6 +731,31 @@ impl Workbench {
         Outcome::Pending(receiver)
     }
 
+    /// Runs `then` once the model of `uri` is resolved, with no editor yet; a notebook that does not resolve is reported.
+    pub(super) fn resolve_notebook_then(&mut self, uri: Value, view_type: String, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static) {
+        cx.spawn_in(window, async move |workbench, cx| {
+            let resolved = resolve_notebook_data(&workbench, cx, &uri, &view_type, None, false).await;
+            let _ = workbench.update_in(cx, |workbench, window, cx| {
+                let (data, dirty) = match resolved {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        workbench.notify_error(error["message"].as_str().unwrap_or("Unable to open the editor").to_owned());
+                        return cx.notify();
+                    }
+                };
+                let key = notebook::uri_string(&uri);
+                workbench.host.notebooks.held.push(key.clone());
+                workbench.add_notebook(uri, &view_type, &data, dirty, cx);
+                then(workbench, window, cx);
+                if let Some(held) = workbench.host.notebooks.held.iter().position(|held| *held == key) {
+                    workbench.host.notebooks.held.remove(held);
+                }
+                workbench.editors_changed(cx);
+            });
+        })
+        .detach();
+    }
+
     /// Opens or activates the notebook's editor; the editor id the host knows it by.
     pub(super) fn show_notebook(&mut self, key: &str, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> NotebookResult {
         let path = Path::new(key);
