@@ -1204,11 +1204,27 @@ impl Workbench {
         // No file has this stat. The copy can have the one last seen: on macOS it keeps the source's time.
         self.text_files.stats.insert(("file".into(), path.to_path_buf()), (SystemTime::UNIX_EPOCH, u64::MAX));
         if !dirty {
+            self.detect_model_encoding(path);
             self.reload_model("file", path, cx);
         }
         // Another group can show the page beside the text model.
         self.editors.resolve_placeholder_from_open("file", path);
         self.editors_changed(cx);
+    }
+
+    /// `resolveFromContent`: the model takes the encoding the file is in now, as a file that opens does.
+    fn detect_model_encoding(&mut self, path: &Path) {
+        let Ok(bytes) = std::fs::read(path) else { return };
+        let model = self.editors.model_mut("file", path).expect("the caller found the model");
+        let settings = self.settings.lock().unwrap();
+        let detected = crate::encoding_guess::detect(&bytes, &settings, Some(path), false);
+        let language = model.document().language_id.clone();
+        let encoding = encoding::read_encoding(&settings, &Overrides { resource: Some(path), override_identifier: Some(&language) }, None, detected.as_deref());
+        drop(settings);
+        if model.document().encoding != encoding {
+            model.document_mut().encoding = encoding.clone();
+            self.host.send("ExtHostDocuments", "$acceptEncodingChanged", vec![crate::editor::uri_value("file", path), json!(encoding)]);
+        }
     }
 
     /// `resolveFromFile` after a change on disk: a file with the stat the model last saw is not read again

@@ -474,6 +474,30 @@ fn save_as_of_a_placeholder_refreshes_the_open_target(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// textFileEditorModel.ts `resolveFromContent`: clean text of the target takes the copy's encoding with its text, so a
+/// save writes the copy's encoding again.
+#[gpui::test]
+fn save_as_of_a_placeholder_gives_the_open_target_its_encoding(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("save-as-copy-encoding", r#"{ "workbench.editorLargeFileConfirmation": 0.001 }"#, cx);
+    let (source, target) = (dir.join("utf16.txt"), dir.join("target.txt"));
+    let utf16 = |text: &str| [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<u8>>();
+    let text = "é".repeat(2048);
+    std::fs::write(&source, utf16(&text)).unwrap();
+    std::fs::write(&target, "older").unwrap();
+    open(&workbench, &target, cx);
+    open(&workbench, &source, cx);
+    let saved = workbench.update(cx, |workbench, cx| workbench.save_as("file".into(), source.clone(), Default::default(), cx));
+    cx.simulate_new_path_selection(|_| Some(target.clone()));
+    cx.run_until_parked();
+    assert_eq!(super::saved_now(saved), Some(true));
+    assert_eq!(active_text(&workbench, cx), (text.clone(), false));
+    run(&workbench, "cursorTop", Vec::new(), cx);
+    type_text(&workbench, "x", cx);
+    run(&workbench, "workbench.action.files.save", Vec::new(), cx);
+    assert_eq!(std::fs::read(&target).unwrap(), utf16(&format!("x{text}")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// One group shows the page of a missing file, the other the text it has since. The copy's text shows in both.
 #[gpui::test]
 fn save_as_of_a_placeholder_refreshes_a_page_beside_the_text_model(cx: &mut TestAppContext) {
