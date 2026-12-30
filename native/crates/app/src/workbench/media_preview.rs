@@ -1268,6 +1268,35 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Unsaved text of the target in another group stays, and its save finds the file changed, though the preview's group
+    /// shows that text too now.
+    #[gpui::test]
+    fn save_as_over_unsaved_text_of_another_group_is_a_conflict(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-conflict", &[("a.png", "a longer image"), ("a.txt", "older")]);
+        let target = dir.join("a.txt");
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(target.clone(), true, window, cx);
+            let first = workbench.editors.id;
+            let second = workbench.add_group_beside(crate::editor_grid::Direction::Right);
+            workbench.focus_group(second, window, cx);
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            assert_ne!(workbench.editors.id, first);
+            workbench.update_model("file", &target, "unsaved", false, cx);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+        });
+        cx.simulate_new_path_selection(|_| Some(target.clone()));
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| {
+            let editor = workbench.editors.active().unwrap();
+            assert_eq!((editor.document().lines.concat(), editor.is_dirty()), ("unsaved".to_owned(), true));
+            drop(workbench.execute_command("workbench.action.files.save", Vec::new(), window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a longer image");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// With several windows open the copy replaces the preview in the window that shows it.
     #[gpui::test]
     fn save_as_replaces_the_preview_in_its_own_window(cx: &mut gpui::TestAppContext) {
