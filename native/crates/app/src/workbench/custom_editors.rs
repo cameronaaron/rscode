@@ -641,7 +641,15 @@ impl Workbench {
         let Some(index) = tabs.iter().position(|editor| editor.model_id == tab) else { return };
         let shown_tab = active.filter(|active| *active != index).map(|active| tabs[active].model_id);
         let (resource, options) = (uri_value("file", target), json!({ "pinned": true }));
-        let custom = self.custom_editor_for("file", target).filter(|view_type| media_kind(view_type).is_none() && !self.is_notebook_type(view_type));
+        let custom = self.custom_editor_for("file", target).filter(|view_type| media_kind(view_type).is_none());
+        if let Some(view_type) = custom.as_ref().filter(|view_type| self.is_notebook_type(view_type))
+            && self.host.notebooks.model(&crate::notebook::uri_string(&resource)).is_none()
+        {
+            // Its serializer answers later: the tab stays until there is a notebook to show in its place.
+            let target = target.to_path_buf();
+            return self.resolve_notebook_then(resource, view_type.clone(), window, cx, move |workbench, window, cx| workbench.replace_tab_with_file(group, tab, &target, window, cx));
+        }
+        let custom = custom.filter(|view_type| !self.is_notebook_type(view_type));
         if let Some(view_type) = custom.filter(|view_type| !self.exceeds_max_file_size(view_type, &[("file", target)])) {
             // Its extension may have to start first.
             if let Outcome::Pending(opened) = self.queue_custom_editor(view_type, resource, None, options, PendingPlacement::Replace(group, tab), window, cx) {
