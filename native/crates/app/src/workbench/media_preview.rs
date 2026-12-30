@@ -269,6 +269,8 @@ impl Workbench {
                 let _ = sender.send(false);
                 return;
             };
+            // A draft that closes meanwhile is not saved to the target.
+            let Ok(saving) = workbench.update(cx, |workbench, _| workbench.track_file_save(&target)) else { return };
             let copy = target.clone();
             let copied = if media.scheme == "file" {
                 cx.background_executor().spawn(async move { files::disk::copy_over(&source, &copy).map_err(|error| error.to_string()) }).await
@@ -284,6 +286,7 @@ impl Workbench {
                     Err(_) => return,
                 }
             };
+            drop(saving);
             let saved = copied.is_ok();
             let _ = workbench.update(cx, |workbench, cx| match copied {
                 Ok(wrote) => {
