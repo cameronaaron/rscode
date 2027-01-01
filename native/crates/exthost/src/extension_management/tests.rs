@@ -68,6 +68,108 @@ fn installs_another_editors_extension_folder_without_its_metadata() {
     assert!(folder.join("package.json").is_file(), "the source folder stays");
 }
 
+fn missing_link_privilege() -> std::io::Result<()> {
+    Err(std::io::Error::from_raw_os_error(1314))
+}
+
+/// Exercise the same creation error as a Windows user without Developer Mode even when the account
+/// cannot create the real source links in the folder import test.
+#[test]
+fn only_a_missing_symlink_privilege_allows_copying_a_local_target() {
+    let fixture = Fixture::new("link-creation");
+    let root = fixture.root.canonicalize().unwrap();
+    let source = root.join("file");
+    let target = root.join("copy");
+    std::fs::write(&source, "ok").unwrap();
+    let denied = copy_symlink(&root, &source, &target, || Err(std::io::Error::from_raw_os_error(5)));
+    assert_eq!(denied.unwrap_err().downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(5));
+    assert!(!target.exists());
+    copy_symlink(&root, &source, &target, missing_link_privilege).unwrap();
+    assert_eq!(std::fs::read(target).unwrap(), b"ok");
+}
+
+#[test]
+fn failed_folder_copy_preserves_the_installed_version() {
+    let fixture = Fixture::new("rejected-copy");
+    let installed = fixture.extensions.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+    let script = installed.location.join("main.js");
+    let original = std::fs::read(&script).unwrap();
+    let manifest = serde_json::from_slice(&std::fs::read(installed.location.join("package.json")).unwrap()).unwrap();
+    let source = fixture.root.join("source");
+    std::fs::create_dir(&source).unwrap();
+    let result = fixture.extensions.install(&manifest, None, |temp| {
+        std::fs::write(temp.join("main.js"), "incomplete")?;
+        copy_symlink(&source.canonicalize()?, &script, &temp.join("external"), missing_link_privilege)
+    });
+    assert!(result.is_err_and(|error| error.to_string().contains("extension link")));
+    assert_eq!(std::fs::read(script).unwrap(), original);
+    assert_eq!(fixture.profile_ids(), [("port.sample".to_owned(), "port.sample-1.0.0".to_owned())]);
+}
+
+/// Inject only the failed OS link creation. The importer must still traverse real source links,
+/// finish the staging directory and publish the new version only after all copies succeed.
+#[test]
+fn symlink_privilege_fallback_stays_in_the_extension_and_rejects_cycles() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as link_dir, symlink as link_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir as link_dir, symlink_file as link_file};
+
+    let fixture = Fixture::new("symlink-import");
+    let source = fixture.root.join("source");
+    let manifest = json!({ "name": "Sample", "publisher": "Port", "version": "1.0.0", "engines": { "vscode": "^1.80.0" } });
+    std::fs::create_dir_all(source.join("lib")).unwrap();
+    std::fs::write(source.join("package.json"), manifest.to_string()).unwrap();
+    std::fs::write(source.join("lib/file"), "ok").unwrap();
+    let link = link_file(Path::new("lib").join("file"), source.join("file-link"));
+    #[cfg(windows)]
+    if link.as_ref().is_err_and(|error| error.raw_os_error() == Some(1314)) {
+        return;
+    }
+    link.unwrap();
+    link_dir("lib", source.join("dir-link")).unwrap();
+    let import = || fixture.extensions.install_folder_with(&source, |_, _, _| missing_link_privilege());
+    let installed = import().unwrap().location;
+    for path in ["file-link", "dir-link/file"] {
+        assert_eq!(std::fs::read(installed.join(path)).unwrap(), b"ok");
+    }
+    assert!(!installed.join("file-link").is_symlink());
+    assert!(!installed.join("dir-link").is_symlink());
+
+    std::fs::write(source.join("lib/file"), "changed").unwrap();
+    std::fs::write(fixture.root.join("outside"), "outside").unwrap();
+    for target in [Path::new("..").join("outside"), PathBuf::from("missing")] {
+        link_file(target, source.join("bad")).unwrap();
+        assert!(import().is_err());
+        std::fs::remove_file(source.join("bad")).unwrap();
+    }
+    link_dir(".", source.join("ancestor")).unwrap();
+    assert!(import().is_err());
+    #[cfg(unix)]
+    std::fs::remove_file(source.join("ancestor")).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(source.join("ancestor")).unwrap();
+    link_file("file", source.join("lib/nested")).unwrap();
+    assert!(import().is_err(), "a dereferenced directory cannot contain another link");
+    assert_eq!(std::fs::read(installed.join("file-link")).unwrap(), b"ok");
+    assert_eq!(fixture.profile_ids(), [("port.sample".to_owned(), "port.sample-1.0.0".to_owned())]);
+}
+
+#[cfg(unix)]
+#[test]
+fn importing_a_linked_manifest_keeps_the_source_unchanged() {
+    let fixture = Fixture::new("linked-manifest");
+    let folder = fixture.root.join("source");
+    std::fs::create_dir(&folder).unwrap();
+    let manifest = json!({ "name": "Sample", "publisher": "Port", "version": "1.0.0", "engines": { "vscode": "^1.80.0" }, "__metadata": { "source": "gallery" } }).to_string();
+    let source = folder.join("manifest.json");
+    std::fs::write(&source, &manifest).unwrap();
+    std::os::unix::fs::symlink(&source, folder.join("package.json")).unwrap();
+    let installed = fixture.extensions.install_folder(&folder).unwrap();
+    assert_eq!(std::fs::read_to_string(source).unwrap(), manifest);
+    assert!(!installed.location.join("package.json").is_symlink());
+}
+
 #[test]
 fn keeps_double_spaces_in_manifest_strings() {
     let fixture = Fixture::new("spaces");

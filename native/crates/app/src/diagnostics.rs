@@ -447,22 +447,34 @@ fn virtual_machine_hint() -> f64 {
 /// loopback is internal.
 #[cfg(target_os = "windows")]
 fn network_interfaces() -> Vec<(String, bool)> {
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows_sys::Win32::NetworkManagement::IpHelper::{GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH};
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut size = 0u32;
-    // SAFETY: a null list asks for the size, written to `size`.
-    unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC), flags, std::ptr::null(), std::ptr::null_mut(), &mut size) };
-    // u64 words keep the adapter structs aligned.
-    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
-    let list = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-    // SAFETY: `buffer` holds the `size` bytes the first call asked for.
-    if unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC), flags, std::ptr::null(), list, &mut size) } != 0 {
+    let mut size = 15 * 1024u32;
+    let mut buffer = Vec::new();
+    let mut status = ERROR_BUFFER_OVERFLOW;
+    for _ in 0..4 {
+        if size == 0 {
+            return Vec::new();
+        }
+        // u64 words keep the adapter structs aligned.
+        buffer.resize((size as usize).div_ceil(8), 0u64);
+        size = (buffer.len() * size_of::<u64>()) as u32;
+        let list = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: `buffer` holds at least `size` bytes of aligned memory for the call.
+        status = unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC), flags, std::ptr::null(), list, &mut size) };
+        if status != ERROR_BUFFER_OVERFLOW {
+            break;
+        }
+    }
+    if status != 0 || size == 0 || buffer.is_empty() {
         return Vec::new();
     }
+    let list = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     let mut addresses = Vec::new();
-    let mut adapter = list.cast_const();
+    let mut adapter = list;
     // SAFETY: the list and every node it links lie in `buffer`, alive while they are read.
     while let Some(entry) = unsafe { adapter.as_ref() } {
         adapter = entry.Next;

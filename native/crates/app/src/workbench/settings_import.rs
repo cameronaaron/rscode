@@ -237,7 +237,7 @@ pub(super) mod tests {
         let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user.clone(), None)));
         let (workbench, cx) = cx.add_window_view(|_, cx| {
             let mut profiles = crate::user_data_profile::UserDataProfilesService::load(&dir.join("data"), &dir.join("extensions"));
-            let profile = profiles.resolve(None, None, false, false);
+            let profile = profiles.resolve(None, None, false, false).unwrap();
             cx.set_global(profiles);
             let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
             workbench.set_user_data_profiles(profile, cx);
@@ -308,7 +308,7 @@ pub(super) mod tests {
         let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user.clone(), None)));
         let (workbench, cx) = cx.add_window_view(|_, cx| {
             let mut profiles = crate::user_data_profile::UserDataProfilesService::load(&dir.join("data"), &dir.join("extensions"));
-            let profile = profiles.resolve(None, None, false, false);
+            let profile = profiles.resolve(None, None, false, false).unwrap();
             cx.set_global(profiles);
             let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
             workbench.set_user_data_profiles(profile, cx);

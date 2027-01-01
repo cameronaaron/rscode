@@ -171,6 +171,9 @@
 			"draftSaving": "Tento koncept se už ukládá.",
 			"sourceActionStopped": "Příkaz Uložit jako se zastavil, protože na tento koncept nešlo bezpečně použít zdrojovou akci."
 		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "Pracovní prostor {0} nejde otevřít. Složka záloh {1} není dostupná ({2}). Aktuální pracovní prostor zůstává otevřený."
+		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "Určuje, jestli příkaz Formátovat změněné řádky hledá změněné řádky pomocí balíčku @vscode/diff místo staršího porovnávacího algoritmu.",
 			"editor.experimental.editorViewGlyphCache": "Určuje, jak vykreslovací modul `editorView` nastavení `#editor.experimentalGpuAcceleration#` ukládá text do mezipaměti.",
@@ -485,6 +488,9 @@
 			"destinationUnavailable": "„{0}“ kann beim Schließen nicht sicher gespeichert werden. Das Ziel ist geöffnet, schreibgeschützt oder hat sich geändert. Versuchen Sie es mit „Speichern unter“, oder wählen Sie ein anderes Ziel aus.",
 			"draftSaving": "Dieser Entwurf wird bereits gespeichert.",
 			"sourceActionStopped": "„Speichern unter“ wurde beendet, weil eine Quellaktion nicht sicher auf diesen Entwurf angewendet werden konnte."
+		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "Der Arbeitsbereich „{0}“ kann nicht geöffnet werden. Der Sicherungsordner „{1}“ ist nicht verfügbar ({2}). Der aktuelle Arbeitsbereich ist weiterhin geöffnet."
 		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "Steuert, ob „Geänderte Zeilen formatieren“ die geänderten Zeilen mit dem Paket @vscode/diff statt mit dem alten Diff-Algorithmus ermittelt.",
@@ -801,6 +807,9 @@
 			"draftSaving": "Este borrador ya se está guardando.",
 			"sourceActionStopped": "Guardar como se detuvo porque no se pudo aplicar una acción de código fuente a este borrador de forma segura."
 		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "No se puede abrir el área de trabajo \"{0}\". La carpeta de copia de seguridad \"{1}\" no está disponible ({2}). El área de trabajo actual sigue abierta."
+		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "Controla si Dar formato a las líneas modificadas busca las líneas modificadas con el paquete @vscode/diff en lugar del algoritmo de diferencias heredado.",
 			"editor.experimental.editorViewGlyphCache": "Controla cómo el representador `editorView` de `#editor.experimentalGpuAcceleration#` almacena el texto en caché.",
@@ -1115,6 +1124,9 @@
 			"destinationUnavailable": "Impossible d’enregistrer « {0} » en toute sécurité pendant la fermeture. La destination est ouverte, en lecture seule ou a changé. Essayez Enregistrer sous ou choisissez une autre destination.",
 			"draftSaving": "Ce brouillon est déjà en cours d’enregistrement.",
 			"sourceActionStopped": "Enregistrer sous s’est arrêté, car une action source n’a pas pu être appliquée à ce brouillon en toute sécurité."
+		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "Impossible d’ouvrir l’espace de travail « {0} ». Le dossier de sauvegarde « {1} » n’est pas disponible ({2}). L’espace de travail actuel est toujours ouvert."
 		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "Contrôle si Mettre en forme les lignes modifiées recherche les lignes modifiées avec le package @vscode/diff au lieu de l’ancien algorithme de comparaison.",
@@ -1431,6 +1443,9 @@
 			"draftSaving": "Questa bozza è già in fase di salvataggio.",
 			"sourceActionStopped": "Salva con nome è stato interrotto perché non è stato possibile applicare in modo sicuro un'azione di origine a questa bozza."
 		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "Non è possibile aprire l'area di lavoro '{0}'. La cartella di backup '{1}' non è disponibile ({2}). L'area di lavoro corrente è ancora aperta."
+		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "Controlla se Formatta righe modificate trova le righe modificate con il pacchetto @vscode/diff anziché con l'algoritmo diff legacy.",
 			"editor.experimental.editorViewGlyphCache": "Controlla in che modo il renderer `editorView` di `#editor.experimentalGpuAcceleration#` memorizza il testo nella cache.",
@@ -1745,6 +1760,9 @@
 			"destinationUnavailable": "閉じる際に '{0}' を安全に保存できません。保存先が開かれているか、読み取り専用か、変更されています。[名前を付けて保存] を試すか、別の保存先を選択してください。",
 			"draftSaving": "この下書きは既に保存中です。",
 			"sourceActionStopped": "ソース アクションをこの下書きに安全に適用できなかったため、[名前を付けて保存] を停止しました。"
+		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "ワークスペース '{0}' を開けません。バックアップ フォルダー '{1}' を利用できません ({2})。現在のワークスペースは開いたままです。"
 		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "\"変更された行のフォーマット\" で、従来の差分アルゴリズムの代わりに @vscode/diff パッケージを使用して変更された行を検索するかどうかを制御します。",
@@ -2061,6 +2079,9 @@
 			"draftSaving": "이 초안은 이미 저장 중입니다.",
 			"sourceActionStopped": "원본 작업을 이 초안에 안전하게 적용할 수 없어 다른 이름으로 저장이 중지되었습니다."
 		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "작업 영역 '{0}'을(를) 열 수 없습니다. 백업 폴더 '{1}'을(를) 사용할 수 없습니다({2}). 현재 작업 영역은 계속 열려 있습니다."
+		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "수정된 줄 서식 지정에서 레거시 diff 알고리즘 대신 @vscode/diff 패키지로 수정된 줄을 찾을지 여부를 제어합니다.",
 			"editor.experimental.editorViewGlyphCache": "`#editor.experimentalGpuAcceleration#`의 `editorView` 렌더러가 텍스트를 캐시하는 방법을 제어합니다.",
@@ -2375,6 +2396,9 @@
 			"destinationUnavailable": "Nie można bezpiecznie zapisać pliku „{0}” podczas zamykania. Plik docelowy jest otwarty, tylko do odczytu lub zmienił się. Użyj polecenia Zapisz jako lub wybierz inne miejsce docelowe.",
 			"draftSaving": "Ta wersja robocza jest już zapisywana.",
 			"sourceActionStopped": "Polecenie Zapisz jako zostało zatrzymane, ponieważ nie można było bezpiecznie zastosować akcji źródłowej do tej wersji roboczej."
+		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "Nie można otworzyć obszaru roboczego „{0}”. Folder kopii zapasowych „{1}” jest niedostępny ({2}). Bieżący obszar roboczy jest nadal otwarty."
 		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "Określa, czy polecenie Formatuj zmodyfikowane wiersze znajduje zmodyfikowane wiersze za pomocą pakietu @vscode/diff zamiast starszego algorytmu porównywania.",
@@ -2691,6 +2715,9 @@
 			"draftSaving": "Este rascunho já está sendo salvo.",
 			"sourceActionStopped": "Salvar como foi interrompido porque uma ação de origem não pôde ser aplicada a este rascunho com segurança."
 		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "Não é possível abrir o espaço de trabalho '{0}'. A pasta de backup '{1}' não está disponível ({2}). O espaço de trabalho atual continua aberto."
+		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "Controla se Formatar Linhas Modificadas localiza as linhas modificadas com o pacote @vscode/diff em vez do algoritmo de comparação herdado.",
 			"editor.experimental.editorViewGlyphCache": "Controla como o renderizador `editorView` de `#editor.experimentalGpuAcceleration#` armazena texto em cache.",
@@ -3005,6 +3032,9 @@
 			"destinationUnavailable": "Не удается безопасно сохранить \"{0}\" при закрытии. Целевой файл открыт, доступен только для чтения или изменился. Попробуйте команду \"Сохранить как\" или выберите другое расположение.",
 			"draftSaving": "Этот черновик уже сохраняется.",
 			"sourceActionStopped": "Команда \"Сохранить как\" остановлена, так как не удалось безопасно применить действие с исходным кодом к этому черновику."
+		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "Не удается открыть рабочую область \"{0}\". Папка резервных копий \"{1}\" недоступна ({2}). Текущая рабочая область остается открытой."
 		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "Определяет, находит ли команда \"Форматировать измененные строки\" измененные строки с помощью пакета @vscode/diff вместо устаревшего алгоритма сравнения.",
@@ -3321,6 +3351,9 @@
 			"draftSaving": "Bu taslak zaten kaydediliyor.",
 			"sourceActionStopped": "Bir kaynak eylemi bu taslağa güvenle uygulanamadığından Farklı Kaydet durduruldu."
 		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "'{0}' çalışma alanı açılamıyor. '{1}' yedekleme klasörü kullanılamıyor ({2}). Geçerli çalışma alanı hâlâ açık."
+		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "Değiştirilen Satırları Biçimlendir komutunun değiştirilen satırları eski fark algoritması yerine @vscode/diff paketiyle bulup bulmayacağını denetler.",
 			"editor.experimental.editorViewGlyphCache": "`#editor.experimentalGpuAcceleration#` ayarının `editorView` işleyicisinin metni nasıl önbelleğe alacağını denetler.",
@@ -3636,6 +3669,9 @@
 			"draftSaving": "此草稿已在保存中。",
 			"sourceActionStopped": "“另存为”已停止，因为无法将源操作安全地应用到此草稿。"
 		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "无法打开工作区“{0}”。备份文件夹“{1}”不可用({2})。当前工作区仍处于打开状态。"
+		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "控制“设置修改过的行的格式”是否使用 @vscode/diff 包而不是旧版差异算法来查找修改过的行。",
 			"editor.experimental.editorViewGlyphCache": "控制 `#editor.experimentalGpuAcceleration#` 的 `editorView` 渲染器如何缓存文本。",
@@ -3950,6 +3986,9 @@
 			"destinationUnavailable": "關閉時無法安全地儲存 '{0}'。目的地已開啟、為唯讀或已變更。請嘗試 [另存新檔]，或選擇其他目的地。",
 			"draftSaving": "此草稿已在儲存中。",
 			"sourceActionStopped": "[另存新檔] 已停止，因為無法安全地將來源動作套用至此草稿。"
+		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "無法開啟工作區 '{0}'。備份資料夾 '{1}' 無法使用 ({2})。目前的工作區仍保持開啟。"
 		},
 		"vs/editor/common/config/editorConfigurationSchema": {
 			"editor.dirtyDiff.useDiffPackage": "控制 [格式化已修改的行] 是否使用 @vscode/diff 套件，而不是舊版差異演算法來尋找已修改的行。",

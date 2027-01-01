@@ -246,6 +246,7 @@ pub(crate) fn watch_app_quit(cx: &App) {
         if cx.windows().into_iter().any(|handle| handle.downcast::<Workbench>().is_some()) {
             save_windows_state(cx);
         }
+        // Blocks past GPUI's 200 ms shutdown timeout: WM_ENDSESSION exits the process right after.
         async { storage::flush_all() }
     }).detach();
 }
@@ -369,26 +370,43 @@ async fn backup_tracker_before_shutdown(workbench: &WeakEntity<Workbench>, reaso
     futures::future::join_all(auto_saves).await;
     // `joinBackups`: a backup still being written lands before this one or the discard below.
     let Ok((text, documents)) = workbench.update(cx, |workbench, _| {
+        workbench.stop_obsolete_serializers();
         let backups = &mut workbench.lifecycle.backups;
-        (backups.text_operations(), backups.take_operations())
+        (backups.text_operations(), backups.custom_operations())
     }) else { return false };
     futures::future::join(futures::future::join_all(text), futures::future::join_all(documents)).await;
-    let backed_up = workbench.update(cx, |workbench, cx| {
-        if workbench.modified_working_copy_names().is_empty() {
+    enum Shutdown<T> {
+        Clean,
+        Confirm,
+        Backup(T),
+    }
+    let plan = workbench.update(cx, |workbench, cx| {
+        let hot_exit = workbench.backs_up_on_shutdown(reason, cx);
+        if workbench.modified_working_copy_names().is_empty()
+            && !(hot_exit && workbench.host.notebooks.models.iter().any(|model| model.needs_backup()))
+        {
             workbench.discard_all_backups();
-            return Some((true, Vec::new()));
+            Shutdown::Clean
+        } else if hot_exit {
+            Shutdown::Backup(workbench.backup_documents_before_shutdown(cx))
+        } else {
+            Shutdown::Confirm
         }
-        workbench.backs_up_on_shutdown(reason, cx).then(|| (workbench.backup_before_shutdown(), workbench.backup_documents_before_shutdown(cx)))
     });
-    let backed_up = match backed_up {
-        Ok(Some((text, custom))) => Some(text && futures::future::join_all(custom).await.iter().all(|backup| matches!(backup, Ok(Some(_))))),
-        Ok(None) => None,
-        Err(_) => Some(true),
-    };
-    match backed_up {
-        Some(true) => false,
-        Some(false) => backup_failed(workbench, reason, cx).await,
-        None => confirm_before_shutdown(workbench, cx).await,
+    match plan {
+        Ok(Shutdown::Backup(documents)) => {
+            let custom = documents.await;
+            // Capture changes made during serialization, then recheck every working copy together
+            // after the last background write. A later edit must veto this shutdown.
+            let Ok(text) = workbench.update(cx, |workbench, cx| workbench.backup_before_shutdown(cx)) else { return false };
+            text.await;
+            let backed_up = workbench.update(cx, |workbench, _| {
+                workbench.text_backups_current() && workbench.document_backups_current(&custom)
+            });
+            matches!(backed_up, Ok(false)) && backup_failed(workbench, reason, cx).await
+        }
+        Ok(Shutdown::Confirm) => confirm_before_shutdown(workbench, cx).await,
+        Ok(Shutdown::Clean) | Err(_) => false,
     }
 }
 

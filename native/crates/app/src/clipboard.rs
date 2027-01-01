@@ -86,6 +86,14 @@ pub fn distinct_parents(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths.iter().filter(|path| !inside_another(path)).cloned().collect()
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn trim_trailing_nuls(mut data: Vec<u8>) -> Vec<u8> {
+    while data.last() == Some(&0) {
+        data.pop();
+    }
+    data
+}
+
 #[cfg(all(not(test), target_os = "macos"))]
 mod pasteboard {
     use objc2_app_kit::{NSPasteboard, NSPasteboardNameFind, NSPasteboardTypeString};
@@ -175,11 +183,10 @@ mod pasteboard {
         cx.write_clipboard_format(format, data.to_vec(), true);
     }
 
-    /// The data up to its first NUL: `GlobalSize` may round the block up.
+    /// Trims trailing NUL padding from `GlobalSize` without truncating internal NUL bytes in binary formats.
     pub fn read_data(format: &str, cx: &App) -> Option<Vec<u8>> {
-        let mut data = cx.read_clipboard_format(format)?;
-        data.truncate(data.iter().position(|byte| *byte == 0).unwrap_or(data.len()));
-        Some(data)
+        let data = cx.read_clipboard_format(format)?;
+        Some(super::trim_trailing_nuls(data))
     }
 
     pub fn has(format: &str, cx: &App) -> bool {
@@ -265,5 +272,11 @@ mod tests {
     fn distinct_parents_drops_paths_inside_another() {
         let paths = vec![PathBuf::from("/a/b"), PathBuf::from("/a"), PathBuf::from("/ab")];
         assert_eq!(super::distinct_parents(paths), [PathBuf::from("/a"), PathBuf::from("/ab")]);
+    }
+
+    #[test]
+    fn trailing_nul_padding_trims_without_dropping_internal_nuls() {
+        assert_eq!(super::trim_trailing_nuls(b"a\0b\0\0".to_vec()), b"a\0b");
+        assert_eq!(super::trim_trailing_nuls(b"\0\0".to_vec()), b"");
     }
 }

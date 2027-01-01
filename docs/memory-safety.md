@@ -38,26 +38,26 @@ Every file of `native/crates` that has `unsafe` code, with what it calls and the
 |---|---|---|
 | `app/src/accessibility_signals.rs` | MCI `mciSendStringW` | A NUL-terminated command alive for the call, no return buffer. |
 | `app/src/app_icon.rs` | AppKit: the Dock icon | Main thread. |
-| `app/src/cli.rs` | Win32 console: attach, handles, screen buffer | NUL-terminated strings and local structs that live for the call. |
+| `app/src/cli.rs` | Win32 console, standard handles, code page and screen buffer | The process owns the inherited handles and the opened console handle. NUL-terminated strings and local structs live for each call. |
 | `app/src/clipboard.rs` | AppKit pasteboard name constants | The constants are set before `main`. |
-| `app/src/diagnostics.rs` | libc `getloadavg`, `getifaddrs`; `GlobalMemoryStatusEx`, `GetAdaptersAddresses` | Fixed-size buffers. The interface list is read before `freeifaddrs`, and a macOS link address only inside the `sa_len` bytes of its record; the adapter list lies in a buffer of the size the first call asked for, read while it lives. |
+| `app/src/diagnostics.rs` | libc `getloadavg`, `getifaddrs`; `GlobalMemoryStatusEx`, `GetAdaptersAddresses` | Fixed-size buffers. The interface list is read before `freeifaddrs`, and a macOS link address only inside the `sa_len` bytes of its record. The adapter list lies in a buffer grown to the size `ERROR_BUFFER_OVERFLOW` reports and is read while it lives. |
 | `app/src/diagnostics/tests.rs` | macOS link address records given to `link_mac` | Each record is a vector that states its own length in `sa_len` and lives through the call. |
 | `app/src/dialog.rs` | The `NSView` behind a GPUI window handle | The view lives as long as the window. |
 | `app/src/dialog/linux.rs` | GTK dialog destroy, an X display query | The dialog and the display are the port's own and are not used after. |
 | `app/src/dialog/windows.rs` | `TaskDialogIndirect` | Strings and the button array outlive the modal call. |
 | `app/src/file_dialog/macos.rs` | An Objective-C class for the format popup | The class declares NSObject as its superclass. |
-| `app/src/file_dialog/windows.rs` | COM file dialogs | Main thread, where GPUI initialized COM. Shell strings are freed once. |
+| `app/src/file_dialog/windows.rs` | COM file dialogs | Each successful `CoInitializeEx` has one `CoUninitialize` on that thread after the dialog interfaces drop. Shell strings are freed once. |
 | `app/src/keyboard_layout/macos.rs` | Text Input Sources, `UCKeyTranslate` | The input source is released once. Layout data lives while its source does. |
 | `app/src/keyboard_layout/windows.rs` | `GetKeyboardLayout`, `GetKeyboardLayoutNameW`, `MapVirtualKeyW`, `ToUnicode`, `VkKeyScanW` | Buffers of the length each call writes; the key state array lives for the call. |
-| `app/src/launch.rs` | `AllowSetForegroundWindow` | A process id, no pointers. |
+| `app/src/launch.rs` | `AllowSetForegroundWindow`, Unix `socket`, `fcntl`, `connect`, `poll` and test `listen` | A process id, no pointers. Each Unix descriptor has one live owner. The path fits the zeroed address including the terminator, and the poll array has one entry. |
 | `app/src/nls.rs` | `GetUserPreferredUILanguages` | The buffer has the length the first call asked for. |
-| `app/src/main.rs` | `std::env::set_var` and `remove_var` at startup | No other thread reads the environment yet: `remove_var` runs before any thread starts, and at `set_var` only the `launch` thread exists, and it reads none. See [Known weak points](#known-weak-points). |
-| `app/src/metered_connection.rs` | Network.framework path monitor; `INetworkCostManager` through COM | The monitor is never released. It copies the handler block. The cost manager and its event sink live on their own STA thread, which runs their message loop. |
+| `app/src/main.rs` | `std::env::set_var` and `remove_var` at startup | `remove_var` runs before any thread starts. At `set_var` only the launch listener and its client workers can be running, and none reads the environment. See [Known weak points](#known-weak-points). |
+| `app/src/metered_connection.rs` | Network.framework path monitor; `INetworkCostManager` through COM | The monitor is never released. It copies the handler block. The cost manager and its event sink live on one shared STA thread initialized with `CoInitializeEx` and uninitialized on exit. |
 | `app/src/policy/macos.rs` | CFPreferences, FSEvents | CF objects are released once. The callback box is leaked for the life of the app. |
-| `app/src/policy/windows.rs` | `RegNotifyChangeKeyValue` on the policy keys | The keys and events stay open for the watcher thread, which lives as long as the app. |
+| `app/src/policy/windows.rs` | `RegNotifyChangeKeyValue` on the policy keys | The keys and events are owned by the shared watcher thread and closed once on failure or exit. |
 | `app/src/power/macos.rs` | IOKit power, notifications, `notify_register_dispatch` | Copy-rule objects go into owning wrappers. Blocks are copied by the centers. |
 | `app/src/power/windows.rs` | Power requests, idle and battery queries, the input desktop, `SystemParametersInfoW`, a hidden window for power and session events | The request and desktop handles are closed once. Each query writes a struct with its size set or one BOOL. The window and its thread live as long as the app. |
-| `app/src/ps.rs` | Toolhelp process snapshot, `OpenProcess`, `NtQueryInformationProcess`, memory and CPU times | Each handle is closed once. Entry structs have their size set. The command line is read from a buffer of the length the first call asked for. |
+| `app/src/ps.rs` | Toolhelp process snapshot, `OpenProcess`, `NtQueryInformationProcess`, memory and CPU times | Each handle is closed once. Entry structs have their size set. The command line is read only after checking its UTF-16 alignment and range within the returned buffer. |
 | `app/src/recently_opened.rs` | AppKit: clear the recent documents | Main thread. A nil sender, which the action ignores. |
 | `app/src/shell_env.rs` | `pre_exec` with `setsid` | Only async-signal-safe calls between fork and exec. |
 | `app/src/portable.rs` | `std::env::set_var` / `remove_var` in `configure` | Called from main before `launch::listen` starts the launch thread: no other thread exists yet. |
@@ -73,7 +73,7 @@ Every file of `native/crates` that has `unsafe` code, with what it calls and the
 | `app/src/webview/linux/pump.rs` | GLib's poll fds (`g_main_context_prepare`/`query`/`check`), an eventfd and `poll(2)` on the pump's doorbell thread | GLib's prepare, query and check with the default context acquired; the check keeps GDK's Wayland source from holding its announced display read past the call. The doorbell's thread only polls descriptor numbers and never closes them; a descriptor closed meanwhile reads as ready (`POLLNVAL`), which rings once. |
 | `app/src/webview/macos.rs` | The Escape-handling WKWebView subclass, scheme and message handlers, UI and navigation delegates, a method swizzle and a GPUI `NativeView` | Main thread. WebKit retains the handlers. `Native` retains the delegate and clears it on drop. The file input takes its copied WebKit block before cancelling the sheet or delivering a selection, so a reentrant callback cannot answer twice. The URL array lives through the call. Delayed callbacks retain the initiating `WKFrameInfo` for its security origin and script target, check the live document generation and use weak references to the view and window. A scheme task is answered only before WebKit stops it. The swizzled method keeps the original signature. An attached view is in no other hierarchy, and GPUI alone sets its frame, hidden state and superview. |
 | `app/src/webview/windows.rs` | WebView2 through COM, child windows | The controller and its window are used on their thread while the webview lives. |
-| `app/src/win32.rs` | Window style and z-order of an `HWND` | The window is alive. |
+| `app/src/win32.rs` | Window style, z-order and minimized state of an `HWND`, CryptoAPI root enumeration and chain validation | The window is alive. The TLS usage identifier lives through chain construction. Each chain is freed once and certificate bytes are copied before enumeration releases the context. The store is closed once. |
 | `app/src/workbench/accessibility.rs` | Two `NSApplication` accessibility methods replaced at run time | The replacements have the signatures of the originals and call them for other attributes. The class of a value an accessibility client sets is checked before it is read. |
 | `app/src/workbench/dialogs.rs` | libc `uname` | The call writes only into the zeroed struct it is given; the strings are read from it without `unsafe`. |
 | `app/src/workbench/external_terminal/windows.rs` | `CreateProcessW`, process wait and exit query in the Windows test | The writable command line and terminated UTF-16 buffers live through creation. Each returned handle has one owner. The test holds its process handle through both calls. |
@@ -119,5 +119,5 @@ Notes on the checks:
 
 ## Known weak points
 
-- `app/src/main.rs::apply_shell_env` and `use_shared_memory_webview_frames` call `set_var` while the `launch` thread already runs. The thread reads no environment variable, so there is no race today. The fact is fragile: a later change to `app/src/launch.rs::listen` can break it without a compile error.
+- `app/src/main.rs::apply_shell_env` and `use_shared_memory_webview_frames` call `set_var` while the launch listener can already accept clients. Keep environment reads out of `app/src/launch.rs::listen` and `handle_client`. A later change can break this invariant without a compile error.
 - `app/src/touch_bar.rs` catches the `NSRangeException` KVO raises when a Touch Bar finder observation removes an observation the view does not hold. It relies on KVO raising that exception before it changes any observation and after it releases its registration lock, which Apple does not document. Protective libraries for iOS (XXShield, JJException) wrap the same method the same way, and the Touch Bar Macs of rscode#337 ran on after the catch.

@@ -178,6 +178,9 @@
 			"draftSaving": "Bản nháp này đang được lưu.",
 			"sourceActionStopped": "Lưu dưới dạng đã dừng vì không thể áp dụng một hành động nguồn cho bản nháp này một cách an toàn."
 		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "Không thể mở không gian làm việc '{0}'. Thư mục sao lưu '{1}' không khả dụng ({2}). Không gian làm việc hiện tại vẫn đang mở."
+		},
 		"vs/base/browser/ui/button/button": {
 			"button dropdown more actions": "Hành động khác..."
 		},

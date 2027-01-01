@@ -57,6 +57,19 @@ pub fn nls() -> &'static Nls {
     NLS.get_or_init(|| Nls::english("en"))
 }
 
+/// Standalone hosts lack the app's OS locale. Mirror base/node/nls.ts and use the user's locale
+/// for both, keeping the resolved language separate for platform.ts and vscode-nls.
+pub(crate) fn nls_config_json(nls: &Nls) -> String {
+    let languages = if nls.language == "en" { json!({}) } else { json!({ "*": nls.language }) };
+    json!({
+        "userLocale": nls.user_locale,
+        "osLocale": nls.user_locale,
+        "resolvedLanguage": nls.language,
+        "locale": nls.user_locale,
+        "availableLanguages": languages,
+    }).to_string()
+}
+
 /// `LanguagePacksCache.languagePacksFilePath`.
 pub fn language_packs_file(user_data: &Path) -> PathBuf {
     user_data.join("languagepacks.json")
@@ -197,3 +210,26 @@ pub fn built_in_bundle_path(user_data: &Path, id: &str, language: &str) -> Optio
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn nls_config_json_serializes_required_fields() {
+        let english: Value = serde_json::from_str(&nls_config_json(&Nls::english("en-US"))).unwrap();
+        assert_eq!(english["userLocale"], "en-US");
+        assert_eq!(english["osLocale"], "en-US");
+        assert_eq!(english["resolvedLanguage"], "en");
+        assert_eq!(english["locale"], "en-US");
+        assert_eq!(english["availableLanguages"], json!({}));
+        assert!(english.get("languagePack").is_none());
+
+        let nls = Nls { user_locale: "fr-CA".into(), language: "fr".into(), translations: Map::new() };
+        let french: Value = serde_json::from_str(&nls_config_json(&nls)).unwrap();
+        assert_eq!(french["locale"], "fr-CA");
+        assert_eq!(french["resolvedLanguage"], "fr");
+        assert_eq!(french["availableLanguages"], json!({ "*": "fr" }));
+        assert!(french.get("languagePack").is_none());
+    }
+}

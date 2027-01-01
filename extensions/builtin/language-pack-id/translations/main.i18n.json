@@ -178,6 +178,9 @@
 			"draftSaving": "Draf ini sedang disimpan.",
 			"sourceActionStopped": "Simpan Sebagai dihentikan karena tindakan sumber tidak dapat diterapkan dengan aman ke draf ini."
 		},
+		"rscode/workbench/workspaceEditing": {
+			"backupMoveFailed": "Tidak dapat membuka ruang kerja '{0}'. Folder cadangan '{1}' tidak tersedia ({2}). Ruang kerja saat ini masih terbuka."
+		},
 		"vs/base/browser/ui/button/button": {
 			"button dropdown more actions": "Tindakan Lainnya..."
 		},

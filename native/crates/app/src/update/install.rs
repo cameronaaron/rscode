@@ -29,6 +29,9 @@ pub fn running_bundle() -> Option<PathBuf> {
 /// Squirrel.Mac's `<bundle id>.ShipIt` cache folder: the download (`update`, removed at startup) and the helper's log.
 pub fn shipit_dir() -> PathBuf {
     let id = crate::product::get("darwinBundleIdentifier").as_str().expect("product.json has darwinBundleIdentifier");
+    if cfg!(windows) {
+        return std::env::temp_dir().join(format!("{id}.ShipIt"));
+    }
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(format!("Library/Caches/{id}.ShipIt"))
 }
 
@@ -278,3 +281,13 @@ fn run(command: &mut Command) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    #[test]
+    fn shipit_dir_is_absolute_inside_temp_on_windows() {
+        let dir = super::shipit_dir();
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+    }
+}

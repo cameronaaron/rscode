@@ -12,7 +12,7 @@ use gpui::{AsyncWindowContext, Context, PromptLevel, WeakEntity, Window};
 use serde_json::{Value, json};
 
 use super::Workbench;
-use super::backup_tracker::{BackupWorkspace, backup_home};
+use super::backup_tracker::{BackupWorkspace, backup_folder, backup_home};
 use super::file_dialogs::{WORKSPACE_EXTENSION, workspace_filter};
 use super::lifecycle::ShutdownReason;
 use crate::commands::Outcome;
@@ -373,9 +373,22 @@ impl Workbench {
             if stopped.await {
                 let Ok(operations) = workbench.update(cx, |workbench, cx| {
                     workbench.suspend_backups(true, cx);
-                    workbench.lifecycle.backups.text_operations()
+                    let backups = &mut workbench.lifecycle.backups;
+                    // A final text write can recreate a missing source directory with only that file.
+                    if backups.home.as_ref().is_some_and(|home| !home.is_dir()) {
+                        backups.invalidate_backup_versions();
+                    }
+                    backups.operations_before_move()
                 }) else { return };
                 futures::future::join_all(operations).await;
+                let Ok(text) = workbench.update(cx, |workbench, cx| workbench.backup_before_shutdown(cx)) else { return };
+                text.await;
+                // A concurrent shutdown can start another batch even while the timers are suspended.
+                while let Ok(operations) = workbench.update(cx, |workbench, _| workbench.lifecycle.backups.operations_before_move())
+                    && !operations.is_empty()
+                {
+                    futures::future::join_all(operations).await;
+                }
                 let _ = workbench.update_in(cx, |workbench, window, cx| {
                     workbench.do_enter_workspace(file, window, cx);
                     workbench.suspend_backups(false, cx);
@@ -386,8 +399,17 @@ impl Workbench {
     }
 
     fn do_enter_workspace(&mut self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let old_workspace = self.workspace().cloned();
         let workspace = Workspace::open(file.clone());
+        let user_data = cx.global::<crate::AppState>().user_data.clone();
+        let id = exthost::session::workspace_id(&workspace);
+        // The next launch finds backups by workspace id. Keep the old workspace and restart
+        // its host if we cannot use that exact folder (workspaceEditingService.ts `enterWorkspace`).
+        if let Err(error) = self.move_workspace_backups(&user_data, &id, &file) {
+            self.start_extension_hosts(window, cx);
+            self.notify_error(error);
+            return;
+        }
+        let old_workspace = self.workspace().cloned();
         if old_workspace.as_ref().is_some_and(|workspace| workspace.file.is_none())
             && let Err(error) = self.copy_workspace_settings(&file, |scope| scope == Scope::Window)
         {
@@ -396,18 +418,6 @@ impl Workbench {
         let before = self.model_creation_options();
         let change = self.settings.lock().unwrap().set_workspace(workspace.clone());
 
-        let user_data = cx.global::<crate::AppState>().user_data.clone();
-        let id = exthost::session::workspace_id(&workspace);
-        self.backup_before_shutdown();
-        if let Some(old_backups) = self.lifecycle.backups.home.take() {
-            let new_backups = backup_home(&user_data, BackupWorkspace::Workspace { id: &id, config: &file });
-            if old_backups.exists()
-                && let Err(error) = move_backups(&user_data, &old_backups, &new_backups)
-            {
-                eprintln!("[workspaces] moving the backups to {}: {error}", new_backups.display());
-            }
-            self.lifecycle.backups.home = Some(new_backups);
-        }
         if let Some(old_file) = old_workspace.and_then(|workspace| workspace.file) {
             delete_untitled_workspace(&user_data, &old_file);
         }
@@ -432,6 +442,25 @@ impl Workbench {
         crate::add_recently_opened(&mut self.shared_storage.lock().unwrap(), Some(&workspace), std::iter::empty());
         self.start_extension_hosts(window, cx);
         self.show_trust_modal_on_start(window, cx);
+    }
+
+    /// Called after joining the writes and before resuming the backup tracker.
+    pub(super) fn move_workspace_backups(&mut self, user_data: &Path, id: &str, file: &Path) -> Result<(), String> {
+        let backups = &mut self.lifecycle.backups;
+        let Some(old) = &backups.home else { return Ok(()) };
+        let new = backup_folder(user_data, id);
+        let moved = move_backups(user_data, old, &new).map_err(|error| {
+            crate::nls::localize_args(
+                "rscode/workbench/workspaceEditing#backupMoveFailed",
+                "Unable to open workspace '{0}'. The backup folder '{1}' is unavailable ({2}). The current workspace is still open.",
+                &[&file.to_string_lossy(), &new.to_string_lossy(), &error.to_string()],
+            )
+        })?;
+        if !moved {
+            backups.invalidate_backup_versions();
+        }
+        backups.home = Some(backup_home(user_data, BackupWorkspace::Workspace { id, config: file }));
+        Ok(())
     }
 
     /// DuplicateWorkspaceInNewWindowAction: an untitled workspace with this window's folders and its workspace
@@ -674,15 +703,42 @@ fn copy_storage(from: &storage::Storage, folder: &Path) -> std::io::Result<stora
 
 /// backupMainService.ts `moveBackupFolder`: the backups of the window's old workspace move to the new one; backups
 /// the new one already had become an empty window's (`convertToEmptyWindowBackup`), so none is lost.
-fn move_backups(user_data: &Path, from: &Path, to: &Path) -> std::io::Result<()> {
-    if to.exists() {
-        let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis());
-        let folder = millis.to_string();
-        std::fs::rename(to, user_data.join("Backups").join(&folder))?;
-        crate::backups::register(user_data, "emptyWindows", json!({ "backupFolder": folder }));
+/// Returns true for migrated backups, false for a fresh folder. An error leaves the window in its old workspace.
+fn move_backups(user_data: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+    let occupied = match std::fs::metadata(to) {
+        Ok(metadata) if metadata.is_dir() => true,
+        Ok(_) => return Err(std::io::ErrorKind::NotADirectory.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if occupied {
+        if from == to {
+            return Ok(true);
+        }
+        let root = user_data.join("Backups");
+        let mut millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis());
+        // Never turn a missing empty-window source into an apparent successful move.
+        let recovery = loop {
+            let candidate = root.join(millis.to_string());
+            if candidate != from && !candidate.try_exists()? {
+                break candidate;
+            }
+            millis += 1;
+        };
+        std::fs::rename(to, recovery)?;
+        crate::backups::register(user_data, "emptyWindows", json!({ "backupFolder": millis.to_string() }));
     }
     std::fs::create_dir_all(to.parent().expect("in Backups"))?;
-    std::fs::rename(from, to)
+    if from != to && from.is_dir() {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(true),
+            Err(error) => eprintln!("[workspaces] moving the backups to {}: {error}", to.display()),
+        }
+    }
+    // A missing or locked source can be rebuilt, but only in a folder we can claim exclusively.
+    // In particular, do not accept a directory that appeared after we set the previous one aside.
+    std::fs::create_dir(to)?;
+    Ok(false)
 }
 
 /// `extUri.isEqual` of two folders: their comparison keys.

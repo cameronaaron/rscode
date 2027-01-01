@@ -280,8 +280,8 @@ struct BackLayer {
     last_scroll: Value,
     /// `_getResourceRootsCache`, to which the bound kernel's extension folder is added.
     resource_roots: Vec<std::path::PathBuf>,
-    /// backLayerWebView.ts `_currentKernel` (its id) and `_preloadsCache` (webview URIs).
-    kernel: Option<String>,
+    /// backLayerWebView.ts `_currentKernel` (its host's start and its id) and `_preloadsCache` (webview URIs).
+    kernel: Option<(u32, String)>,
     preloaded: HashSet<String>,
 }
 
@@ -398,17 +398,19 @@ impl Workbench {
     fn load_kernel_preloads(&mut self, tab: u32, notebook: &str) -> bool {
         let Some(model) = self.host.notebooks.model(notebook) else { return true };
         let kernel = self.host.notebooks.kernels.matching(&model.view_type, notebook).1.cloned();
-        let had_preloads = |id: &str| self.host.notebooks.kernels.kernels.iter().any(|kernel| kernel.id == id && !kernel.preloads.is_empty());
         let Some(view) = self.notebook_views.views.get_mut(&tab) else { return false };
         let Some(back_layer) = view.webview.as_mut() else { return false };
-        if back_layer.kernel == kernel.as_ref().map(|kernel| kernel.id.clone()) {
+        // backLayerWebView.ts compares kernel objects: one of a new host is another kernel, whatever its id.
+        let bound = kernel.as_ref().map(|kernel| (self.extension_host_starts, kernel.id.clone()));
+        if back_layer.kernel == bound {
             return true;
         }
-        if back_layer.kernel.as_deref().is_some_and(had_preloads) {
+        // A host restart clears the kernels first, so the old kernel's own list cannot tell.
+        if !back_layer.preloaded.is_empty() {
             view.webview = None;
             return false;
         }
-        back_layer.kernel = kernel.as_ref().map(|kernel| kernel.id.clone());
+        back_layer.kernel = bound;
         let Some(kernel) = kernel else { return true };
         let mut roots = back_layer.resource_roots.clone();
         roots.extend(uri_parts(&kernel.extension_location).ok().and_then(|(scheme, path)| (scheme == "file" && path.is_absolute()).then_some(path)));
@@ -663,9 +665,13 @@ impl Workbench {
             return;
         }
         self.host.notebooks.renderer_messages.insert(renderer_id.clone(), vec![(editor_id, message)]);
+        let start = self.extension_host_starts;
         cx.spawn(async move |workbench, cx| {
             let _ = activation.await;
             workbench.update(cx, |workbench, _| {
+                if !workbench.is_current_host(start) {
+                    return;
+                }
                 for (editor_id, message) in workbench.host.notebooks.renderer_messages.remove(&renderer_id).expect("queued above") {
                     workbench.host.send("ExtHostNotebookRenderers", "$postRendererMessage", vec![json!(editor_id), json!(renderer_id), message]);
                 }

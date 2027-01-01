@@ -236,6 +236,143 @@ fn a_disposed_document_drops_its_undo_stack(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_reopened_custom_document_requires_a_new_backup_even_at_the_same_edit_count(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    let uri = resource(&dir);
+    host_event(&workbench, "$onContentChange", vec![uri.clone(), json!(VIEW_TYPE)], cx);
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    answer(next(&receiver, "$backup"), json!("original"), cx);
+    let reopen = |w: &mut Workbench, cx: &mut Context<Workbench>| {
+        w.custom_document_disposed(&uri, VIEW_TYPE);
+        w.custom_document_created(uri.clone(), VIEW_TYPE.into(), true, false, cx);
+        w.change_custom_document_content(&uri, VIEW_TYPE, cx);
+    };
+    let stale = workbench.update(cx, |w, cx| {
+        let covered = w.backup_documents_before_shutdown(cx).now_or_never().expect("the original has a backup");
+        assert!(w.document_backups_current(&covered));
+        reopen(w, cx);
+        assert!(!w.document_backups_current(&covered));
+        w.backup_documents_before_shutdown(cx)
+    });
+    let old = next(&receiver, "$backup");
+    workbench.update(cx, |w, cx| {
+        reopen(w, cx);
+        w.suspend_backups(true, cx);
+    });
+    cx.run_until_parked();
+    let stale = stale.now_or_never().expect("a stale provider cannot block shutdown");
+    assert!(!workbench.read_with(cx, |w, _| w.document_backups_current(&stale)));
+    let retry = workbench.update(cx, |w, cx| w.backup_documents_before_shutdown(cx));
+    answer(next(&receiver, "$backup"), json!("replacement"), cx);
+    answer(old, json!("late"), cx);
+    let covered = retry.now_or_never().unwrap();
+    let home = workbench.update(cx, |w, cx| {
+        assert!(w.document_backups_current(&covered));
+        w.suspend_backups(false, cx);
+        w.lifecycle.backups.home.clone().unwrap()
+    });
+    let saved = backups::resolve(&backups::list(&home)[0]).unwrap();
+    assert_eq!(saved.meta.unwrap()["backupId"], "replacement");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn reverting_a_custom_document_cancels_the_pending_backup_and_its_late_reply(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    host_event(&workbench, "$onContentChange", vec![resource(&dir), json!(VIEW_TYPE)], cx);
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let backup = next(&receiver, "$backup");
+    run(&workbench, "workbench.action.files.revert", cx);
+    next(&receiver, "$revert");
+    assert!(!active_dirty(&workbench, cx));
+    assert!(workbench.read_with(cx, |w, _| w.lifecycle.backups.operations_before_move().is_empty()));
+    answer(backup, json!("late"), cx);
+    let home = workbench.read_with(cx, |w, _| w.lifecycle.backups.home.clone().unwrap());
+    assert!(backups::list(&home).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn a_custom_document_reverted_during_its_shutdown_backup_does_not_veto_quit(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    host_event(&workbench, "$onContentChange", vec![resource(&dir), json!(VIEW_TYPE)], cx);
+    let shutdown = workbench.update(cx, |w, cx| w.backup_documents_before_shutdown(cx));
+    next(&receiver, "$backup");
+    run(&workbench, "workbench.action.files.revert", cx);
+    next(&receiver, "$revert");
+    assert!(!active_dirty(&workbench, cx));
+    let covered = shutdown.now_or_never().expect("the revert cancels the backup");
+    assert!(workbench.read_with(cx, |w, _| w.document_backups_current(&covered)), "no dirty document is left to back up");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn an_older_custom_save_does_not_clear_a_later_content_change(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    host_event(&workbench, "$onContentChange", vec![resource(&dir), json!(VIEW_TYPE)], cx);
+    run(&workbench, "workbench.action.files.save", cx);
+    let saving = next(&receiver, "$onSave");
+    host_event(&workbench, "$onContentChange", vec![resource(&dir), json!(VIEW_TYPE)], cx);
+    answer(saving, Value::Null, cx);
+    assert!(active_dirty(&workbench, cx));
+    run(&workbench, "workbench.action.files.save", cx);
+    answer(next(&receiver, "$onSave"), Value::Null, cx);
+    assert!(!active_dirty(&workbench, cx));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn workspace_backup_move_waits_for_custom_writes_and_invalidates_old_replies(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let user = dir.join("user");
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    host_event(&workbench, "$onDidEdit", vec![resource(&dir), json!(VIEW_TYPE), json!(1), json!("Edit")], cx);
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let backup = next(&receiver, "$backup");
+    let (shutdown, moving) = workbench.update(cx, |w, cx| {
+        w.suspend_backups(true, cx);
+        let tracker = &w.lifecycle.backups;
+        (tracker.custom_operations().pop().unwrap(), tracker.operations_before_move().pop().unwrap())
+    });
+    assert!(moving.clone().now_or_never().is_none());
+    answer(backup, json!("first"), cx);
+    assert!(moving.now_or_never().is_some());
+    assert!(shutdown.now_or_never().is_some());
+    workbench.update(cx, |w, cx| {
+        let covered = w.backup_documents_before_shutdown(cx).now_or_never().expect("already backed up");
+        assert!(w.document_backups_current(&covered));
+        std::fs::rename(w.lifecycle.backups.home.as_ref().unwrap(), dir.join("disconnected")).unwrap();
+        w.move_workspace_backups(&user, "next", &dir.join("next.code-workspace")).unwrap();
+        assert!(!w.document_backups_current(&covered), "a concurrent shutdown cannot rely on the old folder");
+        w.suspend_backups(false, cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    answer(next(&receiver, "$backup"), json!("second"), cx);
+    let saved = backups::resolve(&backups::list(&user.join("Backups/next"))[0]).unwrap();
+    assert_eq!(saved.meta.unwrap()["backupId"], "second");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
 fn a_dirty_document_backs_up_and_opens_from_its_backup(cx: &mut TestAppContext) {
     let dir = scratch();
     let resource = resource(&dir);

@@ -485,6 +485,7 @@ pub fn flush_all() {
     for database in open_databases() {
         database.flush(OPEN_BUSY_TIMEOUT);
     }
+    state::flush_all();
 }
 
 /// The changes this process made to the file go to it now, so that a storage which reads it next has those of the others.

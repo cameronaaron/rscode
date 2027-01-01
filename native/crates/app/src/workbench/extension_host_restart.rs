@@ -21,6 +21,7 @@ use super::Workbench;
 use super::host_requests::uri_parts;
 use crate::commands::Outcome;
 use crate::extension_host_start::HostStart;
+use crate::host_sync::HostSync;
 use crate::main_thread::{HostEvent, HostRequest};
 use crate::markers::ReadOptions;
 use crate::notifications::Severity;
@@ -153,6 +154,18 @@ impl Workbench {
         self.language_features = Default::default();
         self.register_builtin_providers();
         self.folding_providers = Default::default();
+        // mainThreadNotebookDocuments.ts disposes its references along with the host's providers.
+        // Keep kernel bindings and the request counter so late replies cannot reuse a request id.
+        self.notebook_views.status_bars = Default::default();
+        self.notebook_variables.host_stopped();
+        let notebooks = &mut self.host.notebooks;
+        notebooks.held.clear();
+        notebooks.serializers.clear();
+        notebooks.renderer_messages.clear();
+        notebooks.kernels.kernels.clear();
+        notebooks.kernels.running.clear();
+        notebooks.kernels.executions.clear();
+        notebooks.kernels.variable_requests.clear();
         self.scm_extension_host_stopping();
         self.scm.model = Default::default();
         self.sync_scm_repository_menus();
@@ -234,16 +247,50 @@ impl Workbench {
             self.extension_host_started(cx);
             return;
         };
-        let (start, mut host) = HostStart::new(self.theme.kind, &self.languages);
+        let (start, host) = HostStart::new(self.theme.kind, &self.languages);
+        self.replace_host(host);
+        let development = self.development_without_tests();
+        drop(self.spawn_extension_host(start, launch, development, window, cx));
+    }
+
+    /// Move the window's live state into a fresh connection after `stop_extension_host`.
+    fn replace_host(&mut self, mut host: HostSync) {
         host.configuration_scopes = self.host.configuration_scopes;
         host.untitled_names_from_content = self.host.untitled_names_from_content;
         host.search_tabs = std::mem::take(&mut self.host.search_tabs);
         host.terminal_tabs = std::mem::take(&mut self.host.terminal_tabs);
         host.walkthrough_tabs = std::mem::take(&mut self.host.walkthrough_tabs);
+        // The workbench owns the models and tabs. The old host's references, provider replies
+        // and record of the documents and editors it saw stay behind.
+        let old = &mut self.host.notebooks;
+        let notebooks = &mut host.notebooks;
+        notebooks.models = std::mem::take(&mut old.models);
+        notebooks.editors = std::mem::take(&mut old.editors);
+        for editor in &mut notebooks.editors {
+            editor.visible_ranges = None;
+            editor.sent_selections.clear();
+        }
+        notebooks.kernels = std::mem::take(&mut old.kernels);
+        notebooks.interactives = std::mem::take(&mut old.interactives);
+        notebooks.interactives.retain(|interactive| interactive.shown);
+        notebooks.most_recent_repl = old.most_recent_repl.take().filter(|key| notebooks.interactives.iter().any(|interactive| interactive.repl && interactive.notebook == *key));
+        notebooks.interactive_window_open = old.interactive_window_open;
         self.host = host;
+        // MainThreadNotebooksAndEditors._updateState: publish notebooks before their cell documents.
+        self.send_notebook_changes();
         self.send_host_changes();
-        let development = self.development_without_tests();
-        drop(self.spawn_extension_host(start, launch, development, window, cx));
+        // The initial notebook delta has no dirty bit. Replay the same events as add_notebook.
+        for index in 0..self.host.notebooks.models.len() {
+            let model = &self.host.notebooks.models[index];
+            if model.dirty {
+                self.host.send("ExtHostNotebookDocuments", "$acceptDirtyStateChanged", vec![model.uri.clone(), Value::Bool(true)]);
+            }
+            let event = format!("onNotebook:{}", model.view_type);
+            drop(self.host.activate_by_event(&event));
+        }
+        if !self.host.notebooks.models.is_empty() {
+            drop(self.host.activate_by_event("onNotebook:*"));
+        }
     }
 }
 

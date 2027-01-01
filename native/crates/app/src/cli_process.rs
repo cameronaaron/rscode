@@ -302,7 +302,7 @@ fn uninstall_extensions(user: &UserExtensions, system: &[ScannedExtension], inpu
 fn locate_extensions(user: &UserExtensions, system: &[ScannedExtension], ids: &[String], out: &mut dyn Write) -> anyhow::Result<()> {
     let installed: Vec<ScannedExtension> = system.iter().cloned().chain(user.scan()?).collect();
     for id in ids {
-        for extension in installed.iter().filter(|extension| extension.id.to_lowercase() == *id) {
+        for extension in installed.iter().filter(|extension| extension.id.eq_ignore_ascii_case(id)) {
             writeln!(out, "{}", extension.location.display())?;
         }
     }
@@ -311,7 +311,7 @@ fn locate_extensions(user: &UserExtensions, system: &[ScannedExtension], ids: &[
 
 /// cliProcessMain.ts `asExtensionIdOrVSIX`.
 fn is_vsix(input: &str) -> bool {
-    input.to_lowercase().ends_with(".vsix")
+    input.as_bytes().last_chunk::<5>().is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".vsix"))
 }
 
 pub(crate) fn string_list(value: &serde_json::Value) -> Vec<String> {
@@ -324,3 +324,32 @@ fn version(extension: &ScannedExtension) -> &str {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod case_tests {
+    #[test]
+    fn vsix_extension_check_is_case_insensitive() {
+        assert!(super::is_vsix("plugin.vsix"));
+        assert!(super::is_vsix("C:\\tmp\\PLUGIN.VSIX"));
+        assert!(super::is_vsix(".vsix"));
+        assert!(super::is_vsix("./.VSIX"));
+        assert!(!super::is_vsix("vsix"));
+        assert!(!super::is_vsix("a\u{00e9}"));
+        assert!(!super::is_vsix("ms-python.python"));
+    }
+
+    #[test]
+    fn locate_extensions_matches_mixed_case_ids() {
+        let dir = std::env::temp_dir().join(format!("rscode-cli-locate-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ext_dir = dir.join("builtin/git");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("package.json"), r#"{"name":"git","publisher":"vscode","version":"1.0.0","engines":{"vscode":"^1.0.0"}}"#).unwrap();
+        let system = vec![exthost::scan::scan_extension(&ext_dir, true).unwrap()];
+        let user = exthost::extension_management::UserExtensions::new(dir.join("user"), "1.151.0");
+        let mut out = Vec::new();
+        super::locate_extensions(&user, &system, &["VSCode.Git".to_owned()], &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{}\n", ext_dir.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
