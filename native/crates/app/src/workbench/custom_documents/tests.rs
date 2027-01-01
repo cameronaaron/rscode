@@ -765,7 +765,7 @@ fn a_saved_copy_whose_custom_editor_fails_to_start_shows_the_error(cx: &mut Test
         workbench.update_setting("workbench.editorAssociations", json!({ "*.bin": VIEW_TYPE }));
         workbench.open_file(dir.join("folder/a.txt"), true, window, cx);
         let tab = workbench.editors.active_tab().unwrap().model_id;
-        workbench.replace_tab_with_file(workbench.editors.id, tab, &dir.join("folder/a.bin"), window, cx);
+        workbench.replace_tab_with_file(tab, &dir.join("folder/a.bin"), window, cx);
         tab
     });
     custom_editor_activation(&receiver).reply.unwrap().send(Err(json!({ "message": "activation failed" }))).unwrap();
@@ -802,7 +802,7 @@ fn a_saved_copy_s_custom_editor_takes_the_place_of_the_tab(cx: &mut TestAppConte
         workbench.update_in(cx, |workbench, window, cx| {
             workbench.editors.activate(replaced);
             let tab = workbench.editors.active_tab().unwrap().model_id;
-            workbench.replace_tab_with_file(group, tab, &dir.join("folder/a.bin"), window, cx);
+            workbench.replace_tab_with_file(tab, &dir.join("folder/a.bin"), window, cx);
         });
         cx.run_until_parked();
         workbench.read_with(cx, |workbench, _| {
@@ -814,6 +814,28 @@ fn a_saved_copy_s_custom_editor_takes_the_place_of_the_tab(cx: &mut TestAppConte
             assert!(workbench.editors.locked.contains(&group));
         });
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The tab moves to another group while its custom editor's extension starts: the editor takes its place there.
+#[gpui::test]
+fn a_saved_copy_s_custom_editor_follows_the_tab_that_moved(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    contribute_editor(&workbench, cx);
+    std::fs::write(dir.join("folder/a.txt"), "a").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_setting("workbench.editorAssociations", json!({ "*.bin": VIEW_TYPE }));
+        workbench.open_file(dir.join("folder/a.txt"), true, window, cx);
+        let tab = workbench.editors.active_tab().unwrap().model_id;
+        workbench.replace_tab_with_file(tab, &dir.join("folder/a.bin"), window, cx);
+    });
+    crate::workbench::editor_groups::tests::move_active_editor_to_another_group(&workbench, cx);
+    register_provider(&workbench, cx);
+    workbench.read_with(cx, |workbench, _| {
+        let schemes = |group| workbench.editors.group_tabs(group).0.iter().map(|tab| tab.document().scheme.clone()).collect::<Vec<_>>();
+        assert_eq!(workbench.groups_in_grid_order().into_iter().map(schemes).collect::<Vec<_>>(), [["untitled"], [WEBVIEW_PANEL_SCHEME]]);
+    });
     let _ = std::fs::remove_dir_all(dir);
 }
 

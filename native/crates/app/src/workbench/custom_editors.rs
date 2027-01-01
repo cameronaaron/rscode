@@ -78,7 +78,8 @@ enum PendingPlacement {
     Default,
     /// Resolve a fresh column from the source group and tab only once the provider is ready.
     Group(u32, u32),
-    Replace(u32, u32),
+    /// The tab can move to another group while its replacement starts.
+    Replace(u32),
 }
 
 struct PendingOpen {
@@ -594,8 +595,7 @@ impl Workbench {
         let group = self.editors.id;
         let options = json!({ "preserveFocus": preserve_focus });
         if editor_id != TEXT_EDITOR_ID && !own_tab {
-            let replaces = self.editors.active_tab().map(|tab| (group, tab.model_id));
-            let placement = replaces.map_or(PendingPlacement::Default, |(group, tab)| PendingPlacement::Replace(group, tab));
+            let placement = self.editors.active_tab().map_or(PendingPlacement::Default, |tab| PendingPlacement::Replace(tab.model_id));
             return self.queue_custom_editor(editor_id.to_owned(), resource.clone(), diff, options, placement, window, cx);
         }
         let notebook_dirty = self.active_notebook_editor().and_then(|editor| self.host.notebooks.model(&editor.notebook)).is_some_and(|model| model.dirty);
@@ -632,12 +632,9 @@ impl Workbench {
 
     /// editorService.ts `save`: the file a Save As made replaces the tab, pinned, in the editor its name resolves to. As in
     /// editorGroupView.ts `replaceEditors`, only the group's active editor has its replacement shown and focused.
-    pub(super) fn replace_tab_with_file(&mut self, group: u32, tab: u32, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn replace_tab_with_file(&mut self, tab: u32, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(group) = self.editors.group_of_tab(tab) else { return };
         let active_group = self.editors.id;
-        // `group_tabs` answers the active group for one that has closed.
-        if group != active_group && self.editors.group(group).is_none() {
-            return;
-        }
         let (tabs, active) = self.editors.group_tabs(group);
         let Some(index) = tabs.iter().position(|editor| editor.model_id == tab) else { return };
         let shown_tab = active.filter(|active| *active != index).map(|active| tabs[active].model_id);
@@ -649,12 +646,12 @@ impl Workbench {
         {
             // Its serializer answers later: the tab stays until there is a notebook to show in its place.
             let target = target.to_path_buf();
-            return self.resolve_notebook_then(resource, view_type.clone(), window, cx, move |workbench, window, cx| workbench.replace_tab_with_file(group, tab, &target, window, cx));
+            return self.resolve_notebook_then(resource, view_type.clone(), window, cx, move |workbench, window, cx| workbench.replace_tab_with_file(tab, &target, window, cx));
         }
         let custom = custom.filter(|view_type| !self.is_notebook_type(view_type));
         if let Some(view_type) = custom.filter(|view_type| !self.exceeds_max_file_size(view_type, &[("file", target)])) {
             // Its extension may have to start first.
-            if let Outcome::Pending(opened) = self.queue_custom_editor(view_type, resource, None, options, PendingPlacement::Replace(group, tab), window, cx) {
+            if let Outcome::Pending(opened) = self.queue_custom_editor(view_type, resource, None, options, PendingPlacement::Replace(tab), window, cx) {
                 cx.spawn(async move |workbench, cx| {
                     let Ok(Err(error)) = opened.await else { return };
                     let _ = workbench.update(cx, |workbench, cx| {
@@ -1062,11 +1059,12 @@ impl Workbench {
                 workbench.show_custom_editor(view_type, resource, options, later_group, window, cx)
             });
         }
-        let PendingPlacement::Replace(group, tab) = open.placement else { return self.show_custom_editor_input(open, window, cx) };
+        let PendingPlacement::Replace(tab) = open.placement else { return self.show_custom_editor_input(open, window, cx) };
+        let group = self.editors.group_of_tab(tab)
+            .ok_or_else(|| serialized_error(&crate::nls::localize_args("rscode/workbench/errors#replacedEditorClosed", "The editor to replace was closed", &[])))?;
         let active_group = self.editors.id;
         let (tabs, active) = self.editors.group_tabs(group);
-        let index = tabs.iter().position(|editor| editor.model_id == tab).filter(|_| group == active_group || self.editors.group(group).is_some())
-            .ok_or_else(|| serialized_error(&crate::nls::localize_args("rscode/workbench/errors#replacedEditorClosed", "The editor to replace was closed", &[])))?;
+        let index = tabs.iter().position(|editor| editor.model_id == tab).expect("the tab's own group");
         let previous_tab = active.filter(|active| *active != index).map(|active| tabs[active].model_id);
         let sticky = tabs[index].sticky;
         let notebook_dirty = self.host.notebooks.editor(tab).and_then(|editor| self.host.notebooks.model(&editor.notebook)).is_some_and(|model| model.dirty);

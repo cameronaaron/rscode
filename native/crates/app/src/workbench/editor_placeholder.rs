@@ -131,6 +131,9 @@ impl Workbench {
         let Some(index) = self.editors.editors.iter().position(|editor| editor.document().is_on_disk(scheme, path)) else { return };
         let document = self.read_file_editor_document(scheme, path, unlimited, as_text);
         self.editors.reload(index, document);
+        if unlimited {
+            self.text_files.unlimited.insert((scheme.to_owned(), path.to_path_buf()));
+        }
         self.editors_changed(cx);
         cx.notify();
     }

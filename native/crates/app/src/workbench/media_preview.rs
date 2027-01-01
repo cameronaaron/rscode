@@ -316,28 +316,33 @@ impl Workbench {
                     Err(_) => return,
                 }
             };
-            let aliases = if matches!(copied, Ok(true)) {
-                let Ok(aliases) = workbench.update(cx, |w, cx| w.copied_file_aliases(&target, cx)) else { return };
-                aliases.await
-            } else {
-                Vec::new()
-            };
+            // Every window learns of the copy before its claim ends: another window's save would otherwise write over it.
+            let mut windows = Vec::new();
+            if matches!(copied, Ok(true)) {
+                let open: Vec<gpui::Entity<Workbench>> = cx.update(|cx| cx.windows().into_iter().filter_map(|window| window.downcast::<Workbench>()).filter_map(|window| window.entity(cx).ok()).collect());
+                for window in open {
+                    let aliases = window.update(cx, |w, cx| w.copied_file_aliases(&target, cx)).await;
+                    windows.push((window, aliases));
+                }
+            }
+            for (window, aliases) in windows {
+                window.update(cx, |w, cx| {
+                    w.file_copied_over(&target, cx);
+                    for alias in aliases {
+                        w.file_copied_over(&alias, cx);
+                    }
+                });
+            }
             drop(saving);
             let saved = copied.is_ok();
             let _ = workbench.update(cx, |workbench, cx| match copied {
                 // The same file, possibly through a hard link. Nothing to reload or replace.
                 Ok(false) => {}
-                Ok(true) => {
-                    workbench.file_copied_over(&target, cx);
-                    for alias in aliases {
-                        workbench.file_copied_over(&alias, cx);
+                Ok(true) => workbench.in_window(cx, move |workbench, window, cx| {
+                    if let Some(tab) = tab {
+                        workbench.replace_tab_with_file(tab, &target, window, cx);
                     }
-                    workbench.in_window(cx, move |workbench, window, cx| {
-                        if let Some(tab) = tab && let Some(group) = workbench.editors.group_of_tab(tab) {
-                            workbench.replace_tab_with_file(group, tab, &target, window, cx);
-                        }
-                    });
-                }
+                }),
                 Err(error) => workbench.notify_copy_failed(&target, &error, cx),
             });
             let _ = sender.send(saved);
@@ -1356,8 +1361,7 @@ pub(super) mod tests {
         }
 
         workbench.update_in(cx, |workbench, window, cx| {
-            let tab = workbench.editors.active_tab().unwrap().model_id;
-            workbench.replace_tab_with_file(u32::MAX - 7, tab, &dir.join("b.txt"), window, cx);
+            workbench.replace_tab_with_file(u32::MAX - 7, &dir.join("b.txt"), window, cx);
         });
         cx.run_until_parked();
         assert_eq!(names(first, cx), (tabs("d.png"), Some(0), true));
@@ -1565,6 +1569,69 @@ pub(super) mod tests {
         cx.run_until_parked();
         assert_eq!(std::fs::read_to_string(dir.join("dirty.txt")).unwrap(), "image");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Another window's clean text follows the copy. Its unsaved text, under any name of the file, is a save conflict,
+    /// though the copy has the size of the file it replaced.
+    #[gpui::test]
+    fn save_as_over_a_file_open_in_another_window(cx: &mut gpui::TestAppContext) {
+        for (case, text) in [("clean", "image"), ("edited", "mine!"), #[cfg(unix)] ("link", "mine!")] {
+            let dir = save_as_folder(&format!("save-as-other-window-{case}"), &[("a.png", "image"), ("b.txt", "older")]);
+            let target = dir.join("b.txt");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("b.txt", dir.join("link.txt")).unwrap();
+            let path = if case == "link" { dir.join("link.txt") } else { target.clone() };
+            let edited = case != "clean";
+            let other = cx.add_window(|_, cx| save_as_workbench(cx));
+            other.update(cx, |other, window, cx| {
+                other.open_file(path.clone(), true, window, cx);
+                if edited {
+                    other.update_model("file", &path, text, false, cx);
+                }
+            }).unwrap();
+            let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.open_file(dir.join("a.png"), true, window, cx);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| Some(target.clone()));
+            cx.run_until_parked();
+            other.update(cx, |other, window, cx| {
+                let model = other.editors.model("file", &path).unwrap();
+                assert_eq!((model.document().lines.concat(), model.is_dirty()), (text.to_owned(), edited), "{case}");
+                drop(other.execute_command("workbench.action.files.save", Vec::new(), window, cx));
+            }).unwrap();
+            cx.run_until_parked();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "image", "{case}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The copied text replaces the target's binary placeholder, in the preview's group and in another one.
+    #[gpui::test]
+    fn save_as_over_a_binary_file_shows_the_copied_text(cx: &mut gpui::TestAppContext) {
+        for split in [false, true] {
+            let dir = save_as_folder(&format!("save-as-binary-{split}"), &[("a.png", "image"), ("b.txt", "a\0\0\0b")]);
+            let target = dir.join("b.txt");
+            let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.open_file(target.clone(), true, window, cx);
+                assert!(workbench.editors.active().unwrap().document().open_error.is_some());
+                if split {
+                    let second = workbench.add_group_beside(crate::editor_grid::Direction::Right);
+                    workbench.focus_group(second, window, cx);
+                }
+                workbench.open_file(dir.join("a.png"), true, window, cx);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| Some(target.clone()));
+            cx.run_until_parked();
+            workbench.read_with(cx, |workbench, _| {
+                let texts: Vec<_> = workbench.editors.all_tabs().map(|tab| (tab.document().open_error.clone(), tab.document().lines.concat())).collect();
+                assert_eq!(texts, vec![(None, "image".to_owned()); if split { 2 } else { 1 }]);
+            });
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// A preview copied onto a text file in another group opens the same binary placeholder in both groups.

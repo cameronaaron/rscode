@@ -151,6 +151,8 @@ pub(super) struct TextFiles {
     /// textFileEditorModel.ts `preferredLanguageId`: models whose language was picked, which `files.associations`
     /// leaves alone.
     pub preferred_languages: HashSet<(String, PathBuf)>,
+    /// Models opened with Open Anyway: a reload does not ask about their size again.
+    pub(super) unlimited: HashSet<(String, PathBuf)>,
     /// `TextFileEditorModelState.ORPHAN`: models whose file is gone.
     pub orphaned: HashSet<PathBuf>,
     /// textFileSaveErrorHandler.ts `messages`: the save error notification of each model by URI.
@@ -337,7 +339,11 @@ impl Workbench {
     /// empty model with its `OpenError`, which the editor placeholder shows.
     pub(super) fn read_file_editor_document(&mut self, scheme: &str, path: &Path, unlimited: bool, as_text: bool) -> TextDocument {
         let limit = if unlimited { u64::MAX } else { self.file_editor_limit(path) };
-        let EditorFile { stat, bytes } = match read_editor_file(path, limit, as_text, None) {
+        self.file_editor_document(scheme, path, read_editor_file(path, limit, as_text, None), as_text)
+    }
+
+    fn file_editor_document(&mut self, scheme: &str, path: &Path, read: Result<Option<EditorFile>, OpenError>, as_text: bool) -> TextDocument {
+        let EditorFile { stat, bytes } = match read {
             Ok(Some(file)) => file,
             Ok(None) => unreachable!("an initial read has no previous stat"),
             Err(error) => return self.file_placeholder(scheme, path, error),
@@ -1135,6 +1141,7 @@ impl Workbench {
         self.text_files.stats.retain(|key, _| models.contains(key));
         self.text_files.orphaned.retain(|path| models.iter().any(|(scheme, open)| on_disk(scheme) && open == path));
         self.text_files.preferred_languages.retain(|key| models.contains(key));
+        self.text_files.unlimited.retain(|key| models.contains(key));
         self.text_files.reload_generations.retain(|key, _| models.contains(key));
         self.watch_visible_file();
         let shown = self.editors.active().map(|editor| editor.model_id);
@@ -1327,7 +1334,7 @@ impl Workbench {
     pub(super) fn copied_file_aliases(&self, path: &Path, cx: &Context<Self>) -> gpui::Task<Vec<PathBuf>> {
         let others: HashSet<_> = self.editors.all_editors().filter_map(|editor| {
             let document = editor.document();
-            (on_disk(&document.scheme) && document.open_error.is_none() && document.path != path && unc_save_path(&document.path) == unc_save_path(path))
+            (on_disk(&document.scheme) && document.path != path && unc_save_path(&document.path) == unc_save_path(path))
                 .then(|| document.path.clone())
         }).collect();
         if others.is_empty() {
@@ -1344,16 +1351,45 @@ impl Workbench {
     }
 
     /// A copy replaced the file: a clean model reads it again, as `TextFileEditorInput.resolve` reloads the model it opens.
-    /// Unsaved text stays, and its next save finds the file changed.
+    /// Unsaved text stays, and its next save finds the file changed. A placeholder shows the new file.
     pub(super) fn file_copied_over(&mut self, path: &Path, cx: &mut Context<Self>) {
         for scheme in ["file", files::user_data::SCHEME] {
-            if self.editors.model(scheme, path).is_none_or(|model| model.document().open_error.is_some()) {
+            let Some(model) = self.editors.model(scheme, path) else { continue };
+            if model.document().open_error.is_some() {
+                self.reload_placeholder(scheme, path, cx);
                 continue;
             }
             // No file has this stat. The copy can have the one last seen: on macOS it keeps the source's time.
             self.text_files.stats.insert((scheme.into(), path.to_path_buf()), MISSING_TARGET);
             self.reload_model(scheme, path, cx);
         }
+    }
+
+    fn reload_placeholder(&mut self, scheme: &str, path: &Path, cx: &mut Context<Self>) {
+        let limit = self.file_editor_limit(path);
+        let key = (scheme.to_string(), path.to_path_buf());
+        let generation = self.text_files.begin_reload(&key);
+        let path = key.1.clone();
+        cx.spawn(async move |workbench, cx| {
+            let read = cx.background_executor().spawn(async move { read_editor_file(&path, limit, false, None) }).await;
+            let _ = workbench.update(cx, |workbench, cx| {
+                if workbench.text_files.reload_generations.get(&key) != Some(&generation) {
+                    return;
+                }
+                let (scheme, path) = (&key.0, &key.1);
+                // The copy can open as text in another group during the read.
+                if !workbench.editors.resolve_placeholder_from_open(scheme, path) {
+                    if workbench.editors.model(scheme, path).is_none_or(|model| model.is_dirty()) {
+                        return;
+                    }
+                    let document = workbench.file_editor_document(scheme, path, read, false);
+                    workbench.editors.resolve_placeholder(document);
+                }
+                workbench.editors_changed(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// textFileEditorModel.ts `resolveFromFile`: remember the version before reading. A copy and its watcher event
@@ -1364,8 +1400,8 @@ impl Workbench {
         let version = model.text_model().version_id;
         let encoding = model.document().encoding.clone();
         let as_text = model.document().language_id == BINARY_TEXT_FILE_MODE;
-        let limit = self.file_editor_limit(path);
         let key = (scheme.to_string(), path.to_path_buf());
+        let limit = if self.text_files.unlimited.contains(&key) { u64::MAX } else { self.file_editor_limit(path) };
         let known = self.text_files.stats.get(&key).copied();
         let generation = self.text_files.begin_reload(&key);
         let path = key.1.clone();

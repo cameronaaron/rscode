@@ -543,7 +543,7 @@ fn a_notebook_replaces_the_saved_tab_once_it_is_resolved(cx: &mut TestAppContext
         }
         w.editors.activate(0);
         let tab = w.editors.active_tab().unwrap().model_id;
-        w.replace_tab_with_file(w.editors.id, tab, &path, window, cx);
+        w.replace_tab_with_file(tab, &path, window, cx);
     });
     cx.run_until_parked();
     assert_eq!(names(cx), ["a.txt", "b.txt", "c.txt"]);
@@ -552,6 +552,28 @@ fn a_notebook_replaces_the_saved_tab_once_it_is_resolved(cx: &mut TestAppContext
     answer(next_message(&receiver, "$dataToNotebook"), notebook_data("x"), cx);
     assert_eq!(names(cx), ["a.tnb", "b.txt", "c.txt"]);
     workbench.read_with(cx, |w, _| assert_eq!(w.editors.active_index(), Some(0)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn a_notebook_replaces_the_saved_tab_that_moved_while_it_resolved(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let path = dir.join("folder/a.tnb");
+    std::fs::write(&path, "saved").unwrap();
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    workbench.update_in(cx, |w, window, cx| {
+        let tab = w.editors.active_tab().unwrap().model_id;
+        w.replace_tab_with_file(tab, &path, window, cx);
+    });
+    cx.run_until_parked();
+    answer(next_message(&receiver, "resolveTextContent"), json!("saved"), cx);
+    let serializer = next_message(&receiver, "$dataToNotebook");
+    crate::workbench::editor_groups::tests::move_active_editor_to_another_group(&workbench, cx);
+    answer(serializer, notebook_data("x"), cx);
+    workbench.read_with(cx, |w, _| {
+        let schemes = |group| w.editors.group_tabs(group).0.iter().map(|tab| tab.document().scheme.clone()).collect::<Vec<_>>();
+        assert_eq!(w.groups_in_grid_order().into_iter().map(schemes).collect::<Vec<_>>(), [["untitled"], [crate::notebook::NOTEBOOK_EDITOR_SCHEME]]);
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }
 

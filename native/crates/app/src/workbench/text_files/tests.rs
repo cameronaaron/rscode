@@ -552,6 +552,28 @@ fn a_watcher_reload_checks_the_size_before_decoding(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Open Anyway accepts the file's size while it stays open, also after the file was short in between.
+#[gpui::test]
+fn a_watcher_reload_keeps_the_size_open_anyway_accepted(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("reload-open-anyway", r#"{ "workbench.editorLargeFileConfirmation": 1 }"#, cx);
+    let file = dir.join("a.txt");
+    let large = "a".repeat(1024 * 1024 + 1);
+    std::fs::write(&file, &large).unwrap();
+    open(&workbench, &file, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert!(matches!(workbench.editors.active().unwrap().document().open_error, Some(OpenError::TooLarge(_))));
+        workbench.run_placeholder_action("Open Anyway", window, cx);
+    });
+    for text in ["short".to_owned(), large + "b"] {
+        std::fs::write(&file, &text).unwrap();
+        workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx));
+        cx.run_until_parked();
+        assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().open_error.is_none()));
+        assert!(active_text(&workbench, cx) == (text, false));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A diff keeps an editor of its modified model even without a file tab. A binary replacement cannot detach
 /// that editor from its backing model or let a subsequent edit overwrite the new file.
 #[gpui::test]
