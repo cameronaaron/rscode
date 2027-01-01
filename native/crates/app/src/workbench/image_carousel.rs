@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use files::FileSystem;
 use gpui::{Context, Window};
 use serde_json::{Value, json};
 
@@ -135,9 +136,14 @@ impl Workbench {
         let picked = self.show_save_dialog(dialog, cx);
         cx.spawn(async move |workbench, cx| {
             let Some(target) = picked.await.ok().flatten() else { return };
-            if let Err(error) = cx.background_executor().spawn(async move { files::disk::copy_over(&source, &target) }).await {
+            let resource = |path: PathBuf| files::Resource::file(path.to_string_lossy());
+            let downloaded = cx.background_executor().spawn(async move {
+                let content = files::disk::Disk.read_file(&resource(source), &|| false)?;
+                files::disk::Disk.write_file(&resource(target), &content, true, true)
+            });
+            if let Err(error) = downloaded.await {
                 let _ = workbench.update(cx, |workbench, cx| {
-                    workbench.notify_error(crate::nls::localize_args("vs/workbench/contrib/imageCarousel/browser/imageCarouselEditor#imageCarousel.downloadError", "Failed to download {0}: {1}", &[&name, &error.to_string()]));
+                    workbench.notify_error(crate::nls::localize_args("vs/workbench/contrib/imageCarousel/browser/imageCarouselEditor#imageCarousel.downloadError", "Failed to download {0}: {1}", &[&name, &error.message]));
                     cx.notify();
                 });
             }
@@ -262,12 +268,16 @@ mod tests {
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
         workbench.update_in(cx, |workbench, window, cx| workbench.open_carousel_editor(vec![image.clone()], 0, window, cx));
         let handle = workbench.read_with(cx, |workbench, _| workbench.webview_panels.panels[0].handle.clone());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("linked.png"), &copy).unwrap();
         for target in [&copy, &image] {
             workbench.update(cx, |workbench, cx| workbench.handle_carousel_message(&handle, &json!({ "type": "download", "index": 0 }), cx));
             cx.simulate_new_path_selection(|_| Some(target.clone()));
             cx.run_until_parked();
             assert_eq!((std::fs::read(target).unwrap(), std::fs::read(&image).unwrap()), (b"image".to_vec(), b"image".to_vec()), "{}", target.display());
         }
+        #[cfg(unix)]
+        assert!(copy.is_symlink(), "the target is written in place, so a link stays");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
