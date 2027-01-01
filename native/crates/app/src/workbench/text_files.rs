@@ -1389,7 +1389,7 @@ impl Workbench {
                         workbench.keep_stat(scheme, path, stat);
                     }
                     Err(error @ (OpenError::Binary(_) | OpenError::TooLarge(_))) => {
-                        // `resolve_placeholder` swaps only tabs and backing models. A diff, multi diff, merge or
+                        // `replace_with_placeholder` swaps only tabs and backing models. A diff, multi diff, merge or
                         // peek side holding the same model would be left editing the old text. Open Anyway can
                         // also give another split its own model. Keep the conflict until a successful reload.
                         let owners = workbench.editors.all_editors().filter(|other| Rc::ptr_eq(&other.model, &model.model)).count();
@@ -1398,7 +1398,7 @@ impl Workbench {
                             return;
                         }
                         let placeholder = workbench.file_placeholder(scheme, path, error);
-                        workbench.editors.resolve_placeholder(placeholder);
+                        workbench.editors.replace_with_placeholder(placeholder);
                         workbench.text_files.stats.remove(&key);
                         workbench.editors_changed(cx);
                     }

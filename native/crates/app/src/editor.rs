@@ -1618,6 +1618,12 @@ impl EditorGroup {
         self.show_over_placeholders(resolved.model);
     }
 
+    /// A clean file replaced on disk by one no editor can show: its editors in every group show `placeholder`.
+    pub fn replace_with_placeholder(&mut self, placeholder: TextDocument) {
+        let placeholder = OpenEditor::new(placeholder, false, 0, self.undo_redo.clone());
+        self.show_over(placeholder.model, |_| true);
+    }
+
     /// The text Open Anyway gave the file in one group, unsaved edits included, shown over its placeholders too. False
     /// when no editor has the file's text.
     pub fn resolve_placeholder_from_open(&mut self, scheme: &str, path: &Path) -> bool {
@@ -1629,12 +1635,15 @@ impl EditorGroup {
 
     /// An editor with text of its own keeps its model.
     fn show_over_placeholders(&mut self, model: SharedModel) {
+        self.show_over(model, |editor| editor.document().open_error.is_some());
+    }
+
+    fn show_over(&mut self, model: SharedModel, replaces: impl Fn(&OpenEditor) -> bool) {
         let (scheme, path) = {
             let model = model.borrow();
             (model.document.scheme.clone(), model.document.path.clone())
         };
-        let is_placeholder = |editor: &OpenEditor| editor.document().is(&scheme, &path) && editor.document().open_error.is_some();
-        for editor in self.all_editors_mut().filter(|editor| is_placeholder(editor)) {
+        for editor in self.all_editors_mut().filter(|editor| editor.document().is(&scheme, &path) && replaces(editor)) {
             *editor = OpenEditor { sticky: editor.sticky, last_active: editor.last_active, ..OpenEditor::of_model(model.clone(), editor.preview, editor.model_id) };
         }
     }
