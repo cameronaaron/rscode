@@ -1620,6 +1620,12 @@ impl EditorGroup {
 
     /// A clean file replaced on disk by one no editor can show: its editors in every group show `placeholder`.
     pub fn replace_with_placeholder(&mut self, placeholder: TextDocument) {
+        // The edits of the text that goes must not undo in the text Open Anyway reads.
+        if let Some(replaced) = self.model(&placeholder.scheme, &placeholder.path)
+            && let Some(snapshot) = &replaced.text_model().initial_undo_redo_snapshot
+        {
+            self.undo_redo.borrow_mut().restore_snapshot(snapshot);
+        }
         let placeholder = OpenEditor::new(placeholder, false, 0, self.undo_redo.clone());
         self.show_over(placeholder.model, |_| true);
     }

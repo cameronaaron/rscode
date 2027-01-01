@@ -552,6 +552,28 @@ fn a_watcher_reload_checks_the_size_before_decoding(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Undo leaves the text Open Anyway reads alone: the saved edit belongs to the text the binary file replaced.
+#[gpui::test]
+fn a_binary_replacement_drops_the_undo_of_the_text_it_replaced(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("reload-binary-undo", "{}", cx);
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "one").unwrap();
+    open(&workbench, &file, cx);
+    type_text(&workbench, "typed ", cx);
+    run(&workbench, "workbench.action.files.save", Vec::new(), cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "typed one");
+    std::fs::write(&file, b"a\0\0\0b").unwrap();
+    workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx));
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, cx| {
+        assert!(matches!(workbench.editors.active().unwrap().document().open_error, Some(OpenError::Binary(_))));
+        workbench.reopen_file_editor("file", &file, false, true, cx);
+    });
+    run(&workbench, "undo", Vec::new(), cx);
+    assert_eq!(active_text(&workbench, cx), ("a\0\0\0b".to_owned(), false));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Open Anyway accepts the file's size while it stays open, also after the file was short in between.
 #[gpui::test]
 fn a_watcher_reload_keeps_the_size_open_anyway_accepted(cx: &mut TestAppContext) {
