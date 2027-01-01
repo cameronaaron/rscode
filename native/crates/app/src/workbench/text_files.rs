@@ -165,7 +165,7 @@ pub(super) struct TextFiles {
     /// editorService.ts `activeOutOfWorkspaceWatchers`, by watch id.
     pub(super) watched_files: HashMap<PathBuf, u64>,
     next_watch: u64,
-    /// Only the latest read of a resource can reach its model, whether from disk or a provider.
+    /// The reads in progress. Only the latest read of a resource can reach its model, whether from disk or a provider.
     reload_generations: HashMap<(String, PathBuf), u64>,
     next_reload: u64,
     /// The model the group's code editor showed at the last editors change (`onDidChangeModel`).
@@ -177,6 +177,15 @@ impl TextFiles {
         self.next_reload = self.next_reload.wrapping_add(1);
         self.reload_generations.insert(key.clone(), self.next_reload);
         self.next_reload
+    }
+
+    /// Ends the read, unless a later one replaced it.
+    fn finish_reload(&mut self, key: &(String, PathBuf), generation: u64) -> bool {
+        let latest = self.reload_generations.get(key) == Some(&generation);
+        if latest {
+            self.reload_generations.remove(key);
+        }
+        latest
     }
 }
 
@@ -1267,7 +1276,10 @@ impl Workbench {
             // editorPlaceholder.ts: a missing file's placeholder reopens once the file is there; other placeholders keep no model.
             let open_error = model.document().open_error.clone();
             if let Some(error) = open_error {
-                if error == OpenError::NotFound && matches!(change.kind, ChangeType::Added | ChangeType::Updated) {
+                // The read after a copy can hold the bytes from before this change.
+                if self.text_files.reload_generations.contains_key(&(scheme.to_string(), change.path.clone())) {
+                    self.reload_placeholder(scheme, &change.path, cx);
+                } else if error == OpenError::NotFound && matches!(change.kind, ChangeType::Added | ChangeType::Updated) {
                     self.reopen_file_editor(scheme, &change.path, false, false, cx);
                 }
                 continue;
@@ -1373,7 +1385,7 @@ impl Workbench {
         cx.spawn(async move |workbench, cx| {
             let read = cx.background_executor().spawn(async move { read_editor_file(&path, limit, false, None) }).await;
             let _ = workbench.update(cx, |workbench, cx| {
-                if workbench.text_files.reload_generations.get(&key) != Some(&generation) {
+                if !workbench.text_files.finish_reload(&key, generation) {
                     return;
                 }
                 let (scheme, path) = (&key.0, &key.1);
@@ -1410,7 +1422,7 @@ impl Workbench {
                 read_editor_file(&path, limit, as_text, known).map(|file| file.map(|file| (file.stat, encoding::decode(&file.bytes, &encoding))))
             }).await;
             let _ = workbench.update(cx, |workbench, cx| {
-                if workbench.text_files.reload_generations.get(&key) != Some(&generation) || workbench.text_files.stats.get(&key).copied() != known {
+                if !workbench.text_files.finish_reload(&key, generation) || workbench.text_files.stats.get(&key).copied() != known {
                     return;
                 }
                 let (scheme, path) = (&key.0, &key.1);
@@ -1464,7 +1476,7 @@ impl Workbench {
         cx.spawn(async move |workbench, cx| {
             let Ok(Ok(content)) = read.await else { return };
             let _ = workbench.update(cx, |workbench, cx| {
-                if workbench.text_files.reload_generations.get(&key) != Some(&generation) {
+                if !workbench.text_files.finish_reload(&key, generation) {
                     return;
                 }
                 let Some(model) = workbench.editors.model(&key.0, &key.1) else { return };

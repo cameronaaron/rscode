@@ -633,6 +633,29 @@ fn a_binary_copy_keeps_the_diff_side_attached_and_protects_the_file(cx: &mut Tes
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A save in another window can land after the copy was read but before its text reaches the placeholder.
+#[gpui::test]
+fn a_change_during_a_placeholder_reload_reads_the_file_again(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("reload-placeholder-late", "{}", cx);
+    let file = dir.join("a.txt");
+    std::fs::write(&file, b"a\0\0\0b").unwrap();
+    open(&workbench, &file, cx);
+    cx.run_until_parked();
+    std::fs::write(&file, "copy").unwrap();
+    workbench.update(cx, |workbench, cx| workbench.file_copied_over(&file, cx));
+    assert!(cx.executor().tick(), "the reload starts");
+    assert!(cx.executor().tick(), "the file is read");
+    std::fs::write(&file, "saved later").unwrap();
+    workbench.update(cx, |workbench, cx| {
+        assert!(matches!(workbench.editors.active().unwrap().document().open_error, Some(OpenError::Binary(_))));
+        workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx);
+    });
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().open_error.is_none()));
+    assert_eq!(active_text(&workbench, cx), ("saved later".to_owned(), false));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `resolveFromFile` must not apply a late read to a new version, an unsaved edit or a reopened model of the same URI.
 #[gpui::test]
 fn a_copy_reload_leaves_edited_and_reopened_models_alone(cx: &mut TestAppContext) {
