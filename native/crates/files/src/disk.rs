@@ -159,14 +159,25 @@ fn validate_move_copy(from: &Path, to: &Path, copy: bool, overwrite: bool) -> Re
 /// fileService.ts `doMoveCopy` with `overwrite`, for a file: an existing `target` is replaced, so a link goes and the file
 /// it points to stays. A target that is the source, under this name or another one (a link, another case), stays as it is.
 pub fn copy_over(source: &Path, target: &Path) -> std::io::Result<()> {
-    for path in [source, target] {
-        crate::unc::check_unc_access(path).map_err(|error| std::io::Error::new(error.kind(), crate::unc::provider_message(&error)))?;
-    }
+    check_access(source)?;
+    check_access(target)?;
     // A target that does not open is another file, or none.
     if same_file::is_same_file(source, target).unwrap_or(false) {
         return Ok(());
     }
     replace_file(target, |temporary| std::fs::copy(source, temporary).map(drop))
+}
+
+/// download.ts `downloadFile`: reads the whole file, then writes the target in place, so the source itself can be the
+/// target and a target that exists keeps its permissions.
+pub fn download(source: &Path, target: &Path) -> std::io::Result<()> {
+    check_access(source)?;
+    check_access(target)?;
+    std::fs::write(target, std::fs::read(source)?)
+}
+
+fn check_access(path: &Path) -> std::io::Result<()> {
+    crate::unc::check_unc_access(path).map_err(|error| std::io::Error::new(error.kind(), crate::unc::provider_message(&error)))
 }
 
 /// diskFileSystemProvider.ts `doWriteFileAtomic`: `write` creates a file next to `target`, which is then renamed over it.
@@ -481,7 +492,7 @@ mod tests {
         std::fs::write(&file, "image").unwrap();
         let unc = Path::new(r"\\server\share\a.png");
         crate::unc::restrict_unc_access_on_this_thread(Some(&[]));
-        let errors = [copy_over(&file, unc), copy_over(unc, &file)].map(|copied| copied.unwrap_err());
+        let errors = [copy_over(&file, unc), copy_over(unc, &file), download(&file, unc), download(unc, &file)].map(|copied| copied.unwrap_err());
         crate::unc::restrict_unc_access_on_this_thread(None);
         for error in errors {
             assert_eq!(error.kind(), ErrorKind::PermissionDenied);

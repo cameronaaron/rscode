@@ -4,7 +4,6 @@
 
 use std::path::{Path, PathBuf};
 
-use files::FileSystem;
 use gpui::{Context, Window};
 use serde_json::{Value, json};
 
@@ -136,14 +135,9 @@ impl Workbench {
         let picked = self.show_save_dialog(dialog, cx);
         cx.spawn(async move |workbench, cx| {
             let Some(target) = picked.await.ok().flatten() else { return };
-            let resource = |path: PathBuf| files::Resource::file(path.to_string_lossy());
-            let downloaded = cx.background_executor().spawn(async move {
-                let content = files::disk::Disk.read_file(&resource(source), &|| false)?;
-                files::disk::Disk.write_file(&resource(target), &content, true, true)
-            });
-            if let Err(error) = downloaded.await {
+            if let Err(error) = cx.background_executor().spawn(async move { files::disk::download(&source, &target) }).await {
                 let _ = workbench.update(cx, |workbench, cx| {
-                    workbench.notify_error(crate::nls::localize_args("vs/workbench/contrib/imageCarousel/browser/imageCarouselEditor#imageCarousel.downloadError", "Failed to download {0}: {1}", &[&name, &error.message]));
+                    workbench.notify_error(crate::nls::localize_args("vs/workbench/contrib/imageCarousel/browser/imageCarouselEditor#imageCarousel.downloadError", "Failed to download {0}: {1}", &[&name, &error.to_string()]));
                     cx.notify();
                 });
             }
