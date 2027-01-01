@@ -73,6 +73,23 @@ fn merge_diff_algorithm_applies_to_inputs_and_result(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_host_moves_and_closes_a_merge_tab_by_its_id(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("merge-tab-id", cx);
+    let base = file_uri(&dir.join("base.txt"));
+    std::fs::copy(dir.join("base.txt"), dir.join("result.txt")).unwrap();
+    let args = json!({
+        "base": base,
+        "input1": { "uri": file_uri(&dir.join("incoming.txt")) },
+        "input2": { "uri": file_uri(&dir.join("current.txt")) },
+        "output": file_uri(&dir.join("result.txt")),
+    });
+    run(&workbench, cx, "_open.mergeEditor", vec![args]);
+    assert!(workbench.read_with(cx, |w, _| w.editors.active_merge().is_some()));
+    crate::workbench::actions::check_published_tab_commands(&workbench, cx);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
 fn open_merge_editor_resets_the_conflict_and_accepts_incoming(cx: &mut TestAppContext) {
     let (dir, workbench, receiver, cx) = workbench_in("merge-open", cx);
     let args = json!({

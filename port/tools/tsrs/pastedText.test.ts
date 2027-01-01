@@ -11,6 +11,18 @@ test('offsets and positions agree, with LF and CRLF', () => {
 	}
 });
 
+test('a fix past the last line appends instead of editing the first line', () => {
+	const pasted = { text: 'old;\nnew;', start: 5, end: 9 };
+	expect(applyFix(pasted, [insert(2, 0, '\nmore;')])).toEqual({ ...pasted, text: 'old;\nnew;\nmore;' });
+});
+
+test('columns stop before the line ending or at the end of the document', () => {
+	for (const text of ['a\nbc', 'a\r\nbc']) {
+		expect(offsetAt(text, { line: 0, character: 99 })).toBe(1);
+		expect(offsetAt(text, { line: 1, character: 99 })).toBe(text.length);
+	}
+});
+
 test('a fix keeps track of the pasted text', () => {
 	const pasted = { text: 'import a;\nold;\nnew;\n', start: 15, end: 19 };
 	expect(pasted.text.slice(pasted.start, pasted.end)).toBe('new;');

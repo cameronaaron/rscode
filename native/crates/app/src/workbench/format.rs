@@ -554,7 +554,7 @@ impl Workbench {
         }
         let viewport = self.editors.viewport;
         let shown = state.cursor.is_some();
-        let editor = self.editors.model_mut(&key.scheme, &key.path).expect("a formatted model");
+        let mut editor = self.editors.model_mut(&key.scheme, &key.path).expect("a formatted model");
         let mut edits = Vec::new();
         let mut eol = None;
         for list in &lists {
@@ -579,20 +579,25 @@ impl Workbench {
             editor.push_undo_stop();
         }
         let scroll = StableScroll::capture(editor, viewport);
-        let eol_change = eol.and_then(|sequence| editor.push_eol(sequence));
+        // `_handleEolEdits`: listeners need the original lines to move their decorations to the new EOL.
+        // With EOL alone, notify after revealing the cursor so the host sees the final viewport.
+        let mut eol_change = eol.and_then(|sequence| editor.push_eol(sequence));
+        if !edits.is_empty() && let Some(change) = eol_change.take() {
+            self.model_content_changed(Some(change), Cursor::model_change(), cx);
+            editor = self.editors.model_mut(&key.scheme, &key.path).expect("a formatted model");
+        }
         // `_isFullModelReplaceEdit`: one edit over the whole model keeps the markers (`replace`), others move them.
         let whole = edits.len() == 1 && edits[0].0 == Position::new(0, 0) && edits[0].1 == bulk_end(&editor.document().lines);
         let edits = edits.into_iter().map(|(start, end, text)| (start, end, text, !whole)).collect();
-        let change = editor.execute_edits(edits, None, EditReason::Unknown("formatEditsCommand"));
+        let change = editor.execute_edits(edits, None, EditReason::Unknown("formatEditsCommand")).or(eol_change);
         if explicit {
             editor.push_undo_stop();
         }
         scroll.restore_relative_cursor(editor, viewport);
-        let changes: Vec<ContentChanged> = [eol_change, change].into_iter().flatten().collect();
         if let Some(guard) = &key.close { guard.changed(self); }
         if !shown {
-            for change in changes {
-                self.model_content_changed(Some(change), crate::workbench::model_events::Cursor::model_change(), cx);
+            if change.is_some() {
+                self.model_content_changed(change, Cursor::model_change(), cx);
             }
             self.host.send_visible_ranges(&self.editors);
             cx.notify();
@@ -606,8 +611,8 @@ impl Workbench {
             let head = editor.selection().head;
             editor.reveal_range(head, head, crate::editor::VerticalReveal::CenterIfOutsideViewport, viewport);
         }
-        for change in changes {
-            self.model_content_changed(Some(change), Cursor { moved: true, source: "formatEditsCommand", reveal: Reveal::All }, cx);
+        if change.is_some() {
+            self.model_content_changed(change, Cursor { moved: true, source: "formatEditsCommand", reveal: Reveal::All }, cx);
         }
         true
     }

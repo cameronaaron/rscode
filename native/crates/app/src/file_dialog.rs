@@ -17,6 +17,8 @@ use gpui::{App, PathPromptOptions};
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::show_webview_open_panel;
 #[cfg(target_os = "windows")]
 mod windows;
 

@@ -342,6 +342,22 @@ fn answer(message: crate::host_sync::HostMessage, value: Value, cx: &mut VisualT
     cx.run_until_parked();
 }
 
+#[gpui::test]
+fn the_host_moves_and_closes_a_notebook_tab_by_its_id(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let path = dir.join("folder/a.tnb");
+    std::fs::write(&path, "saved").unwrap();
+    let uri = crate::uri::Uri::file(&path.to_string_lossy());
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    workbench.update_in(cx, |w, window, cx| drop(w.open_notebook(uri.to_json(), NOTEBOOK.into(), json!({}), window, cx)));
+    cx.run_until_parked();
+    answer(next_message(&receiver, "resolveTextContent"), json!("saved"), cx);
+    answer(next_message(&receiver, "$dataToNotebook"), notebook_data("x"), cx);
+    assert!(workbench.read_with(cx, |w, _| w.active_notebook_editor().is_some()));
+    crate::workbench::actions::check_published_tab_commands(&workbench, cx);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn notebook_data(source: &str) -> Value {
     json!({ "metadata": {}, "cells": [{ "cellKind": 2, "language": "python", "source": source, "outputs": [], "metadata": {} }] })
 }

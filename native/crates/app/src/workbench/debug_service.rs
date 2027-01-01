@@ -92,6 +92,8 @@ pub struct DebugService {
     /// The `vscode-debug-memory` resources opened, which `debug_memory_session_changed` reports to the extension host.
     pub memory_resources: Vec<Value>,
     pub repl: Vec<ReplElement>,
+    /// How many times elements left `repl` other than through `limit_repl`: what is kept by their index is stale then.
+    pub repl_removals: usize,
     /// Sessions the extension host caches (`$sessionCached`): their DTO is the id alone.
     known_sessions: HashSet<String>,
     /// `debugService.initializing`: a start is resolving its configuration.
@@ -142,6 +144,7 @@ impl DebugService {
         let disposed: Vec<String> = self.inactive_sessions.iter().filter(|inactive| self.should_dispose_session(inactive, &session)).map(|inactive| inactive.id.clone()).collect();
         self.inactive_sessions.retain(|inactive| !disposed.contains(&inactive.id));
         self.repl.retain(|element| !disposed.iter().any(|id| id == super::debug_console::repl_element_session(element)));
+        self.repl_removals += 1;
         if let Some(debug_type) = session.configuration["type"].as_str() {
             self.used_debug_types.insert(debug_type.to_owned());
         }
@@ -807,6 +810,7 @@ impl Workbench {
             let mut variable = Variable::from_dap(body);
             variable.value = body["output"].as_str().unwrap_or_default().trim_end().to_owned();
             self.debug.repl.push(ReplElement::Variable { session_id: session_id.to_owned(), variable, severity });
+            self.limit_repl(session_id);
             cx.notify();
             return;
         }
@@ -816,6 +820,7 @@ impl Workbench {
     /// replModel.ts `appendToRepl`: text joins the last unfinished line; a repeated line counts up.
     pub(crate) fn append_to_repl(&mut self, session_id: &str, text: &str, severity: Severity, source: Option<(String, u32)>, cx: &mut Context<Self>) {
         crate::debug::session::append_output(&mut self.debug.repl, session_id, text, severity, source);
+        self.limit_repl(session_id);
         cx.notify();
     }
 

@@ -51,6 +51,96 @@ fn view_renders(workbench: &gpui::Entity<Workbench>, part: CachedPart, cx: &mut 
     workbench.read_with(cx, |workbench, cx| workbench.part_view_entity(part).expect("the part draws").read(cx).renders)
 }
 
+#[gpui::test]
+fn modern_ui_switches_extension_counts_and_file_decorations_in_the_same_window(cx: &mut TestAppContext) {
+    use crate::decorations::Decoration;
+    use gpui::Styled;
+    let (dir, workbench, cx) = explorer("badge-styles", cx);
+    let file = Decoration { letter: Some("M".into()), ..Default::default() };
+    let folder = Decoration { bubbled: true, ..Default::default() };
+    workbench.update(cx, |w, cx| w.show_extensions_views(false, cx));
+    for modern in [true, false, true] {
+        workbench.update(cx, |w, cx| {
+            w.update_setting("workbench.experimental.modernUI", serde_json::json!(modern));
+            cx.notify();
+        });
+        draw(cx);
+        workbench.read_with(cx, |w, _| {
+            let mut count = w.extensions_view_badge("workbench.views.extensions.installed").unwrap();
+            let style = count.style();
+            assert_eq!(style.min_size.width, Some(px(if modern { 19. } else { 18. }).into()));
+            assert_eq!(style.margin.right, Some(px(if modern { 6. } else { 12. }).into()));
+            assert_eq!(style.padding.left, Some(px(if modern { 6. } else { 5. }).into()));
+            assert_eq!(style.text.font_size, Some(px(if modern { 10. } else { 11. }).into()));
+            let mut letter = w.decoration_badge(Some(&file), w.color("foreground")).unwrap();
+            assert_eq!(letter.style().margin.right, Some(px(if modern { 8. } else { 16. }).into()));
+            assert_eq!(letter.style().text.font_size, Some(px(if modern { 11. } else { 11.7 }).into()));
+            let mut bubble = w.decoration_badge(Some(&folder), w.color("foreground")).unwrap();
+            assert_eq!(bubble.style().margin.right, Some(px(if modern { 8. } else { 14. }).into()));
+            assert_eq!(bubble.style().size.width, Some(px(if modern { 11. } else { 14. }).into()));
+        });
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// modernUI.contribution.ts applies the whole set to existing windows. The saved
+/// density, header preference and theme colors must survive a round trip through classic.
+#[gpui::test]
+fn modern_ui_switches_the_live_shell_without_overwriting_its_preferences(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let (dir, workbench, cx) = explorer("modern-ui-round-trip", cx);
+    let setting = "workbench.experimental.modernUI";
+    workbench.update(cx, |workbench, cx| {
+        workbench.theme.set_customizations(&json!({
+            "sideBar.background": "#010203",
+            "modernSideBar.background": "#abcdef",
+            "modernUI.shellBackground": "#11223388"
+        }), &json!({}));
+        workbench.update_setting("window.density.layout", json!("compact"));
+        workbench.update_setting("workbench.experimental.modernUIUppercaseViewHeaders", json!(false));
+        workbench.update_setting("workbench.activityBar.compact", json!(false));
+        cx.notify();
+    });
+
+    for modern in [true, false, true] {
+        workbench.update(cx, |workbench, cx| {
+            workbench.update_setting(setting, json!(modern));
+            assert_eq!(workbench.modern_ui(), modern, "a command can inspect the new value before paint");
+            cx.notify();
+        });
+        draw(cx);
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.compact_density(), modern);
+            assert_eq!(workbench.setting("window.density.layout"), "compact");
+            assert_eq!(workbench.setting("workbench.experimental.modernUIUppercaseViewHeaders"), false);
+            assert_eq!(workbench.view_header_text("a project", true), if modern { "a project" } else { "A PROJECT" });
+            assert_eq!(workbench.color("sideBar.background"), gpui::rgb(if modern { 0xabcdef } else { 0x010203 }));
+            assert_eq!(workbench.theme.glass(), modern);
+            assert_eq!(workbench.status_bar_height(), if modern { 26. } else { 22. });
+            assert_eq!(workbench.terminal_scrollbar_width(), if modern { 10. } else { 14. });
+            if !modern {
+                assert!(!workbench.frosted_glass_enabled());
+                assert_eq!(workbench.status_label_spacing(false, true), (0., 8.));
+                assert_eq!(workbench.pane_row_inset(), 0.);
+            }
+        });
+        let rail = cx.debug_bounds("workbench.view.explorer").expect("the vertical activity bar is visible");
+        assert_eq!(rail.size.height, px(if modern { 36. } else { 48. }));
+        let label = cx.debug_bounds("side-bar-title-label").expect("the explorer title is visible");
+        assert_eq!(label.size.height, px(if modern { 32. } else { 35. }));
+    }
+    workbench.update(cx, |workbench, cx| {
+        workbench.update_setting(setting, json!(false));
+        workbench.update_setting("workbench.activityBar.compact", json!(true));
+        cx.notify();
+    });
+    draw(cx);
+    let rail = cx.debug_bounds("workbench.view.explorer").unwrap();
+    assert_eq!(rail.size.width, px(36.));
+    assert_eq!(rail.size.height, px(28.));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// GridView's LeafNode::layout skips a view whose bounds did not change during a sash drag.
 #[gpui::test]
 fn a_side_bar_sash_drag_draws_only_the_parts_that_resize(cx: &mut TestAppContext) {

@@ -90,6 +90,22 @@ fn the_preview_is_an_editor_of_the_reference_model_that_takes_the_focus(cx: &mut
     workbench.read_with(cx, |workbench, _| assert!(workbench.editors.peek_editor(crate::editor::PeekOwner::References).is_none()));
 }
 
+/// A preview of another file highlights the reference word at once, with the default
+/// `editor.occurrencesHighlight: "singleFile"` and without text focus: the preview starts suppressed
+/// and the same-model share never reaches it, so its own setting is applied before the selection.
+#[gpui::test]
+fn the_preview_of_another_file_highlights_the_reference_word(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, dir) = open(cx, "peek-other-file-highlights", "foo\nbar foo\nfoo\n");
+    std::fs::write(dir.join("b.txt"), "baz\nbaz\n").unwrap();
+    let link = |line: usize| json!({ "uri": exthost::scan::file_uri(&dir.join("b.txt")), "range": { "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 4 } });
+    run(&workbench, cx, "editor.action.revealDefinition");
+    answer(&receiver, "$provideDefinition", json!([link(1), link(2)]), cx);
+    workbench.read_with(cx, |workbench, _| {
+        let preview = workbench.editors.peek_editor(crate::editor::PeekOwner::References).unwrap();
+        assert_eq!(preview.highlights, [(0, 0..3), (1, 0..3)], "the preview highlights the reference word without text focus");
+    });
+}
+
 /// mainThreadDocumentsAndEditors.ts `_updateState`: the preview is a text editor of the host without a view column
 /// (`_findEditorPosition`), the active one while it has the text focus, addressable by its id, and gone with the peek.
 #[gpui::test]

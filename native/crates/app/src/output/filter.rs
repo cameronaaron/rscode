@@ -151,6 +151,26 @@ impl Filters {
         }
         (hidden, matches)
     }
+
+    /// `FilterController.filterIncremental`: `compute` of the lines from `from` on, and the `from` of the next append,
+    /// which can go on in the last line and in its entry.
+    // shortcut: an append to one huge entry filters all of it again; keep its matches when a real log has one.
+    pub fn compute_from(&self, lines: &[String], from: usize, channel: &str) -> (Vec<Range<usize>>, Vec<Range<Position>>, usize) {
+        let entries = match LOG_ENTRY.is_match(&lines[0]) {
+            true => parse_log_entries(&lines[from..]),
+            false => Vec::new(),
+        };
+        let next = entries.last().map_or(lines.len() - 1, |entry| from + entry.lines.start);
+        let (mut hidden, mut matches) = self.compute(&lines[from..], &entries, channel);
+        for range in &mut hidden {
+            *range = from + range.start..from + range.end;
+        }
+        for found in &mut matches {
+            found.start.line += from;
+            found.end.line += from;
+        }
+        (hidden, matches, next)
+    }
 }
 
 /// `shouldShowLine` patterns match as plain text, ignoring case (`findMatches(pattern, range, false, false)`).

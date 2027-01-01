@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import type { LanguageClient, WorkspaceEdit } from 'vscode-languageclient/node';
+import type { LanguageClient, Range, WorkspaceEdit } from 'vscode-languageclient/node';
 import { getLanguageForUri, isSupportedLanguageMode } from '../../../native/target/tsrs/typescript/packages/vscode-typescript/src/util';
 
 // languageFeatures/fileReferences.ts. TypeScript 7 has no fileReferences request, but it answers which imports a rename
@@ -24,15 +24,22 @@ export function registerFileReferences(server: () => Promise<LanguageClient>) {
 }
 
 // The rename also edits `paths` in tsconfig.json, which upstream does not list.
-function importLocations(edit: WorkspaceEdit | null) {
+export function importLocations(edit: WorkspaceEdit | null) {
 	const locations: vscode.Location[] = [];
-	for (const change of edit?.documentChanges ?? []) {
-		if (!('textDocument' in change)) continue;
-		const uri = vscode.Uri.parse(change.textDocument.uri);
-		if (!getLanguageForUri(uri)) continue;
-		for (const { range: { start, end } } of change.edits as { range: vscode.Range }[]) {
+	function add(file: string, edits: readonly { range: Range }[]) {
+		const uri = vscode.Uri.parse(file);
+		if (!getLanguageForUri(uri)) return;
+		for (const { range: { start, end } } of edits) {
 			locations.push(new vscode.Location(uri, new vscode.Range(start.line, start.character, end.line, end.character)));
 		}
+	}
+	// Match vscode-languageclient's asWorkspaceEdit: documentChanges takes precedence.
+	if (edit?.documentChanges) {
+		for (const change of edit.documentChanges) {
+			if ('textDocument' in change) add(change.textDocument.uri, change.edits);
+		}
+	} else if (edit?.changes) {
+		for (const [file, edits] of Object.entries(edit.changes)) add(file, edits);
 	}
 	return locations;
 }

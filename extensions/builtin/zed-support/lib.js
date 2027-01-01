@@ -168,8 +168,8 @@ function resolvedDebugConfiguration(configuration, adapter) {
 	return { ...adapter.configuration, ...Object.fromEntries(kept), request: adapter.request };
 }
 
-function sessionKey(configuration) {
-	return JSON.stringify([configuration.type, configuration.name]);
+function sessionKey(configuration, folder) {
+	return JSON.stringify([configuration.type, configuration.name, folder]);
 }
 
 function within(promise, milliseconds) {

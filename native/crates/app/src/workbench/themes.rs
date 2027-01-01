@@ -234,6 +234,9 @@ impl Workbench {
     /// translucent through the theme's own colors or the user's own customizations (`user_color_customizations`), so
     /// `window.glass.blur` reaches KWin now instead of saving a preference a later glass window activates.
     fn controls_kwin_blur(&self) -> bool {
+        if !self.modern_ui() {
+            return false;
+        }
         let settings = self.settings.lock().unwrap();
         self.theme.glass_with_customizations(&user_color_customizations(&settings))
             && user_picked_theme(&settings, self.host_colors).as_deref() == Some(self.theme.settings_id.as_str())
@@ -270,7 +273,10 @@ impl Workbench {
             (strength, glass_from_workspace(&settings, self.host_colors, theme_id), picked, customizations)
         };
         let window = cx.entity().downgrade();
-        let want = if self.theme_preview {
+        let want = if !self.modern_ui() {
+            // The classic shell is opaque, including during a theme preview.
+            None
+        } else if self.theme_preview {
             if strength.is_none() || workspace_glass || !self.picked_theme_glass(picked.as_deref(), &customizations) {
                 None
             } else {
@@ -565,6 +571,7 @@ impl Workbench {
         // `window.glass.opacity`: the percent of a glass theme's own alpha kept, 100 leaves the theme's colors as they are.
         let glass_opacity = value("window.glass.opacity").as_f64().map_or(1., |percent| (percent / 100.).clamp(0.05, 1.) as f32);
         drop(settings);
+        self.theme.set_modern_ui(self.modern_ui());
         self.theme.set_glass_opacity(glass_opacity);
         self.theme.set_customizations(&colors, &token_colors);
         self.theme.set_semantic_customizations(&token_colors, &semantic_colors);
@@ -572,6 +579,7 @@ impl Workbench {
             editor.model.borrow_mut().document.tokens.theme_changed();
         }
         self.restyle_webviews();
+        self.refresh_extension_markdown();
     }
 
     /// `restoreColorTheme`: applies the theme the settings name for the host scheme, without writing it back.
@@ -1109,7 +1117,7 @@ fn user_value(settings: &Settings, key: &str) -> Option<Value> {
 /// uses (`color_theme_setting_id`: `workbench.colorTheme`, or the preferred dark/light/high-contrast setting when
 /// the host scheme is auto-detected; an inactive preferred setting does not count), a workspace value for the
 /// auto-detection toggle that chooses that setting (`window.autoDetectColorScheme`; `window.autoDetectHighContrast`
-/// is application-scoped so a workspace cannot set it), or a workspace `workbench.colorCustomizations` entry for
+/// is application-scoped so a workspace cannot set it), a workspace layout override, or a workspace `workbench.colorCustomizations` entry for
 /// `modernUI.shellBackground` (the key that makes a theme glass) at its top level or in a `[theme id]` block
 /// matching the rendered theme (`theme::theme_scope_matches`), picks the glass — so it draws glass but does not
 /// take over the desktop's KWin blur. Only glass the user's own settings ask for writes `Effect-blur/BlurStrength`;
@@ -1120,7 +1128,7 @@ fn glass_from_workspace(settings: &Settings, host: HostColorScheme, theme_id: &s
         let layer = inspected(key);
         layer.workspace.value.is_some() || layer.workspace_folder.value.is_some()
     };
-    if workspace_sets("window.autoDetectColorScheme") {
+    if workspace_sets("window.autoDetectColorScheme") || workspace_sets("workbench.experimental.modernUI") {
         return true;
     }
     let selected = inspected(color_theme_setting_id(settings, host));

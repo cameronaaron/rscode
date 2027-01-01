@@ -36,7 +36,7 @@ pub(in crate::workbench) fn workbench_with<'a>(name: &str, files: &[&str], cx: &
     (dir, workbench, cx)
 }
 
-fn run(workbench: &gpui::Entity<Workbench>, command: &str, cx: &mut VisualTestContext) {
+pub(in crate::workbench) fn run(workbench: &gpui::Entity<Workbench>, command: &str, cx: &mut VisualTestContext) {
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, vec![], window, cx)));
     cx.run_until_parked();
 }
@@ -349,6 +349,38 @@ fn closing_the_last_editor_of_a_group_closes_the_group(cx: &mut TestAppContext) 
     assert_eq!(groups(&workbench, cx), (vec![vec!["a.txt".to_string()], vec!["b.txt".to_string()]], 1));
     run(&workbench, "workbench.action.closeActiveEditor", cx);
     assert_eq!(groups(&workbench, cx), (vec![vec!["a.txt".to_string()]], 0));
+}
+
+#[gpui::test]
+fn closing_a_group_releases_both_tab_bars_and_their_layout(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("close-tab-layout", &["a.txt", "b.txt", "c.txt"], cx);
+    workbench.read_with(cx, |wb, _| {
+        assert!(wb.editor_groups.tab_wraps.borrow().is_empty(), "a scrolling strip needs no wrap measurements");
+        assert!(wb.tab_strip_height(wb.editors.id) > 0.);
+    });
+    run(&workbench, "workbench.action.splitEditorDown", cx);
+    run(&workbench, "workbench.action.focusPreviousGroup", cx);
+    let group = workbench.update(cx, |wb, cx| {
+        let user = dir.join("User");
+        std::fs::create_dir_all(&user).unwrap();
+        let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user.clone(), None);
+        wb.settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+        std::fs::write(user.join("settings.json"), r#"{ "workbench.editor.wrapTabs": true, "workbench.editor.pinnedTabsOnSeparateRow": true }"#).unwrap();
+        wb.editors.stick(0);
+        wb.reload_changed_settings_files(cx);
+        wb.editors.id
+    });
+    cx.run_until_parked();
+    let cached = |wb: &Workbench| {
+        let state = &wb.editor_groups;
+        let scrolls = state.tab_scrolls.borrow();
+        [state.tab_wraps.borrow().contains_key(&group), scrolls.contains_key(&(group, true)), scrolls.contains_key(&(group, false)), state.tab_descriptions.borrow().contains_key(&group)]
+    };
+    assert_eq!(workbench.read_with(cx, |wb, _| cached(wb)), [true; 4]);
+    run(&workbench, "workbench.action.closeGroup", cx);
+    assert_eq!(workbench.read_with(cx, |wb, _| cached(wb)), [false; 4]);
+    assert!(workbench.read_with(cx, |wb, _| wb.tab_strip_height(wb.editors.id) > 0.));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[gpui::test]
@@ -1242,6 +1274,66 @@ fn a_shrink_sticky_tab_drops_its_name_before_its_badge(cx: &mut TestAppContext) 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// floatingPanels.css and editorBorder.css: switching off Modern UI gives the title the whole editor part,
+/// including the pixel on each side formerly occupied by the card border.
+#[gpui::test]
+fn modern_ui_switches_the_editor_card_without_reopening_the_group(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("modern-ui-editor", &["a.txt", "b.txt"], cx);
+    let user = dir.join("User");
+    std::fs::create_dir_all(&user).unwrap();
+    workbench.update(cx, |workbench, _| {
+        let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user.clone(), None);
+        workbench.settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+    });
+    for modern in [true, false, true] {
+        let settings = json!({ "workbench.experimental.modernUI": modern });
+        std::fs::write(user.join("settings.json"), settings.to_string()).unwrap();
+        workbench.update(cx, |workbench, cx| workbench.reload_changed_settings_files(cx));
+        cx.run_until_parked();
+        let editor = cx.debug_bounds("editor-part").unwrap();
+        let strip = cx.debug_bounds("editor-tab-strip").unwrap();
+        let border = gpui::px(if modern { 1. } else { 0. });
+        assert_eq!((strip.left() - editor.left(), strip.top() - editor.top(), editor.right() - strip.right()), (border, border, border));
+    }
+    let settings = json!({
+        "workbench.experimental.modernUI": false,
+        "workbench.editor.showTabs": "single",
+        "window.density.editorTabHeight": "compact",
+    });
+    std::fs::write(user.join("settings.json"), settings.to_string()).unwrap();
+    workbench.update(cx, |workbench, cx| workbench.reload_changed_settings_files(cx));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("single-tab-title").unwrap().size.height, gpui::px(22.));
+    assert_eq!(workbench.read_with(cx, |wb, _| wb.tab_strip_height(wb.editors.id)), 0., "only multiple tabs shrink the drop area");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// singleEditorTabsControl.ts `hideIcon` removes both the 16px icon and its 6px gap (iconlabel.css).
+#[gpui::test]
+fn single_editor_tab_title_respects_show_icons(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("single-tab-icon", &["a.txt"], cx);
+    workbench.update(cx, |wb, _| {
+        let user = dir.join("User");
+        std::fs::create_dir_all(&user).unwrap();
+        let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user, None);
+        wb.settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+        let seti = scan_extension(&wb.app_root.join("extensions/theme-seti"), true).unwrap();
+        wb.file_icons = Some(crate::file_icons::FileIconTheme::load(&[seti], "vs-seti").unwrap());
+        wb.update_setting("workbench.editor.showTabs", json!("single"));
+    });
+    for show in [true, false, true] {
+        workbench.update(cx, |wb, cx| {
+            wb.update_setting("workbench.editor.showIcons", json!(show));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let title = cx.debug_bounds("single-tab-title").unwrap();
+        let name = cx.debug_bounds("single-tab-name").unwrap();
+        assert_eq!(name.left() - title.left(), gpui::px(if show { 42. } else { 20. }));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// modernUI tabs.css with `workbench.experimental.modernUIEditorTabStyle: pill` (ui-pair bugs/pill-tabs.json): the
 /// strip has 2px before its first tab, each tab a 24px pill 4px below the strip's top and 2px in from the tab's sides,
 /// 26px of each after its name for the close action, shown or not, and a divider before
@@ -1672,6 +1764,67 @@ fn a_tab_dropped_past_the_last_pinned_tab_on_its_own_row_is_pinned_there(cx: &mu
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// multiRowEditorTabsControl.ts keeps the sticky and unsticky models separate even if the second one wraps.
+/// Each bar has its own Add Tab button and its own drop index after the last tab.
+#[gpui::test]
+fn modern_ui_wrapped_bars_drop_at_the_end_of_their_own_tabs(cx: &mut TestAppContext) {
+    use gpui::{point, px, size};
+    let files = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt", "g.txt", "h.txt", "i.txt"];
+    let (dir, workbench, cx) = workbench_with("wrapped-bar-drop", &files, cx);
+    cx.simulate_resize(size(px(768.), px(768.)));
+    let user = dir.join("User");
+    std::fs::create_dir_all(&user).unwrap();
+    workbench.update(cx, |wb, _| {
+        let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user.clone(), None);
+        wb.settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+        wb.editors.stick(0);
+    });
+    for (modern, style) in [(false, "connected"), (true, "connected"), (true, "pill")] {
+        let settings = json!({
+            "workbench.experimental.modernUI": modern,
+            "workbench.experimental.modernUIEditorTabStyle": style,
+            "workbench.editor.wrapTabs": true,
+            "workbench.editor.pinnedTabsOnSeparateRow": true,
+            "workbench.editor.pinnedTabSizing": "shrink",
+            "workbench.editor.tabSizing": "fixed",
+            "workbench.editor.tabSizingFixedMinWidth": 120,
+            "workbench.editor.tabSizingFixedMaxWidth": 120,
+            "workbench.editor.newTabButton": true,
+        });
+        std::fs::write(user.join("settings.json"), settings.to_string()).unwrap();
+        workbench.update(cx, |wb, cx| wb.reload_changed_settings_files(cx));
+        cx.run_until_parked();
+        let pinned = cx.debug_bounds("editor-tab-0").unwrap();
+        let first = cx.debug_bounds("editor-tab-1").unwrap();
+        let last = cx.debug_bounds("editor-tab-8").unwrap();
+        assert!(last.top() >= first.bottom(), "the ordinary bar must wrap");
+        let add = cx.debug_bounds("pinned-add-tab").unwrap();
+        assert!(add.left() >= pinned.right() && add.bottom() <= pinned.bottom());
+        drag_tab(last.center(), point(add.right() + px(40.), pinned.center().y), cx);
+        assert_eq!(workbench.read_with(cx, |wb, _| wb.editors.sticky_count()), 2);
+        assert_eq!(groups(&workbench, cx).0[0][1], "i.txt");
+
+        // The last sticky tab and the start of the first ordinary tab share an insertion index.
+        // Only the destination bar changes here. This ordinary tab is above the last visual row.
+        let moved = cx.debug_bounds("editor-tab-1").unwrap();
+        let first = cx.debug_bounds("editor-tab-2").unwrap();
+        drag_tab(moved.center(), point(first.left() + px(10.), first.center().y), cx);
+        assert_eq!(workbench.read_with(cx, |wb, _| wb.editors.sticky_count()), 1);
+        let first = cx.debug_bounds("editor-tab-1").unwrap();
+        let add = cx.debug_bounds("pinned-add-tab").unwrap();
+        drag_tab(first.center(), add.center(), cx);
+        assert_eq!(workbench.read_with(cx, |wb, _| wb.editors.sticky_count()), 2);
+
+        let moved = cx.debug_bounds("editor-tab-1").unwrap();
+        let add = cx.debug_bounds("add-tab").unwrap();
+        assert!(add.top() >= cx.debug_bounds("editor-tab-2").unwrap().bottom());
+        drag_tab(moved.center(), add.center(), cx);
+        assert_eq!(workbench.read_with(cx, |wb, _| wb.editors.sticky_count()), 1);
+        assert_eq!(groups(&workbench, cx).0[0], names(&files));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// editorActions.ts: the default shortcuts repeat across changes of focus, with the original group still active
 /// when it moves. Plain arrows return to the editor after a Focus chord.
 #[gpui::test]
@@ -1752,6 +1905,19 @@ fn the_wheel_over_an_empty_inactive_group_does_nothing(cx: &mut TestAppContext) 
     cx.simulate_event(gpui::ScrollEvent { position: over_right, delta: gpui::ScrollDelta::Lines(gpui::point(0., -3.)), ..Default::default() });
     cx.run_until_parked();
     workbench.read_with(cx, |workbench, _| assert_eq!(workbench.editors.id, left, "the wheel leaves the active group"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// scrollable.ts `setScrollPositionSmooth`: a reveal or a scroll with no editor open has nothing to move. A folder
+/// opened without an editor reached `scroll_smoothly` and panicked on "an editor scrolls only while open".
+#[gpui::test]
+fn a_smooth_scroll_with_no_editor_open_does_nothing(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("smooth-scroll-empty", &[], cx);
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.editors.active().is_none(), "no editor is open");
+        assert!(!workbench.scroll_smoothly(cx, |_, _| panic!("there is no editor to scroll")), "nothing scrolled");
+        assert!(!workbench.animate_scroll_from(crate::editor::Scroll { top: 0., left: 0. }, cx), "nothing animated");
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }
 

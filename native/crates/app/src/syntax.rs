@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use textmate::{Grammar, State, Token};
 
 use crate::brackets::{BracketCache, BracketGuide, BracketGuideOptions, BracketRange, DocumentBrackets, Span, line_brackets};
+use crate::editor::edit_batch::{EditBatch, LineChange, splice_lines};
 use crate::languages::{Languages, TreeSitterGrammar};
 use crate::theme::{Theme, ThemeKind};
 
@@ -103,6 +104,14 @@ pub struct Tokenization {
     brackets: RefCell<Option<Rc<DocumentBrackets>>>,
     /// `DefaultBackgroundTokenizer._isScheduled`.
     background_scheduled: Cell<bool>,
+}
+
+/// `removed` at byte `start_byte` of line `start_line` became `inserted`, both `\n` joined.
+pub(crate) struct TextEdit<'a> {
+    pub start_line: usize,
+    pub start_byte: usize,
+    pub removed: &'a str,
+    pub inserted: &'a str,
 }
 
 /// textModelTokens.ts `TrackingTokenizationStateStore`: an end state equal to the old one ends retokenization.
@@ -542,13 +551,13 @@ impl Tokenization {
         }
     }
 
-    /// `acceptChange` after an edit at byte `start_byte` of line `start` that replaced `removed` by `inserted` (`\n`
-    /// joined). Old token offsets need not be UTF-8 boundaries in the new text.
-    pub fn accept_edit(&mut self, lines: &[String], start: usize, start_byte: usize, removed: &str, inserted: &str) {
-        let end = start + removed.matches('\n').count();
-        let new_line_count = inserted.matches('\n').count() + 1;
+    /// `acceptChange` after a batch of edits, `lines` its line changes and `edits` in the order they apply. Old token
+    /// offsets need not be UTF-8 boundaries in the new text.
+    pub(crate) fn accept_edits<'a>(&mut self, batch: &EditBatch, lines: &[LineChange], edits: impl Iterator<Item = TextEdit<'a>>) {
         if let Backend::TreeSitter(backend) = &mut self.backend {
-            backend.get_mut().accept_edit(lines, start, start_byte, removed, inserted);
+            for edit in edits {
+                backend.get_mut().accept_edit(edit.start_line, edit.start_byte, edit.removed, edit.inserted);
+            }
         }
         *self.brackets.get_mut() = None;
         let store = self.lines.get_mut();
@@ -556,11 +565,13 @@ impl Tokenization {
             return;
         }
         store.viewport = None;
-        store.tokens.splice(start..=end, (0..new_line_count).map(|_| Vec::new()));
-        store.end_states.splice(start..end, (1..new_line_count).map(|_| None));
-        store.invalid.add_range_and_resize(start..end + 1, new_line_count);
-        store.brackets.accept_edit(start, end, new_line_count);
-        store.plain_brackets.accept_edit(start, end, new_line_count);
+        splice_lines(&mut store.tokens, lines, |_| Vec::new());
+        splice_lines(&mut store.end_states, &batch.line_breaks(), |_| None);
+        for change in lines {
+            store.invalid.add_range_and_resize(change.new.start..change.new.start + change.old.len(), change.new.len());
+        }
+        store.brackets.accept_edits(lines);
+        store.plain_brackets.accept_edits(lines);
     }
 
     /// tokenization.ts `ForceRetokenizeAction`: `resetTokenization`, then `forceTokenization` of every line.
@@ -1011,8 +1022,17 @@ mod tests {
     use textmate::ScopeStack;
 
     use super::*;
+    use crate::editor::{Position, end_of};
     use crate::languages::Languages;
     use crate::theme::load_theme;
+
+    impl Tokenization {
+        fn accept_edit(&mut self, start_line: usize, start_byte: usize, removed: &str, inserted: &str) {
+            let start = Position::new(start_line, start_byte);
+            let batch = EditBatch::one(start, end_of(start, removed), end_of(start, inserted));
+            self.accept_edits(&batch, &batch.line_changes(), [TextEdit { start_line, start_byte, removed, inserted }].into_iter());
+        }
+    }
 
     /// The default themes the colorize results hold, by file name (`getThemeName` in themes.test.contribution.ts).
     const THEMES: [&str; 10] = ["dark_plus", "light_plus", "dark_vs", "light_vs", "hc_black", "dark_modern", "hc_light", "light_modern", "2026-dark", "2026-light"];
@@ -1100,20 +1120,57 @@ mod tests {
         let mut tokens = Tokenization::new(languages.grammars.grammar("typescript"));
         tokens.tokenize_to(&lines, 3);
         lines[1] = "let bb = 2;".into();
-        tokens.accept_edit(&lines, 1, 0, "let b = 2;", "let bb = 2;");
+        tokens.accept_edit(1, 0, "let b = 2;", "let bb = 2;");
         tokens.tokenize_to(&lines, 1);
         assert_eq!(tokens.lines.borrow().invalid.min(), None);
         lines[1] = "/* let bb = 2;".into();
-        tokens.accept_edit(&lines, 1, 0, "", "/* ");
+        tokens.accept_edit(1, 0, "", "/* ");
         tokens.tokenize_to(&lines, 1);
         assert_eq!(tokens.lines.borrow().invalid.min(), Some(2));
         assert!(tokens.tokenize_in_background(&lines, std::time::Duration::ZERO), "one line per call at least");
         assert!(!tokens.tokenize_in_background(&lines, std::time::Duration::from_secs(1)));
         assert!(tokens.line_tokens(&lines, 3).iter().all(|(_, token_type, _)| *token_type == textmate::StandardTokenType::Comment));
         lines.splice(1..3, ["let b = 2;".to_string()]);
-        tokens.accept_edit(&lines, 1, 0, "/* let bb = 2;\nlet c = 3;", "let b = 2;");
+        tokens.accept_edit(1, 0, "/* let bb = 2;\nlet c = 3;", "let b = 2;");
         assert_eq!(tokens.lines.borrow().tokens.len(), 3);
         assert_eq!(tokens.line_tokens(&lines, 2).iter().find(|(_, token_type, _)| *token_type == textmate::StandardTokenType::Comment), None);
+    }
+
+    /// Edits in one batch drop the tokens and end states, and leave the lines to tokenize, that the edits one by one do.
+    #[test]
+    fn a_batch_of_edits_invalidates_the_lines_the_edits_one_by_one_do() {
+        let extensions = exthost::scan::scan_builtin_extensions(&Path::new(env!("VSCODE_SRC")).join("extensions")).unwrap();
+        let languages = Languages::new(&extensions);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for round in 0..300 {
+            let lines: Vec<String> = (0..2 + next(12)).map(|_| "let a;".into()).collect();
+            let [mut batched, mut one_by_one] = [(), ()].map(|()| Tokenization::new(languages.grammars.grammar("typescript")));
+            batched.tokenize_to(&lines, lines.len() / 2);
+            one_by_one.tokenize_to(&lines, lines.len() / 2);
+            let mut ends: Vec<Position> = (0..2 + 2 * next(4)).map(|_| Position::new(next(lines.len()), next(7))).collect();
+            ends.sort();
+            // Last first, as an edit operation applies them.
+            let edits: Vec<_> = ends.rchunks(2).map(|pair| (pair[0], pair[1], ["", "b", "\n", "b\nb\n"][next(4)])).collect();
+            let batches = EditBatch::split(edits.iter().map(|&(start, end, inserted)| (start, end, end_of(start, inserted))));
+            assert_eq!(batches.len(), 1);
+            batched.accept_edits(&batches[0], &batches[0].line_changes(), std::iter::empty());
+            for (start, end, inserted) in edits {
+                one_by_one.accept_edit(start.line, start.column, &crate::editor::text_between(&lines, start, end), inserted);
+            }
+            let state = |tokens: &Tokenization| {
+                let store = tokens.lines.borrow();
+                let tokenized: Vec<bool> = store.tokens.iter().map(|tokens| !tokens.is_empty()).collect();
+                let ended: Vec<bool> = store.end_states.iter().map(Option::is_some).collect();
+                (tokenized, ended, store.invalid.ranges().to_vec())
+            };
+            assert_eq!(state(&batched), state(&one_by_one), "round {round}");
+        }
     }
 
     /// `tokenizeIfCheap` tokenizes only the first untrusted line; a line past it is read with the tokens it has and
@@ -1161,10 +1218,10 @@ mod tests {
         let mut tokens = Tokenization::new(languages.grammars.grammar("typescript"));
         assert_eq!(tokens.pairs(&languages, &lines, "typescript").pairs_in_lines(0..lines.len()).len(), 2);
         lines[0] = "f((1);".into();
-        tokens.accept_edit(&lines, 0, 2, "", "(");
+        tokens.accept_edit(0, 2, "", "(");
         assert_eq!(tokens.pairs(&languages, &lines, "typescript").pairs_in_lines(0..lines.len()).len(), 3);
         lines[0] = "/* f(1);".into();
-        tokens.accept_edit(&lines, 0, 0, "f((1);", "/* f(1);");
+        tokens.accept_edit(0, 0, "f((1);", "/* f(1);");
         assert_eq!(tokens.pairs(&languages, &lines, "typescript").pairs_in_lines(0..lines.len()).len(), 0, "the comment opened above hides line 2's brackets");
     }
 
@@ -1231,15 +1288,15 @@ mod tests {
         let mut tokens = Tokenization::new(languages.grammars.grammar("typescript"));
         tokens.force_retokenize(&lines);
         lines[70].insert_str(0, "한()");
-        tokens.accept_edit(&lines, 70, 0, "", "한()");
+        tokens.accept_edit(70, 0, "", "한()");
         tokens.tokenize_viewport(&lines, 0, 2);
         assert!(tokens.bracket_match(&theme, &languages, &lines, (0, 1)).is_some());
         assert_eq!(tokens.bracket_match(&theme, &languages, &lines, (70, 1)), Some(([(70, 3..4), (70, 4..5)], true)));
 
         lines[30].insert_str(0, "/*");
-        tokens.accept_edit(&lines, 30, 0, "", "/*");
+        tokens.accept_edit(30, 0, "", "/*");
         lines[71].insert_str(0, "한()");
-        tokens.accept_edit(&lines, 71, 0, "", "한()");
+        tokens.accept_edit(71, 0, "", "한()");
         tokens.tokenize_viewport(&lines, 0, 2);
         assert!(tokens.bracket_match(&theme, &languages, &lines, (0, 1)).is_some());
         assert!(!tokens.tokenize_in_background(&lines, Duration::MAX));
@@ -1272,7 +1329,7 @@ mod tests {
         assert_eq!(tokens.bracket_match(&theme, &languages, &lines, (70, 1)), Some(([(70, 1..2), (70, 3..4)], true)));
 
         lines[1].insert_str(0, "// ");
-        tokens.accept_edit(&lines, 1, 0, "", "// ");
+        tokens.accept_edit(1, 0, "", "// ");
         tokens.tokenize_viewport(&lines, 0, 2);
         assert_eq!(tokens.bracket_match(&theme, &languages, &lines, (1, 13)), None);
     }

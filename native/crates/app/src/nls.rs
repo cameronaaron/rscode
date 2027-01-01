@@ -92,6 +92,15 @@ fn unescape(literal: &str) -> String {
     text
 }
 
+/// platform.ts `Language.isDefaultVariant`: the workbench shows English.
+pub fn is_default_variant() -> bool {
+    #[cfg(test)]
+    if test_pack::CONTENTS.with_borrow(Option::is_some) {
+        return false;
+    }
+    CONTENTS.get().is_none()
+}
+
 /// `localize` of the call `key` (`module#key`) names: the pack's text for it, else `english`; with no key, the
 /// English message's text.
 pub fn localize_key<'a>(key: Option<&str>, english: &'a str) -> Cow<'a, str> {

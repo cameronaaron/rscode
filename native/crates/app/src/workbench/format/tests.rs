@@ -7,7 +7,7 @@ use gpui::{TestAppContext, VisualTestContext};
 
 use super::*;
 use crate::workbench::model_events::Cursor;
-use crate::editor::Reveal;
+use crate::editor::{Reveal, Selection};
 use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
 use crate::theme::load_theme;
@@ -161,6 +161,36 @@ fn format_document_applies_the_only_formatters_edits_as_one_undo_step(cx: &mut T
     assert_eq!(text(&workbench, cx), "const x = 1;");
     run(&workbench, "undo", vec![], cx);
     assert_eq!(text(&workbench, cx), "const x=1");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// formattingEdit.ts `_handleEolEdits` updates the find scope before the insertion moves it.
+#[gpui::test]
+fn find_in_selection_follows_formatting_that_changes_eol_and_inserts_a_line(cx: &mut TestAppContext) {
+    let (dir, workbench, cx, receiver) = open("find-in-selection", "x\nxxx", "{}", cx);
+    workbench.update(cx, |workbench, _| {
+        workbench.editors.active_mut().unwrap().set_selections(vec![Selection { anchor: at(1, 1), head: at(1, 3) }]);
+    });
+    run(&workbench, "editor.actions.findWithArgs", vec![json!({ "searchString": "x", "replaceString": "y", "findInSelection": true })], cx);
+    workbench.update(cx, |workbench, cx| {
+        let key = workbench.active_model_key().unwrap();
+        let state = workbench.edit_state(&key).unwrap();
+        let edits = json!([{ "eol": 1 }, edit(1, 1, 1, "abcdefgh\n")]);
+        assert!(workbench.apply_formatting_edits(&key, state, vec![edits], Mode::Explicit, cx));
+    });
+    let changes: Vec<_> = receiver.try_iter().filter(|message| message.method == "$acceptModelChanged").collect();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].args[1]["isEolChange"], json!(true));
+    assert_eq!(changes[1].args[1]["changes"][0]["text"], "abcdefgh\r\n");
+    run(&workbench, "editor.action.replaceAll", vec![], cx);
+    assert_eq!(text(&workbench, cx), "abcdefgh\nx\nxyy");
+
+    run(&workbench, "closeFindWidget", vec![], cx);
+    run(&workbench, "undo", vec![], cx);
+    assert_eq!(text(&workbench, cx), "abcdefgh\nx\nxxx");
+    run(&workbench, "undo", vec![], cx);
+    assert_eq!(text(&workbench, cx), "x\nxxx");
+    workbench.read_with(cx, |workbench, _| assert_eq!(workbench.editors.active().unwrap().document().eol, "\n"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

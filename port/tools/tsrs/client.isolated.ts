@@ -16,6 +16,10 @@ const workspace = {
 };
 mock.module('vscode', () => ({
 	workspace,
+	commands: { executeCommand: listener, registerCommand: listener },
+	Uri: { parse: (uri: string) => uri },
+	Range: class { constructor(public line: number, public character: number, public endLine: number, public endCharacter: number) {} },
+	Location: class { constructor(public uri: string, public range: object) {} },
 	extensions: { getExtension: () => mdx, onDidChange: (changed: () => void) => (extensionsChanged = changed, disposable) },
 	languages: { createLanguageStatusItem: () => ({ ...disposable }) },
 	Disposable: { from: () => disposable },
@@ -32,9 +36,12 @@ mock.module(`${microsoft}/activeJsTsEditorTracker`, () => ({ ActiveJsTsEditorTra
 mock.module(`${microsoft}/commands`, () => ({ registerServerCommands: listener }));
 mock.module(`${microsoft}/lspMiddleware`, () => ({ LspMiddlewareRegistry: class {} }));
 mock.module(`${microsoft}/projectStatus`, () => ({ ProjectStatus: class { onLanguageServerInitialized() {} } }));
-mock.module(`${microsoft}/util`, () => ({ contentMappersEnabled: () => true, jsTsLanguageModes: [] }));
+mock.module(`${microsoft}/util`, () => ({
+	contentMappersEnabled: () => true, jsTsLanguageModes: [],
+	getLanguageForUri: (uri: string) => uri.endsWith('.ts'), isSupportedLanguageMode: () => true,
+}));
 mock.module(`${microsoft}/workspaceSymbolMiddleware`, () => ({ workspaceSymbolSendRequestMiddleware: {} }));
-mock.module('./fileReferences', () => ({ registerFileReferences: listener }));
+const { importLocations } = await import('./fileReferences.ts');
 mock.module('./pasteImports', () => ({ registerPasteImports: listener }));
 const { createClient } = await import('./client.ts');
 
@@ -55,4 +62,16 @@ test('tsrs gets the MDX mapper at each start and when MDX is switched, and runs 
 	untrusted.clear();
 	workspace.isTrusted = false;
 	expect(await start()).toBe(false);
+});
+
+test('file references accept URI-keyed edits, skip config files and prefer versioned edits', () => {
+	const uri = 'file:///app.ts';
+	const range = { start: { line: 2, character: 4 }, end: { line: 2, character: 9 } };
+	const edits = [{ range, newText: './renamed' }];
+	const changes = { [uri]: edits, 'file:///tsconfig.json': edits };
+	const expected = [{ uri, range: { line: 2, character: 4, endLine: 2, endCharacter: 9 } }];
+	expect(importLocations({ changes })).toEqual(expected);
+	const documentChanges = [{ kind: 'create' as const, uri }, { textDocument: { uri, version: 1 }, edits }];
+	expect(importLocations({ changes: { 'file:///other.ts': edits }, documentChanges })).toEqual(expected);
+	expect(importLocations(null)).toEqual([]);
 });

@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 
 use super::EditorMetrics;
 use crate::commands::Outcome;
-use crate::diff_editor::Side;
+use crate::diff_editor::{Side, diff_snapshot};
 use crate::editor::folding::tracked;
-use crate::editor::{OpenEditor, Position, TextModel};
+use crate::editor::{OpenEditor, Position, SharedModel, TextModel};
 use crate::workbench::Workbench;
 use crate::workbench::host_requests::uri_parts;
 use crate::workbench::transition::{Transition, next_frame, toggle};
@@ -206,11 +206,11 @@ fn compute_changes(quick_diffs: &[(QuickDiffKind, &[String])], modified: &[Strin
     (diffs, all)
 }
 
-/// One diff's input, taken from the models so the diff runs off the main thread, as upstream's worker does.
-struct DiffTexts {
+/// The models on the foreground thread, then their line snapshots on the diff worker.
+struct DiffInputs<T> {
     versions: Vec<u32>,
-    originals: Vec<(QuickDiffKind, String)>,
-    modified: String,
+    originals: Vec<(QuickDiffKind, T)>,
+    modified: T,
     options: diff::DiffOptions,
 }
 
@@ -221,14 +221,38 @@ struct Diffed {
     ends: Vec<(Position, Position)>,
 }
 
-impl DiffTexts {
+impl DiffInputs<SharedModel> {
+    async fn snapshot(mut self) -> DiffInputs<Vec<String>> {
+        let mut originals = Vec::with_capacity(self.originals.len());
+        for (index, (kind, model)) in self.originals.into_iter().enumerate() {
+            let (version, lines) = diff_snapshot(Some(model)).await;
+            self.versions[index] = version;
+            originals.push((kind, lines));
+        }
+        // Without an original there is nothing to compare the text with.
+        let modified = if originals.is_empty() {
+            Vec::new()
+        } else {
+            let (version, lines) = diff_snapshot(Some(self.modified)).await;
+            *self.versions.last_mut().expect("the modified model's version") = version;
+            lines
+        };
+        DiffInputs { versions: self.versions, originals, modified, options: self.options }
+    }
+
+    /// Format-on-save needs the changes immediately. It can borrow the lines in place.
+    fn changes_now(&self) -> Vec<QuickDiffChange> {
+        let originals: Vec<_> = self.originals.iter().map(|(kind, model)| (*kind, model.borrow())).collect();
+        let inputs: Vec<_> = originals.iter().map(|(kind, model)| (*kind, model.document.lines.as_slice())).collect();
+        compute_changes(&inputs, &self.modified.borrow().document.lines, self.options).0
+    }
+}
+
+impl DiffInputs<Vec<String>> {
     fn diff(self) -> Diffed {
-        let lines = |text: &str| -> Vec<String> { text.split('\n').map(str::to_owned).collect() };
-        let originals: Vec<_> = self.originals.iter().map(|(kind, text)| (*kind, lines(text))).collect();
-        let inputs: Vec<_> = originals.iter().map(|(kind, lines)| (*kind, lines.as_slice())).collect();
-        let modified = lines(&self.modified);
-        let (changes, all_changes) = compute_changes(&inputs, &modified, self.options);
-        let ends = changes.iter().map(|change| decoration_ends(change, &modified)).collect();
+        let inputs: Vec<_> = self.originals.iter().map(|(kind, lines)| (*kind, lines.as_slice())).collect();
+        let (changes, all_changes) = compute_changes(&inputs, &self.modified, self.options);
+        let ends = changes.iter().map(|change| decoration_ends(change, &self.modified)).collect();
         Diffed { versions: self.versions, changes, all_changes, ends }
     }
 }
@@ -514,14 +538,15 @@ impl Workbench {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
-            let texts = workbench.update(cx, |workbench, _| {
-                let texts = workbench.quick_diff_texts(&key);
+            let models = workbench.update(cx, |workbench, _| {
+                let models = workbench.quick_diff_models(&key);
                 if let Some(entry) = workbench.quick_diffs.entries.get_mut(&key) {
-                    entry.diffing = texts.is_some();
+                    entry.diffing = models.is_some();
                 }
-                texts
+                models
             });
-            let Ok(Some(texts)) = texts else { return };
+            let Ok(Some(models)) = models else { return };
+            let texts = models.snapshot().await;
             let diffed = cx.background_spawn(async move { texts.diff() }).await;
             let _ = workbench.update(cx, |workbench, cx| workbench.quick_diff_computed(&key, diffed, cx));
         });
@@ -570,13 +595,12 @@ impl Workbench {
         Some(versions)
     }
 
-    fn quick_diff_texts(&self, key: &(String, PathBuf)) -> Option<DiffTexts> {
+    fn quick_diff_models(&self, key: &(String, PathBuf)) -> Option<DiffInputs<SharedModel>> {
         let versions = self.quick_diff_versions(key)?;
-        let text = |side: &Side| Some(self.editors.model(&side.scheme, &side.path)?.document().lines.join("\n"));
-        let originals: Vec<_> = self.quick_diffs.entries[key].quick_diffs.iter().map(|quick_diff| Some((quick_diff.kind, text(&quick_diff.original)?))).collect::<Option<_>>()?;
-        // Without an original there is nothing to compare the text with.
-        let modified = if originals.is_empty() { String::new() } else { text(&Side { scheme: key.0.clone(), path: key.1.clone() })? };
-        Some(DiffTexts { versions, originals, modified, options: quick_diff_options(self.quick_diff_ignores_trim_whitespace()) })
+        let model = |side: &Side| Some(self.editors.model(&side.scheme, &side.path)?.model.clone());
+        let originals = self.quick_diffs.entries[key].quick_diffs.iter().map(|quick_diff| Some((quick_diff.kind, model(&quick_diff.original)?))).collect::<Option<_>>()?;
+        let modified = self.editors.model(&key.0, &key.1)?.model.clone();
+        Some(DiffInputs { versions, originals, modified, options: quick_diff_options(self.quick_diff_ignores_trim_whitespace()) })
     }
 
     fn quick_diff_ignores_trim_whitespace(&self) -> bool {
@@ -648,9 +672,9 @@ impl Workbench {
     /// (`getOriginalResource`): formatting the modified lines on save cannot wait for the delayed diff.
     pub(in crate::workbench) fn quick_diff_line_changes(&self, editor: &OpenEditor) -> Option<Vec<QuickDiffChange>> {
         let entry = self.quick_diff_entry(editor).filter(|entry| !entry.quick_diffs.is_empty())?;
-        let texts = self.quick_diff_texts(&(editor.document().scheme.clone(), editor.document().path.clone()));
-        Some(match texts.filter(|texts| texts.versions != entry.versions) {
-            Some(texts) => texts.diff().changes,
+        let models = self.quick_diff_models(&(editor.document().scheme.clone(), editor.document().path.clone()));
+        Some(match models.filter(|models| models.versions != entry.versions) {
+            Some(models) => models.changes_now(),
             None => entry.changes.clone(),
         })
     }
@@ -952,6 +976,28 @@ mod tests {
     fn quick_diff_counts_complete_lines_inserted_into_an_empty_file_as_added() {
         let (changes, _) = compute_changes(&[(QuickDiffKind::Primary, &lines(""))], &lines("added\n"), quick_diff_options(true));
         assert_eq!(changes, [change(ChangeKind::Add, (1, 1), (0, 0), 0, (1, 2))]);
+    }
+
+    #[test]
+    fn quick_diff_snapshots_keep_the_versions_actually_copied_after_an_edit() {
+        use futures::FutureExt;
+
+        let mut original = crate::editor::test_editor(&"old\n".repeat(4096), "\n");
+        let mut modified = crate::editor::test_editor("x", "\n");
+        let inputs = |original: &OpenEditor, modified: &OpenEditor| DiffInputs {
+            versions: vec![original.text_model().version_id, 0, modified.text_model().version_id],
+            originals: vec![(QuickDiffKind::Primary, original.model.clone())],
+            modified: modified.model.clone(),
+            options: quick_diff_options(false),
+        };
+        let mut snapshot = std::pin::pin!(inputs(&original, &modified).snapshot());
+        assert!(snapshot.as_mut().now_or_never().is_none());
+        original.type_text("new").unwrap();
+        modified.execute_edits(vec![(Position::new(0, 0), Position::new(0, 1), String::new(), false)], None, crate::editor::EditReason::ApplyEdits);
+        let copied = futures::executor::block_on(snapshot).diff();
+        let current = inputs(&original, &modified);
+        assert_eq!(copied.versions, current.versions);
+        assert_eq!(copied.changes, current.changes_now(), "the gutter and format-on-save see the same changes");
     }
 
     #[test]
@@ -1257,7 +1303,8 @@ mod tests {
         cx.run_until_parked();
         let has_changes_before_splice = workbench.update_in(cx, |workbench, _, cx| {
             workbench.update_quick_diff(cx);
-            assert_eq!(workbench.quick_diff_texts(&("file".into(), untracked.clone())).unwrap().modified, "", "a file without an original is not copied");
+            let models = workbench.quick_diff_models(&("file".into(), untracked.clone())).unwrap();
+            assert!(futures::FutureExt::now_or_never(models.snapshot()).unwrap().modified.is_empty(), "a file without an original is not copied");
             workbench.quick_diff_line_changes(workbench.editors.active().unwrap()).is_some()
         });
         assert!(!has_changes_before_splice);

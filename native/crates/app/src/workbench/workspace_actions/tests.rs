@@ -376,6 +376,8 @@ fn an_opened_or_recent_folder_with_a_trailing_separator_is_sanitized(cx: &mut Te
 #[gpui::test]
 fn ctrl_r_again_in_open_recent_moves_on_and_releasing_ctrl_accepts(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_with("recent-navigate", "{}", cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     workbench.update(cx, |workbench, _| {
         workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
         let files = ["one.txt", "two.txt", "three.txt"].map(|name| crate::recently_opened::entry(crate::recently_opened::Kind::File, &dir.join("project").join(name), None));

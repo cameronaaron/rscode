@@ -12,7 +12,7 @@ use crate::commands::Outcome;
 use crate::editor::decoration_types::{Stickiness, TextDecoration};
 use crate::editor::{OpenEditor, PeekOwner, Position, Selection, TextDocument, VerticalReveal, Viewport, char_column, utf16_column};
 use crate::references_model::{Location, ReferencesModel};
-use crate::workbench::editor_options::STABLE_PEEK;
+use crate::workbench::editor_options::{OCCURRENCES_HIGHLIGHT, STABLE_PEEK};
 
 /// referencesTree.ts `Delegate.getHeight`.
 const ROW_HEIGHT: f32 = 23.;
@@ -257,6 +257,10 @@ impl Workbench {
         let (languages, settings) = (&self.languages, &self.settings);
         let preview = self.editors.show_in_peek_editor(PeekOwner::References, &scheme, &path, || TextDocument::from_text("inmemory", std::path::Path::new("/model"), &crate::nls::localize_key(Some("vs/editor/contrib/gotoSymbol/browser/peek/referencesWidget#missingPreviewMessage"), "no preview available"), "utf8".into(), Some("plaintext"), languages, &settings.lock().unwrap())).editor.model_id;
         let viewport = Viewport { height: body_height, ..self.code_editor_viewport(preview) };
+        // The preview starts suppressed until the setting is applied, and the same-model share never
+        // reaches another file's preview: read its own `editor.occurrencesHighlight` before the
+        // mutable borrow, so `set_selections` below highlights the reference word without text focus.
+        let off = self.editors.peek_editor(PeekOwner::References).is_some_and(|preview| self.editor_option(preview, &OCCURRENCES_HIGHLIGHT) == "off");
         let peek = self.editors.peek_editors.iter_mut().find(|peek| peek.owner == PeekOwner::References).expect("just shown");
         peek.viewport = viewport;
         let preview = &mut peek.editor;
@@ -271,6 +275,7 @@ impl Workbench {
         let decorations = decorated.into_iter().map(|range| TextDecoration { stickiness: Stickiness::NeverGrowsWhenTypingAtEdges, ..TextDecoration::new(REFERENCE_DECORATION, position(range.start), position(range.end)) }).collect();
         let start = position(location.selection().start);
         preview.replace_decorations(REFERENCE_DECORATION, decorations);
+        preview.occurrences_highlight_off = off;
         preview.set_selections(vec![Selection::caret(start)]);
         preview.reveal_range(start, start, VerticalReveal::Center, viewport);
     }

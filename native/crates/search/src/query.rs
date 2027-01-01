@@ -124,14 +124,53 @@ fn folder_excludes(exclude: &Expression, options: glob::Options, relative: &str)
 
 /// `extUri.relativePath` of a path under `root`, `/`-separated; `None` outside it. `ignore_case` compares as
 /// `extUriIgnorePathCase` does.
-fn relative_path(root: &Path, path: &Path, ignore_case: bool) -> Option<String> {
-    // Windows paths use `\`, the globs and the relative path `/`.
-    let (root, path) = (root.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"), path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"));
-    let root = root.trim_end_matches('/');
-    let prefix = path.get(..root.len())?;
-    let same = if ignore_case { prefix.to_lowercase() == root.to_lowercase() } else { prefix == root };
-    let rest = &path[root.len()..];
-    (same && (rest.is_empty() || rest.starts_with('/'))).then(|| rest.trim_start_matches('/').to_string())
+pub(crate) fn relative_path(root: &Path, path: &Path, ignore_case: bool) -> Option<String> {
+    let root = files::strip_verbatim_prefix(root);
+    let path = files::strip_verbatim_prefix(path);
+    let rest = if ignore_case {
+        let mut path_components = path.components();
+        for base in root.components() {
+            let next = path_components.next()?;
+            if !component_eq_ignore_case(&next, &base) {
+                return None;
+            }
+        }
+        path_components.as_path()
+    } else {
+        path.strip_prefix(root).ok()?
+    };
+    let mut out = String::new();
+    for component in rest.components() {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&component.as_os_str().to_string_lossy());
+    }
+    Some(out)
+}
+
+fn component_eq_ignore_case(a: &std::path::Component, b: &std::path::Component) -> bool {
+    use std::path::{Component, Prefix};
+    let str_eq = |left: &std::ffi::OsStr, right: &std::ffi::OsStr| {
+        let (left, right) = (left.to_string_lossy(), right.to_string_lossy());
+        left.eq_ignore_ascii_case(&right) || (!left.is_ascii() && left.to_lowercase() == right.to_lowercase())
+    };
+    match (a, b) {
+        (Component::Prefix(a), Component::Prefix(b)) => match (a.kind(), b.kind()) {
+            (Prefix::Disk(a), Prefix::Disk(b))
+            | (Prefix::VerbatimDisk(a), Prefix::VerbatimDisk(b))
+            | (Prefix::Disk(a), Prefix::VerbatimDisk(b))
+            | (Prefix::VerbatimDisk(a), Prefix::Disk(b)) => a.eq_ignore_ascii_case(&b),
+            (Prefix::UNC(server_a, share_a), Prefix::UNC(server_b, share_b))
+            | (Prefix::VerbatimUNC(server_a, share_a), Prefix::VerbatimUNC(server_b, share_b)) => {
+                str_eq(server_a, server_b) && str_eq(share_a, share_b)
+            }
+            (Prefix::DeviceNS(a), Prefix::DeviceNS(b)) | (Prefix::Verbatim(a), Prefix::Verbatim(b)) => str_eq(a, b),
+            _ => false,
+        },
+        (Component::Normal(a), Component::Normal(b)) => str_eq(a, b),
+        _ => a == b,
+    }
 }
 
 /// `getContentPattern`.
@@ -308,5 +347,35 @@ mod tests {
             let pattern = text_query(&json!({ "pattern": text, "isRegExp": false }), &[], &json!({}), &settings).content_pattern.unwrap();
             assert_eq!(pattern.is_multiline, multiline, "{text:?}");
         }
+    }
+
+    #[test]
+    fn globs_match_case_unless_the_caller_ignores_it_and_relative_path_handles_case() {
+        let query = file_query(&[PathBuf::from("/w")], &json!({}), &settings);
+        assert!(!query.ignore_glob_case);
+        let explicit = file_query(&[PathBuf::from("/w")], &json!({ "ignoreGlobCase": true }), &settings);
+        assert!(explicit.ignore_glob_case);
+        assert_eq!(relative_path(Path::new("/W/Repo"), Path::new("/w/repo/src/a.rs"), true).as_deref(), Some("src/a.rs"));
+        assert_eq!(relative_path(Path::new("/W/Repo"), Path::new("/w/repo/src/a.rs"), false), None);
+        assert_eq!(relative_path(Path::new("/w/café"), Path::new("/w/CAFÉ/a.rs"), true).as_deref(), Some("a.rs"));
+        assert_eq!(relative_path(Path::new("/repo/./src"), Path::new("/repo/src/lib"), false).as_deref(), Some("lib"));
+        assert_eq!(relative_path(Path::new("/repo//src"), Path::new("/repo/src/lib"), false).as_deref(), Some("lib"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn relative_path_and_query_filter_preserve_posix_backslashes() {
+        let backslash_file = Path::new(r"/w/a\b.rs");
+        let nested_file = Path::new("/w/a/b.rs");
+        assert_eq!(relative_path(Path::new("/w"), backslash_file, false).as_deref(), Some(r"a\b.rs"));
+        assert_eq!(relative_path(Path::new("/w"), nested_file, false).as_deref(), Some("a/b.rs"));
+
+        let exclude = json!({ "a/b.rs": true }).as_object().unwrap().clone();
+        let query = Query {
+            folder_queries: vec![FolderQuery { folder: PathBuf::from("/w"), exclude_pattern: Some(exclude), ..FolderQuery::default() }],
+            ..Query::default()
+        };
+        assert!(path_included_in_query(&query, backslash_file));
+        assert!(!path_included_in_query(&query, nested_file));
     }
 }

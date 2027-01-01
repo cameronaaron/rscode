@@ -35,7 +35,7 @@ Extensions start more processes (git, language servers). Those are children of t
 
 ### Crates
 
-`native/` is one Cargo workspace (`native/Cargo.toml`) with the crates of `native/crates`. The dependencies point one way: `app` uses all, `exthost` uses `config`, `files`, `search` and `storage`, `search` uses `files`, `files` uses `config`.
+`native/` is one Cargo workspace (`native/Cargo.toml`) with the crates of `native/crates`. The dependencies point one way: `app` uses all, `exthost` uses `config`, `files`, `search` and `storage`, `search` uses `files`, `files` uses `config`. The crates that print from the app use `stdio`.
 
 | Crate | Owns | Upstream |
 |---|---|---|
@@ -51,10 +51,11 @@ Extensions start more processes (git, language servers). Those are children of t
 | `diff` | The line and character diff. | `src/vs/editor/common/diff` |
 | `ghostty_vt` | The terminal screen: libghostty-vt behind the types the terminal draws from. | none, it takes the place of xterm.js |
 | `pixeldiff` | Screenshot comparison for the port's tools. | none |
+| `stdio` | `println!` and `eprintln!` that drop a line nobody can read, where the macros of `std` panic. | none |
 
 **Invariant:** only `app` depends on GPUI. The other crates are plain data and I/O, so their tests need no window and run in milliseconds.
 
-**Invariant:** `config`, `diff`, `files`, `ghostty_vt`, `pixeldiff`, `search`, `storage`, `textmate` and `treesitter` contain no `unsafe` code. `#![forbid(unsafe_code)]` at each crate root enforces it. See [docs/memory-safety.md](docs/memory-safety.md).
+**Invariant:** `config`, `diff`, `files`, `ghostty_vt`, `pixeldiff`, `search`, `stdio`, `storage`, `textmate` and `treesitter` contain no `unsafe` code. `#![forbid(unsafe_code)]` at each crate root enforces it. See [docs/memory-safety.md](docs/memory-safety.md).
 
 GPUI comes from gpui-fast, a Zed GPUI fork with Retained Mode (a frame redraws only the views that called `cx.notify()`), pinned by commit in `native/Cargo.toml`. The GPUI crates the port changes are copies in `native/vendor/gpui-fast` (`native/vendor/README.md`). Retained Mode keeps a view's last frame until it notifies, so a change to what a view draws must notify it; a value measured in paint and read by the next render draws again through `part_view::redraw_after_frame` (`port/notes.md`, "GPUI on gpui-fast"). Do not edit `native/vendor` for a feature: a change there is a change to the framework, and `git log -p native/vendor` must show only such changes.
 

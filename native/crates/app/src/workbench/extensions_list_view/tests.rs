@@ -16,8 +16,11 @@ use crate::workbench::Workbench;
 fn only_a_stable_build_installs_the_release_version_first() {
     let install = |quality| {
         let _quality = crate::product::test_quality::set(quality);
-        let button = super::install_dropdown("pub.ext".into(), true, Some("Open VSX"));
-        assert_eq!(button.args, [json!("pub.ext"), json!(false), json!("Open VSX")], "the button and its dropdown install from the row's store");
+        let store = exthost::stores::test_support::vscode_store("mirror", "https://mirror.example/gallery");
+        let source = std::rc::Rc::new(("pub.ext".into(), Some(store)));
+        let button = super::install_dropdown("pub.ext".into(), true, Some(source.clone()));
+        assert_eq!(button.args, [json!("pub.ext"), json!(false)], "the store is private to the built-in");
+        assert_eq!(button.source, Some(source));
         let [MenuAction::Command { id, title, .. }] = button.dropdown.as_slice() else { panic!("one dropdown command") };
         (button.label, button.command, id.clone(), title.clone())
     };
@@ -25,7 +28,7 @@ fn only_a_stable_build_installs_the_release_version_first() {
     for quality in [Some("insider"), None] {
         assert_eq!(install(quality), ("Install Pre-Release".into(), "extensions.installPreRelease", "extensions.install".into(), "Install Release Version".into()));
     }
-    assert_eq!(super::install_dropdown("pub.ext".into(), false, None).args[2], serde_json::Value::Null, "no store without one");
+    assert!(super::install_dropdown("pub.ext".into(), false, None).source.is_none());
 }
 
 /// extensionsActions.ts `ManageExtensionAction.getActionGroups`: after enablement, auto update and uninstall come the

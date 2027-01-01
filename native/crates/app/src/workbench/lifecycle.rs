@@ -239,13 +239,14 @@ pub(super) async fn quit_all_windows(cx: &mut AsyncWindowContext) -> bool {
 
 /// Saves the windows state when the app quits without the workbench's Quit command: AppKit quits from the Dock, and
 /// Windows ends the session (shutdown, restart, logoff) through GPUI's quit callback, which runs the app quit
-/// observers, as `lifecycleMainService.onWillShutdown` saves them in windowsStateHandler.ts.
+/// observers, as `lifecycleMainService.onWillShutdown` saves them in windowsStateHandler.ts. Any quit then flushes the
+/// storages: GPUI polls the future once every observer has run and the windows are gone, and AppKit exits right after.
 pub(crate) fn watch_app_quit(cx: &App) {
     cx.on_app_quit(|cx| {
         if cx.windows().into_iter().any(|handle| handle.downcast::<Workbench>().is_some()) {
             save_windows_state(cx);
         }
-        async {}
+        async { storage::flush_all() }
     }).detach();
 }
 

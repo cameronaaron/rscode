@@ -98,7 +98,7 @@ impl Workbench {
         for profile in &testing.profiles {
             profiles |= if profiles & profile.group != 0 { HAS_NON_DEFAULT_PROFILE } else { profile.group };
         }
-        let active_editor_has_tests = self.editors.active().is_some_and(|editor| testing.collection.tests_in_file(&editor.document().path.to_string_lossy()).next().is_some());
+        let active_editor_has_tests = self.editors.active().is_some_and(|editor| testing.collection.tests_in_file(&editor.document().path.to_string_lossy()).is_some());
         for (key, value) in [
             ("testing.providerCount", json!(testing.controllers.len())),
             ("testing.canRefresh", any_controller(CAPABILITY_REFRESH)),

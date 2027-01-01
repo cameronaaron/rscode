@@ -14,7 +14,7 @@ native/target/debug/rscode
 
 `port/tools/setup` first names every tool you miss, each with its install command, and installs nothing with `sudo` itself. Then it clones VS Code 1.151.0 into `upstream/`, compiles it, fetches the built-in extensions and bundles the extension host. Run it again after a failure or an uplift: it skips the steps that are done. The compile needs more than 8 GB of memory (its TypeScript compiler alone takes over 6 GB) and `upstream/` takes 5 GB of disk. To read upstream without building, `port/tools/setup --source` fetches only the source and needs only git.
 
-This is a development build, much slower than a release. To measure speed, or to run a tool in `port/tools` that starts `native/target/release/rscode`, build with `cargo gc build --release -p app`: its link alone takes about 13 GB of memory and over 10 minutes.
+This is a development build, much slower than a release. For an optimized app that you change and rebuild often, build with `cargo gc build --profile release-fast -p app` and start `native/target/release-fast/rscode`. To measure speed, or to run a tool in `port/tools` that starts `native/target/release/rscode`, build with `cargo gc build --release -p app`: its link alone takes about 13 GB of memory and over 10 minutes.
 
 What the tools are for:
 

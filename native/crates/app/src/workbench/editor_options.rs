@@ -83,6 +83,8 @@ pub(super) const CONTEXTMENU: EditorOption<bool> = EditorOption { key: "editor.c
 pub(super) const CURSOR_BLINKING: EditorOption<&str> = EditorOption { key: "editor.cursorBlinking", validate: |value| string_set(value, "blink", &["blink", "smooth", "phase", "expand", "solid"]) };
 pub(super) const CURSOR_SMOOTH_CARET_ANIMATION: EditorOption<&str> = EditorOption { key: "editor.cursorSmoothCaretAnimation", validate: |value| string_set(value, "off", &["off", "explicit", "on"]) };
 pub(super) const CURSOR_STYLE: EditorOption<&str> = EditorOption { key: "editor.cursorStyle", validate: |value| string_set(value, "line", CURSOR_STYLES) };
+pub(super) const CURSOR_SURROUNDING_LINES: EditorOption<usize> = EditorOption { key: "editor.cursorSurroundingLines", validate: |value| clamped_int(value, 0, 0, MAX_SAFE_SMALL_INTEGER) };
+pub(super) const CURSOR_SURROUNDING_LINES_STYLE: EditorOption<&str> = EditorOption { key: "editor.cursorSurroundingLinesStyle", validate: |value| string_set(value, "default", &["default", "all"]) };
 pub(super) const DEFINITION_LINK_OPENS_IN_PEEK: EditorOption<bool> = EditorOption { key: "editor.definitionLinkOpensInPeek", validate: |value| boolean(value, false) };
 pub(super) const DOUBLE_CLICK_SELECTS_BLOCK: EditorOption<bool> = EditorOption { key: "editor.doubleClickSelectsBlock", validate: |value| boolean(value, true) };
 pub(super) const DRAG_AND_DROP: EditorOption<bool> = EditorOption { key: "editor.dragAndDrop", validate: |value| boolean(value, true) };
@@ -145,6 +147,7 @@ pub(super) const MOUSE_MIDDLE_CLICK_ACTION: EditorOption<&str> = EditorOption { 
 pub(super) const MOUSE_WHEEL_SCROLL_SENSITIVITY: EditorOption<f32> = EditorOption { key: "editor.mouseWheelScrollSensitivity", validate: |value| match float(value, 1.) { 0. => 1., sensitivity => sensitivity as f32 } };
 pub(super) const MOUSE_WHEEL_ZOOM: EditorOption<bool> = EditorOption { key: "editor.mouseWheelZoom", validate: |value| boolean(value, false) };
 pub(super) const MULTI_CURSOR_MODIFIER: EditorOption<&str> = EditorOption { key: "editor.multiCursorModifier", validate: |value| string_set(value, "alt", &["ctrlCmd", "alt"]) };
+pub(super) const OCCURRENCES_HIGHLIGHT: EditorOption<&str> = EditorOption { key: "editor.occurrencesHighlight", validate: |value| string_set(value, "singleFile", &["off", "singleFile", "multiFile"]) };
 pub(super) const OCCURRENCES_HIGHLIGHT_FROM_ALL_PROVIDERS: EditorOption<bool> = EditorOption { key: "editor.occurrencesHighlightFromAllProviders", validate: |value| boolean(value, false) };
 pub(super) const OVERTYPE_CURSOR_STYLE: EditorOption<&str> = EditorOption { key: "editor.overtypeCursorStyle", validate: |value| string_set(value, "block", CURSOR_STYLES) };
 /// rename.ts, not an editor option: the schema's default.

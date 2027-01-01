@@ -155,7 +155,11 @@ fn a_watch_that_failed_at_startup_prompts_in_a_user_namespace(cx: &mut TestAppCo
     let folder = std::env::temp_dir().join(format!("code-gpui-enospc-fresh-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let (workbench, cx) = open(&folder, cx);
-    workbench.update(cx, |workbench, _| workbench.restore_workspace_state(Arc::new(Mutex::new(storage::Storage::in_memory()))));
+    workbench.update(cx, |workbench, _| {
+        workbench.restore_workspace_state(Arc::new(Mutex::new(storage::Storage::in_memory())));
+        // The watch fails on the watcher's queue thread, which `run_until_parked` does not wait for.
+        workbench.text_files.watcher.as_ref().unwrap().roots();
+    });
     cx.run_until_parked();
     let prompted = prompts(&workbench, cx).len();
     std::fs::remove_dir_all(&folder).unwrap();

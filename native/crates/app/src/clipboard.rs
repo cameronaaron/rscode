@@ -7,7 +7,7 @@ use gpui::App;
 
 use crate::editor_history::{file_path, file_uri_string};
 
-const FILE_FORMAT: &str = "code/file-list";
+pub(crate) const FILE_FORMAT: &str = "code/file-list";
 /// `NSPasteboardTypeHTML` on macOS, CF_HTML's registered name on Windows, Chromium's `kMimeTypeHtml` elsewhere.
 const HTML_FORMAT: &str = if cfg!(target_os = "macos") {
     "public.html"
@@ -38,7 +38,12 @@ pub fn read_resources(cx: &App) -> Vec<PathBuf> {
 /// terminal.clipboard.contribution.ts `paste`: the first of `readResources`, when it is a `file:` URI.
 pub fn first_file_resource(cx: &App) -> Option<PathBuf> {
     let data = pasteboard::read_data(FILE_FORMAT, cx)?;
-    String::from_utf8_lossy(&data).split('\n').next().and_then(file_path)
+    first_file_in(&data)
+}
+
+pub(crate) fn first_file_in(data: &[u8]) -> Option<PathBuf> {
+    let first = data.split(|byte| *byte == b'\n').next()?;
+    file_path(&String::from_utf8_lossy(first))
 }
 
 /// The clipboard's `code/file-list` as raw lines, URIs that are not files included.

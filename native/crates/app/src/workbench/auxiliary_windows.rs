@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, Context, DispatchPhase, Entity, InteractiveElement, IntoElement, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    PlatformInput, Point, Render, Rgba, Styled, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, point, prelude::*, px, size,
+    PlatformInput, Point, Render, Rgba, Size, Styled, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, point, prelude::*, px, size,
 };
 use serde_json::{Value, json};
 
@@ -48,6 +48,8 @@ struct AuxiliaryWindowState {
     part: u32,
     /// `None` until the window opens, after the update that made the part.
     handle: Option<WindowHandle<AuxiliaryWindow>>,
+    /// The root that drew this part. During a pointer event the window is borrowed, so its handle cannot read it.
+    drawn_in: Option<gpui::EntityId>,
     /// The window's screen bounds as last drawn, for the parts state.
     bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Compact mode (auxiliaryEditorPart.ts `updateCompact`) and the part's active editor it last saw.
@@ -94,6 +96,7 @@ impl Render for AuxiliaryWindow {
         let workbench = self.workbench.upgrade();
         match workbench {
             Some(workbench) => workbench.update(cx, |workbench, cx| {
+                workbench.theme.set_modern_ui(workbench.modern_ui());
                 let glass = workbench.theme.glass();
                 if glass != self.window_glass {
                     self.window_glass = glass;
@@ -227,6 +230,10 @@ impl Workbench {
         if matches!(transfer, Transfer::MoveEditor | Transfer::CopyEditor) && self.editors.active().is_none() {
             return;
         }
+        // Copying or opening an empty window leaves the source editors where they are; only a move ends their drags.
+        if matches!(transfer, Transfer::MoveEditor | Transfer::MoveGroup) {
+            self.cancel_pointer_drags_for_group(source, cx);
+        }
         let copies: Vec<_> = match transfer {
             Transfer::CopyEditor => self.copy_active_editor().into_iter().collect(),
             Transfer::CopyGroup => self.copy_group_editors(),
@@ -253,11 +260,11 @@ impl Workbench {
         // `mergeGroup` removes the moved group unless it is its part's last.
         let several = self.part_of_group(source).is_some_and(|part| self.part_groups(part).len() > 1);
         if transfer == Transfer::MoveGroup && several {
-            self.remove_group(source);
+            self.remove_group(source, cx);
         }
         let empty = self.editors.editors.is_empty();
         self.auxiliary_windows.windows.last_mut().expect("created above").focus_scrolled = empty;
-        self.close_group_if_empty(source);
+        self.close_group_if_empty(source, cx);
         self.editors_changed(cx);
         self.resolve_custom_editors(cx);
     }
@@ -301,7 +308,7 @@ impl Workbench {
         let group = self.editors.add_group(false);
         let layout = PartLayout::auxiliary(group, f32::from(bounds.size.width), f32::from(bounds.size.height));
         self.editor_groups.parked.push((part, layout));
-        self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false });
+        self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, drawn_in: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false });
         self.auxiliary_windows.active = Some(part);
         self.open_auxiliary_window(part, bounds, cx);
         group
@@ -383,7 +390,7 @@ impl Workbench {
                     }
                 });
             }
-            self.remove_group(group);
+            self.remove_group(group, cx);
         }
         self.editors_changed(cx);
         self.save_editor_part_state();
@@ -415,6 +422,7 @@ impl Workbench {
 
     /// The main window closes or reloads: its editor windows close with it and keep their state.
     pub(super) fn remove_auxiliary_windows(&mut self, cx: &mut Context<Self>) {
+        self.cancel_pointer_drags(cx);
         self.save_editor_part_state();
         for state in std::mem::take(&mut self.auxiliary_windows.windows) {
             self.auxiliary_windows.closing.extend(state.handle);
@@ -449,6 +457,39 @@ impl Workbench {
         }
     }
 
+    /// Scrollbar and minimap events can outlive a change of focus. Invalidate the part that owns the gesture.
+    pub(super) fn notify_scrollbar_view(&self, group: u32, cx: &mut Context<Self>) {
+        let view = match self.part_of_group(group) {
+            Some(MAIN_PART) => self.main_editor_view(),
+            Some(part) => self.auxiliary_windows.windows.iter().find(|state| state.part == part).and_then(|state| state.drawn_in),
+            None => None,
+        };
+        match view {
+            Some(view) => App::notify(cx, view),
+            None => cx.notify(),
+        }
+    }
+
+    fn main_editor_view(&self) -> Option<gpui::EntityId> {
+        self.part_views.get(&super::part_view::CachedPart::Grid(super::layout::Part::Editor)).map(|view| view.entity_id())
+    }
+
+    /// The minimap timers are shared. Another window can restart a timer while the first still shows its slider.
+    /// Only expiry needs every editor view. Each view schedules its own transition frames.
+    pub(super) fn notify_minimap_fade(&self, group: u32, cx: &mut Context<Self>) {
+        if self.auxiliary_windows.windows.is_empty() {
+            return self.notify_scrollbar_view(group, cx);
+        }
+        if self.part_of_group(group).is_none() {
+            cx.notify();
+        } else if let Some(view) = self.main_editor_view() {
+            App::notify(cx, view);
+        }
+        for view in self.auxiliary_windows.windows.iter().filter_map(|state| state.drawn_in) {
+            App::notify(cx, view);
+        }
+    }
+
     /// The part of `window` when it is one of this workbench's editor windows.
     pub(super) fn auxiliary_part_of_window(&self, window: &Window) -> Option<u32> {
         self.auxiliary_windows.part_of_window(window.window_handle())
@@ -473,7 +514,8 @@ impl Workbench {
     /// An editor window: the title bar, the part's groups and the status bar with the part's editor status
     /// (auxiliaryEditorPart.ts `create`), and the overlays while it is the active window.
     fn auxiliary_window_contents(&mut self, part: u32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(state) = self.auxiliary_windows.windows.iter().find(|state| state.part == part) else { return div().into_any_element() };
+        let Some(state) = self.auxiliary_windows.windows.iter_mut().find(|state| state.part == part) else { return div().into_any_element() };
+        state.drawn_in = Some(window.current_view());
         state.bounds.set(window.bounds());
         let Some(group) = self.part_active_group(part) else { return div().into_any_element() };
         self.sync_editors(cx);
@@ -505,9 +547,13 @@ impl Workbench {
                 workbench.cancel_keybinding_repeat();
                 workbench.cancel_terminal_selection_on_press(event.button);
             }))
-            .on_modifiers_changed(cx.listener(|workbench, event: &gpui::ModifiersChangedEvent, _, cx| workbench.keybinding_modifiers_changed(event.modifiers, cx)))
+            .on_modifiers_changed(cx.listener(|workbench, event: &gpui::ModifiersChangedEvent, window, cx| {
+                workbench.keybinding_modifiers_changed(event.modifiers, cx);
+                workbench.quick_input_modifiers_changed(event, window, cx);
+            }))
             .capture_key_up(cx.listener(|workbench, event: &gpui::KeyUpEvent, window, cx| workbench.key_up(event, window, cx)))
             .on_key_down(cx.listener(Self::tab_key_down))
+            .child(self.pointer_drag_listener(cx).absolute().inset_0())
             .child(title_bar)
             .child(editor)
             .when(self.is_status_bar_visible() && !compact, |root| root.child(status_bar))
@@ -556,7 +602,7 @@ impl Workbench {
             .flex()
             .justify_end()
             .items_center()
-            .px(px(12.))
+            .px(px(if self.modern_ui() { 12. } else { 2. }))
             .bg(background)
             .text_color(foreground)
             .text_size(px(12.))
@@ -629,7 +675,7 @@ impl Workbench {
             let part = self.auxiliary_windows.last_part;
             let group = self.editors.add_group(false);
             self.editor_groups.parked.push((part, PartLayout::auxiliary(group, f32::from(bounds.size.width), f32::from(bounds.size.height))));
-            self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false });
+            self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, drawn_in: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false });
             self.activate_group(group);
             self.restore_part_state(part, &stored["state"]);
             self.set_compact(part, stored["compact"] == true);
@@ -697,7 +743,7 @@ impl Workbench {
                             forward(handle, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers: event.modifiers, click_count: 1 }), cx);
                         }
                         None => {
-                            let screen = window.bounds().origin + event.position;
+                            let screen = screen_position(window, event.position);
                             if let Ok(Some(dragged)) = dragged {
                                 cx.stop_propagation();
                                 let _ = released.update(cx, |workbench, cx| workbench.drop_tab_outside_windows(&dragged, screen, event.modifiers, window, cx));
@@ -733,19 +779,41 @@ fn dragging_tab(workbench: &WeakEntity<Workbench>, cx: &App) -> bool {
     workbench.upgrade().is_some_and(|workbench| workbench.read(cx).editor_groups.dragged_tab.is_some())
 }
 
+/// The screen position of the content's top left corner, which a window's mouse positions start from. A macOS window
+/// with a native title bar (`window.nativeTabs`) has the title bar and the tab bar above its content.
+fn content_origin(frame: Bounds<Pixels>, content: Size<Pixels>) -> Point<Pixels> {
+    let title_bar = if cfg!(target_os = "macos") { (frame.size.height - content.height).max(px(0.)) } else { px(0.) };
+    frame.origin + point(px(0.), title_bar)
+}
+
+fn screen_position(window: &Window, position: Point<Pixels>) -> Point<Pixels> {
+    content_origin(window.bounds(), window.viewport_size()) + position
+}
+
+/// dnd.ts `getNewWindowBoundsAtDragEnd`: the window's own title bar is inside it (`outerHeight`).
 fn outside(window: &Window, position: Point<Pixels>) -> bool {
-    !Bounds::new(Point::default(), window.viewport_size()).contains(&position)
+    !is_inside(window.bounds(), window.viewport_size(), position)
+}
+
+fn is_inside(frame: Bounds<Pixels>, content: Size<Pixels>, position: Point<Pixels>) -> bool {
+    let title_bar = content_origin(frame, content) - frame.origin;
+    Bounds::new(Point::default() - title_bar, content + size(title_bar.x, title_bar.y)).contains(&position)
 }
 
 /// The app's frontmost other window under `position` of `window`, with the position in it.
 fn window_under(window: &Window, position: Point<Pixels>, cx: &mut App) -> Option<(AnyWindowHandle, Point<Pixels>)> {
-    let screen = window.bounds().origin + position;
+    let screen = screen_position(window, position);
     let own = window.window_handle();
     let stack = cx.window_stack().unwrap_or_else(|| cx.windows());
     stack.into_iter().filter(|handle| *handle != own).find_map(|handle| {
-        let bounds = handle.update(cx, |_, window, _| window.bounds()).ok()?;
-        bounds.contains(&screen).then(|| (handle, screen - bounds.origin))
+        let (frame, content) = handle.update(cx, |_, window, _| (window.bounds(), window.viewport_size())).ok()?;
+        position_in(frame, content, screen).map(|position| (handle, position))
     })
+}
+
+/// `screen` in the content coordinates of the window at `frame`, `None` outside it. Negative over its title bar.
+fn position_in(frame: Bounds<Pixels>, content: Size<Pixels>, screen: Point<Pixels>) -> Option<Point<Pixels>> {
+    frame.contains(&screen).then(|| screen - content_origin(frame, content))
 }
 
 fn forward(handle: AnyWindowHandle, event: PlatformInput, cx: &mut App) {

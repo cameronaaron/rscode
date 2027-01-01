@@ -140,6 +140,15 @@ fn workbench_with_terminals(terminals: usize, cx: &mut gpui::TestAppContext) -> 
     (workbench, cx)
 }
 
+#[gpui::test]
+fn the_host_moves_and_closes_a_terminal_tab_by_its_id(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = workbench_with_extension_terminal(cx);
+    workbench.update_in(cx, |w, window, cx| drop(w.execute_command("workbench.action.terminal.moveToEditor", Vec::new(), window, cx)));
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |w, _| w.active_terminal_editor()), Some(id));
+    crate::workbench::actions::check_published_tab_commands(&workbench, cx);
+}
+
 pub(in crate::workbench) fn workbench_with_extension_terminal(cx: &mut gpui::TestAppContext) -> (gpui::Entity<Workbench>, u32, &mut gpui::VisualTestContext) {
     let (workbench, cx) = workbench_with_terminals(0, cx);
     let id = workbench.update_in(cx, |workbench, window, cx| {
@@ -150,6 +159,35 @@ pub(in crate::workbench) fn workbench_with_extension_terminal(cx: &mut gpui::Tes
     });
     cx.run_until_parked();
     (workbench, id, cx)
+}
+
+/// xterm.css and terminalLink.ts: the link modifier changes the cursor without another pointer move.
+#[gpui::test]
+fn terminal_mouse_cursor_follows_link_activation_and_mouse_tracking(cx: &mut gpui::TestAppContext) {
+    use gpui::{CursorStyle, Modifiers, Styled};
+
+    let (workbench, id, cx) = workbench_with_extension_terminal(cx);
+    let cursor = |cx: &mut gpui::VisualTestContext| {
+        workbench.update(cx, |w, cx| w.terminal_pane(id, false, w.color("terminal.border"), false, cx).style().mouse_cursor)
+    };
+    workbench.update_in(cx, |w, window, cx| {
+        w.terminal_data(id, b"https://example.com/", window, cx);
+        w.terminal_link_hover(id, 0, 3, Modifiers::none(), window, cx);
+    });
+    assert_eq!(cursor(cx), Some(CursorStyle::IBeam));
+    cx.simulate_modifiers_change(crate::keybindings::ctrl_cmd_key());
+    assert_eq!(cursor(cx), Some(CursorStyle::PointingHand));
+    cx.simulate_modifiers_change(Modifiers::none());
+    assert_eq!(cursor(cx), Some(CursorStyle::IBeam));
+    workbench.update_in(cx, |w, window, cx| w.terminal_data(id, b"\x1b[?1002h", window, cx));
+    assert_eq!(cursor(cx), Some(CursorStyle::Arrow));
+    let modifier = crate::keybindings::ctrl_cmd_key();
+    cx.simulate_modifiers_change(modifier);
+    assert_eq!(cursor(cx), Some(CursorStyle::PointingHand));
+    workbench.update_in(cx, |w, window, cx| w.terminal_link_hover(id, 1, 3, modifier, window, cx));
+    assert_eq!(cursor(cx), Some(CursorStyle::Arrow));
+    workbench.update_in(cx, |w, window, cx| w.terminal_data(id, b"\x1b[?1002l", window, cx));
+    assert_eq!(cursor(cx), Some(CursorStyle::IBeam));
 }
 
 #[gpui::test]
@@ -934,6 +972,28 @@ fn each_panel_orientation_keeps_its_own_tabs_width(cx: &mut gpui::TestAppContext
     assert_eq!(tabs_width(cx), 146., "the moved view uses the vertical width even with the panel below");
 }
 
+#[gpui::test]
+fn modern_ui_only_pads_a_terminal_in_the_panel(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::layout::Part;
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    let check = |cx: &mut gpui::VisualTestContext, padding: f32| workbench.read_with(cx, |w, _| {
+        let view = &w.terminal_view;
+        let id = view.active_instance_id().unwrap();
+        let size = view.pane_bounds[&id].size;
+        let instance = view.instance(id).unwrap();
+        let metrics = view.metrics.as_ref().unwrap();
+        let height = f32::from(size.height);
+        let rows = metrics.grid_size(f32::from(size.width), height - 2. * padding).1;
+        assert_eq!(instance.term.screen_lines(), rows as usize);
+        let top = if padding > 0. { padding } else { height - f32::from(rows) * metrics.cell_height };
+        assert_eq!(instance.grid_top, top);
+    });
+    check(cx, super::grid::PADDING_BLOCK);
+    workbench.update(cx, |w, cx| w.drop_view_on_location(super::TERMINAL_VIEW_ID, Part::SideBar, None, cx));
+    cx.run_until_parked();
+    check(cx, 0.);
+}
+
 /// terminalTabbedView.ts `layout` restores the profile width subject to the terminal's 120px minimum.
 #[gpui::test]
 fn a_narrow_panel_clamps_the_saved_tabs_width_without_overwriting_it(cx: &mut gpui::TestAppContext) {
@@ -1140,6 +1200,172 @@ fn the_terminal_scrollbar_drags_and_takes_track_presses(cx: &mut gpui::TestAppCo
     cx.simulate_mouse_move(point(x, track.center().y), None, Modifiers::none());
     cx.run_until_parked();
     assert_eq!(viewport_y(&workbench, id, cx), workbench.read_with(cx, |workbench, _| workbench.terminal_view.instance(id).unwrap().term.history_size()), "the release ended the drag");
+}
+
+/// The terminal scrollbar drag accepts moves and release only from the window that accepted the press.
+#[gpui::test]
+fn a_terminal_scrollbar_drag_ignores_another_windows_events(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton, VisualTestContext, point};
+    let (workbench, id, cx) = terminal_with_output_at_the_right_edge(cx);
+    let (track, slider) = scrollbar_bounds(&workbench, id, cx);
+    let x = track.center().x;
+    let start = point(x, slider.center().y);
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let before = viewport_y(&workbench, id, cx);
+    let main = cx.update(|window, _| window.window_handle().window_id());
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main)), "the terminal drag is active in the main window");
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.newEmptyEditorWindow", Vec::new(), window, cx)));
+    cx.run_until_parked();
+    let aux = cx.windows().into_iter().find(|handle| handle.window_id() != main).expect("the empty editor window opened");
+    {
+        let mut aux_cx = VisualTestContext::from_window(aux, cx);
+        aux_cx.simulate_mouse_move(point(px(50.), px(50.)), Some(MouseButton::Left), Modifiers::none());
+        aux_cx.simulate_mouse_up(point(px(50.), px(50.)), MouseButton::Left, Modifiers::none());
+        aux_cx.run_until_parked();
+    }
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main)), "another window's events leave the drag active");
+    assert_eq!(viewport_y(&workbench, id, cx), before, "another window's move does not scroll the terminal");
+    cx.simulate_mouse_move(point(x, slider.center().y + px(40.)), Some(MouseButton::Left), Modifiers::none());
+    let moved = viewport_y(&workbench, id, cx);
+    assert!(moved > before, "the originating window's move drags the terminal scrollbar");
+    cx.simulate_mouse_up(point(x, slider.center().y + px(40.)), MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main)), "the originating window's release ends the drag");
+}
+
+fn press_terminal_slider(workbench: &gpui::Entity<Workbench>, id: u32, cx: &mut gpui::VisualTestContext) -> gpui::Point<gpui::Pixels> {
+    use gpui::{Modifiers, MouseButton, point};
+    workbench.update(cx, |workbench, cx| {
+        workbench.terminal_view.instance_mut(id).unwrap().scroll(ghostty_vt::Scroll::Top);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let (track, slider) = scrollbar_bounds(workbench, id, cx);
+    let start = point(track.center().x, slider.center().y);
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let owner = cx.update(|window, _| window.window_handle().window_id());
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_drag_active(owner)), "the terminal's scrollbar drag is active");
+    start
+}
+
+fn dragging_terminal_editor<'a>(command: &str, cx: &'a mut gpui::TestAppContext) -> (gpui::Entity<Workbench>, u32, gpui::Point<gpui::Pixels>, &'a mut gpui::VisualTestContext) {
+    let (workbench, id, cx) = workbench_with_extension_terminal(cx);
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
+    cx.run_until_parked();
+    let handle = workbench.read_with(cx, |workbench, _| {
+        let group = workbench.groups_in_grid_order().into_iter().find(|&group| {
+            workbench.editors.group_active_tab(group).and_then(crate::workbench::terminal_editor::terminal_editor_id) == Some(id)
+        }).expect("the terminal is visible in an editor");
+        workbench.group_window(group).unwrap()
+    });
+    let mut editor_cx = gpui::VisualTestContext::from_window(handle, cx);
+    editor_cx.update(|window, cx| workbench.update(cx, |workbench, cx| {
+        let output: String = (0..200).map(|line| format!("Line {line}\r\n")).collect();
+        workbench.terminal_data(id, output.as_bytes(), window, cx);
+    }));
+    let start = press_terminal_slider(&workbench, id, &mut editor_cx);
+    (workbench, id, start, cx)
+}
+
+/// Moving a terminal editor to the panel changes its window/view; the old scrollbar drag is cleared.
+#[gpui::test]
+fn moving_a_terminal_editor_to_the_panel_cancels_its_scrollbar_drag(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton};
+    let (workbench, _, start, cx) = dragging_terminal_editor("workbench.action.terminal.moveToEditor", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.execute_command("workbench.action.terminal.moveToTerminalPanel", Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.scrollbar_drag.is_none()), "moving the terminal to the panel clears its drag");
+    cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
+}
+
+/// mainThreadEditorTabs.ts `$moveTab` leaves the terminal visible, but in a different window.
+#[gpui::test]
+fn moving_a_terminal_tab_to_another_window_cancels_its_scrollbar_drag(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::terminal_editor::terminal_editor_id;
+    let (workbench, id, start, cx) = dragging_terminal_editor("workbench.action.terminal.moveToEditor", cx);
+    let main = cx.update(|window, _| window.window_handle().window_id());
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.newEmptyEditorWindow", Vec::new(), window, cx)));
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.terminal_drag_active(main), "opening another window preserves the drag");
+        let groups = workbench.groups_in_grid_order();
+        // The extension host moves this terminal by its published terminal input id.
+        let terminal = workbench.editors.group_active_tab(groups[0]).unwrap();
+        let tab = workbench.host.published_tab_id(groups[0], terminal).expect("the terminal tab was published").to_owned();
+        assert!(matches!(workbench.move_tab(&tab, 0, 1, cx), crate::commands::Outcome::Ready(Ok(_))));
+        assert_eq!(workbench.editors.group_active_tab(groups[1]).and_then(terminal_editor_id), Some(id));
+        assert!(workbench.terminal_view.scrollbar_drag.is_none());
+    });
+    cx.simulate_mouse_up(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+}
+
+/// A group merge drains the source before removing it, so its tab list no longer identifies the old drag.
+#[gpui::test]
+fn merging_a_terminal_group_into_another_window_cancels_its_scrollbar_drag(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, _, cx) = dragging_terminal_editor("workbench.action.terminal.moveIntoNewWindow", cx);
+    cx.update(|window, cx| workbench.update(cx, |workbench, cx| {
+        let groups = workbench.groups_in_grid_order();
+        assert!(workbench.terminal_drag_active(workbench.group_window(groups[1]).unwrap().window_id()));
+        assert_eq!(workbench.group_window(groups[0]), Some(window.window_handle()));
+        workbench.merge_group(groups[1], groups[0], window, cx);
+        assert_eq!(workbench.active_terminal_editor(), Some(id));
+        assert!(workbench.terminal_view.scrollbar_drag.is_none());
+    }));
+    cx.run_until_parked();
+}
+
+/// testResultsOutput.ts `TerminalMessagePeek` owns its detached terminal independently of the active editor.
+#[gpui::test]
+fn opening_a_file_preserves_a_visible_test_results_scrollbar_drag(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::testing_results::InspectSubject;
+    use crate::workbench::testing_view::TEST_RESULTS_VIEW_ID;
+    use gpui::{Modifiers, MouseButton, point};
+    use serde_json::json;
+
+    let (workbench, cx) = workbench_with_terminals(0, cx);
+    workbench.update(cx, |workbench, cx| {
+        let mut result = crate::testing::TestResult::new("run".into(), json!({ "group": 2, "targets": [] }));
+        result.add_task(&json!({ "id": "t", "name": "Task", "ctrlId": "c", "running": false }));
+        result.append_output("t", &"Test output\r\n".repeat(200), None, None);
+        result.add_task(&json!({ "id": "second", "name": "Second", "ctrlId": "c", "running": false }));
+        result.append_output("second", &"Second output\r\n".repeat(200), None, None);
+        workbench.testing.results = vec![result];
+        workbench.open_panel_view(TEST_RESULTS_VIEW_ID, cx);
+        workbench.show_results_subject(InspectSubject::Task { result: "run".into(), task: 0 });
+    });
+    cx.run_until_parked();
+    let id = workbench.read_with(cx, |workbench, _| workbench.testing_view.results_terminal.as_ref().expect("the output is painted").0);
+    let start = press_terminal_slider(&workbench, id, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.execute_command("workbench.action.files.newUntitledFile", Vec::new(), window, cx);
+        assert!(workbench.editors.active().is_some());
+        assert!(workbench.panel_view_visible(TEST_RESULTS_VIEW_ID));
+        assert!(workbench.terminal_drag_active(window.window_handle().window_id()));
+    });
+    cx.run_until_parked();
+    let before = viewport_y(&workbench, id, cx);
+    let end = start + point(px(0.), px(40.));
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    assert!(viewport_y(&workbench, id, cx) > before);
+    workbench.update(cx, |workbench, _| {
+        workbench.show_results_subject(InspectSubject::Task { result: "run".into(), task: 1 });
+        assert!(workbench.terminal_view.scrollbar_drag.is_none(), "a replacement subject ends the previous drag");
+    });
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let end = press_terminal_slider(&workbench, id, cx);
+    workbench.update(cx, |workbench, cx| {
+        workbench.close_panel_view(TEST_RESULTS_VIEW_ID, cx);
+        assert!(workbench.terminal_view.scrollbar_drag.is_none(), "hiding the output ends the drag");
+    });
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
 }
 
 /// GPUI on Linux names a dead key composition after the composed keysym ("aacute"), a name with no key code, which the
@@ -1397,6 +1623,22 @@ fn a_program_gets_the_kitty_keyboard_protocol_it_asked_for(cx: &mut gpui::TestAp
     assert_eq!(press("enter", cx), "\r");
     assert_eq!(press("escape", cx), "\x1b[27u");
     assert_eq!(press("x", cx), "x", "text goes on as text");
+    #[cfg(target_os = "linux")]
+    {
+        // The XKB Compose prefix must not reach the application before the composed character.
+        received.borrow_mut().clear();
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke { modifiers: gpui::Modifiers::none(), key: "[".into(), key_char: None },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke { modifiers: gpui::Modifiers::none(), key: "aacute".into(), key_char: Some("á".into()) },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        assert_eq!(received.borrow().as_str(), "á", "Compose prefix sends nothing and composed char reaches the terminal");
+    }
     // Ctrl+Shift+- on Linux and Windows, where GPUI's keystroke has no Shift.
     cx.simulate_modifiers_change(gpui::Modifiers { control: true, shift: true, ..Default::default() });
     assert_eq!(press("ctrl-_", cx), "\x1b[95;6u");
@@ -1695,6 +1937,55 @@ fn an_osc2_title_reaches_the_host_without_a_process_or_cwd_change(cx: &mut gpui:
         let titles: Vec<_> = receiver.try_iter().filter(|message| message.method == "$acceptTerminalTitleChange").map(|message| message.args).collect();
         assert_eq!(titles, vec![vec![serde_json::json!(id), serde_json::json!("build")]], "the host hears one title change");
     });
+}
+
+/// mainThreadTerminalService.ts `$startSendingCommandEvents`: while an extension listens, each finished command goes to
+/// the host with its own output, all of it even when the extension began to listen while the command ran.
+#[gpui::test]
+fn finished_commands_go_to_the_host_with_their_output_while_an_extension_listens(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(0, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        workbench.host = crate::host_sync::HostSync::new(sender);
+        let launch = crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+        let id = workbench.add_terminal(launch, None, window, cx);
+        let start = |command: &str| format!("\x1b]633;A\x07$ \x1b]633;B\x07{command}\r\n\x1b]633;E;{command}\x07\x1b]633;C\x07");
+        let end = "\x1b]633;D;0\x07";
+        let request = |method: &str| exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTerminalService", method: method.into(), args: Vec::new() };
+        let finished = || -> Vec<(serde_json::Value, serde_json::Value)> {
+            receiver.try_iter().filter(|message| message.method == "$acceptDidExecuteCommand").map(|message| (message.args[1]["commandLine"].clone(), message.args[1]["output"].clone())).collect()
+        };
+        workbench.terminal_data(id, format!("{}unheard\r\n{end}{}one\r\n", start("a"), start("b")).as_bytes(), window, cx);
+        drop(workbench.handle_terminal_request(request("$startSendingCommandEvents"), window, cx));
+        assert!(finished().is_empty(), "nobody listened yet");
+        workbench.terminal_data(id, format!("two\r\n{end}{}three\r\n{end}", start("c")).as_bytes(), window, cx);
+        assert_eq!(finished(), [("b".into(), "one\r\ntwo\r\n".into()), ("c".into(), "three\r\n".into())]);
+        drop(workbench.handle_terminal_request(request("$stopSendingCommandEvents"), window, cx));
+        workbench.terminal_data(id, format!("{}unheard\r\n{end}", start("d")).as_bytes(), window, cx);
+        assert!(finished().is_empty(), "nobody listens any more");
+    });
+}
+
+/// decorationAddon.ts `terminal.copyOutput` of a command that printed more than its terminal keeps: the lines still in
+/// the scrollback are all there, up to the last.
+#[gpui::test]
+fn copy_output_has_the_scrollbacks_lines_after_a_flood(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = workbench_with_extension_terminal(cx);
+    let (copied, first) = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.terminal_data(id, b"\x1b]633;A\x07$ \x1b]633;B\x07seq\r\n\x1b]633;C\x07", window, cx);
+        let packet: Vec<String> = (0..30_000).map(|line| format!("{line:0>90}\r\n")).collect();
+        for lines in packet.chunks(500) {
+            workbench.terminal_data(id, lines.concat().as_bytes(), window, cx);
+        }
+        workbench.terminal_data(id, b"\x1b]633;D;0\x07", window, cx);
+        workbench.execute_command("terminal.copyOutput", vec![serde_json::json!(id), serde_json::json!(0)], window, cx);
+        let term = &workbench.terminal_view.instance(id).unwrap().term;
+        assert!(term.history_size() > 900, "a full scrollback, not {} lines", term.history_size());
+        (cx.read_from_clipboard().and_then(|item| item.text()).unwrap(), 30_000 - term.history_size() - term.screen_lines())
+    });
+    assert!(copied.len() < 30_000 * 92 / 2, "{} bytes", copied.len());
+    let lines: Vec<&str> = copied.lines().collect();
+    assert!((first..30_000).rev().zip(lines.iter().rev()).all(|(line, copied)| *copied == format!("{line:0>90}")) && lines.len() > 30_000 - first);
 }
 
 /// terminalInstance.ts `instance.workspaceFolder`: a terminal launched outside every folder keeps the root

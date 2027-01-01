@@ -326,6 +326,13 @@ impl Workbench {
         let anchor = bounds.clone();
         let open = move |workbench: &mut Self, window: &mut Window, cx: &mut Context<Self>| workbench.show_custom_menu(None, anchor.get(), true, window, cx);
         let foreground = self.color("activityBar.inactiveForeground");
+        let height = self.activity_bar_menu_height();
+        let icon = if self.modern_ui() {
+            self.inactive_view_icon("menu", foreground)
+        } else {
+            let hover = self.foreground_or("activityBar.foreground");
+            self.styled_icon("menu", height, 16., |icon| icon.text_color(foreground).group_hover(super::ACTIVITY_ITEM_GROUP, move |icon| icon.text_color(hover)))
+        };
         let label = crate::nls::localize_key(Some("vs/base/browser/ui/menu/menubar#mAppMenu"), "Application Menu").into_owned();
         let button = div()
             .id("activitybar-menubar")
@@ -334,11 +341,12 @@ impl Workbench {
             .role(gpui::Role::Button)
             .aria_label(label)
             .w_full()
+            .h(px(height))
             .flex()
             .justify_center()
             .cursor_pointer()
             .child(output_view::bounds_tracker(bounds))
-            .child(self.inactive_view_icon("menu", foreground))
+            .child(icon)
             .on_mouse_down(MouseButton::Left, {
                 let open = open.clone();
                 cx.listener(move |workbench, _, window, cx| {
@@ -366,7 +374,7 @@ impl Workbench {
                 workbench.show_activity_bar_context_menu_on(true, event.position, window, cx)
             }));
         let item = self.action_bar_item("activity-menubar", "menu", button, cx);
-        Some(self.action_bar("activity-menubar", true, div().w_full().child(item), cx))
+        Some(self.action_bar("activity-menubar", true, div().w_full().flex_none().child(item), cx))
     }
 
     /// `runActionInRenderer` of a menu click: the command gets `{ from: 'menu' }` (window.ts `vscode:runAction`).

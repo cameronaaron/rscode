@@ -37,6 +37,7 @@ pub(crate) fn io_error(err: std::io::Error, syscall: &str, path: &Path) -> crate
         Some(17) => ("EEXIST", FILE_EXISTS, "file already exists"),
         Some(1) => ("EPERM", NO_PERMISSIONS, "operation not permitted"),
         Some(13) => ("EACCES", NO_PERMISSIONS, "permission denied"),
+        Some(16) => ("EBUSY", UNKNOWN, "resource busy or locked"),
         Some(66) => ("ENOTEMPTY", UNKNOWN, "directory not empty"),
         _ => return provider_error(UNKNOWN, format!("{err}, {syscall} '{}'", path.display())),
     };
@@ -44,8 +45,12 @@ pub(crate) fn io_error(err: std::io::Error, syscall: &str, path: &Path) -> crate
 }
 
 /// The errno libuv's `uv_translate_sys_error` gives a Win32 error, as the numbers `io_error` matches: a missing
-/// parent (`ERROR_PATH_NOT_FOUND`) is ENOENT too, access denied is EPERM.
+/// parent (`ERROR_PATH_NOT_FOUND`) is ENOENT too, access denied is EPERM, and sharing/lock violations are EBUSY.
 fn windows_errno(err: &std::io::Error) -> Option<i32> {
+    if matches!(err.raw_os_error(), Some(32 | 33)) {
+        // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION map to EBUSY in libuv (Unknown in diskFileSystemProvider.ts).
+        return Some(16);
+    }
     Some(match err.kind() {
         ErrorKind::NotFound => 2,
         ErrorKind::IsADirectory => 21,
@@ -178,6 +183,22 @@ pub fn copy_over_if(source: &Path, target: &Path, before_rename: impl FnOnce() -
     }).map(|()| true)
 }
 
+/// download.ts `downloadFile`: reads the whole file, then writes the target in place, so the source itself can be the
+/// target and a target that exists keeps its permissions.
+pub fn download(source: &Path, target: &Path) -> std::io::Result<()> {
+    check_access(source)?;
+    check_access(target)?;
+    // A link to /dev/null reads as empty and would truncate the target, a pipe would block.
+    if !std::fs::metadata(source)?.is_file() {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "The source is not a regular file"));
+    }
+    std::fs::write(target, std::fs::read(source)?)
+}
+
+fn check_access(path: &Path) -> std::io::Result<()> {
+    crate::unc::check_unc_access(path).map_err(|error| std::io::Error::new(error.kind(), crate::unc::provider_message(&error)))
+}
+
 /// diskFileSystemProvider.ts `doWriteFileAtomic`: `write` creates a file next to `target`, which is then renamed over it.
 /// Upstream's copy deletes the target first; here a failure leaves the target as it was. The file is made in a folder only
 /// this user can write to, so that in a shared folder nobody can put a link in its place.
@@ -203,10 +224,6 @@ pub fn write_over(target: &Path, bytes: &[u8], before_rename: impl FnOnce() -> s
         std::fs::write(temporary, bytes)?;
         before_rename()
     })
-}
-
-fn check_access(path: &Path) -> std::io::Result<()> {
-    crate::unc::check_unc_access(path).map_err(|error| std::io::Error::new(error.kind(), crate::unc::provider_message(&error)))
 }
 
 /// pfs.ts `copy` with `preserveSymlinks`: links are recreated, not followed.
@@ -509,6 +526,17 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_download_of_a_special_file_keeps_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, target) = (dir.path().join("null.png"), dir.path().join("target.png"));
+        std::os::unix::fs::symlink("/dev/null", &source).unwrap();
+        std::fs::write(&target, "image").unwrap();
+        assert_eq!(download(&source, &target).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&target).unwrap(), b"image");
+    }
+
     #[test]
     fn a_copy_from_or_to_a_unc_host_needs_access() {
         let dir = std::env::temp_dir().join(format!("files-copy-over-unc-{}", std::process::id()));
@@ -517,7 +545,13 @@ mod tests {
         std::fs::write(&file, "image").unwrap();
         let unc = Path::new(r"\\server\share\a.png");
         crate::unc::restrict_unc_access_on_this_thread(Some(&[]));
-        let errors = [copy_over(&file, unc).unwrap_err(), copy_over(unc, &file).unwrap_err(), write_over(unc, b"image", || Ok(())).unwrap_err()];
+        let errors = [
+            copy_over(&file, unc).unwrap_err(),
+            copy_over(unc, &file).unwrap_err(),
+            write_over(unc, b"image", || Ok(())).unwrap_err(),
+            download(&file, unc).unwrap_err(),
+            download(unc, &file).unwrap_err(),
+        ];
         crate::unc::restrict_unc_access_on_this_thread(None);
         for error in errors {
             assert_eq!(error.kind(), ErrorKind::PermissionDenied);
@@ -525,5 +559,36 @@ mod tests {
         }
         assert_eq!(std::fs::read(&file).unwrap(), b"image");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn windows_errno_maps_sharing_and_lock_violations_to_ebusy() {
+        assert_eq!(windows_errno(&std::io::Error::from_raw_os_error(32)), Some(16));
+        assert_eq!(windows_errno(&std::io::Error::from_raw_os_error(33)), Some(16));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_removes_readonly_files_and_folders() {
+        let root = std::env::temp_dir().join(format!("rscode-disk-readonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let obj_dir = root.join(".git/objects/00");
+        std::fs::create_dir_all(&obj_dir).unwrap();
+        let pack_file = obj_dir.join("abcdef");
+        std::fs::write(&pack_file, b"pack").unwrap();
+        let mut permissions = std::fs::metadata(&pack_file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&pack_file, permissions).unwrap();
+
+        let single_file = root.join("single.txt");
+        std::fs::write(&single_file, b"x").unwrap();
+        let mut file_perms = std::fs::metadata(&single_file).unwrap().permissions();
+        file_perms.set_readonly(true);
+        std::fs::set_permissions(&single_file, file_perms).unwrap();
+
+        Disk.delete(&Resource::from_fs_path(&single_file), false, false).unwrap();
+        assert!(!single_file.exists());
+        Disk.delete(&Resource::from_fs_path(&root), true, false).unwrap();
+        assert!(!root.exists());
     }
 }

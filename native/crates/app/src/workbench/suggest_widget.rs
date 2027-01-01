@@ -837,12 +837,15 @@ impl Workbench {
             .size_full()
             .child(measure);
         let shown = items.len();
+        let modern = self.modern_ui();
         for (offset, item) in items.into_iter().enumerate() {
             let index = top + offset;
             let row = self.suggest_row(font, &item, index, focused == Some(index), frozen, cx);
-            // roundedCorners.css: rows are 4px; suggestWidget.css clips the list to the widget's 8px inner corners, which
-            // GPUI cannot, so the first and last rows take them; the last row keeps 4px above the status bar.
-            list = list.child(row.rounded(px(4.)).when(offset == 0, |row| row.rounded_t(px(RADIUS))).when(offset + 1 == shown && !with_status_bar, |row| row.rounded_b(px(RADIUS))));
+            // suggest.css clips the list to 8px corners. Only suggestWidget.css rounds each row
+            // and keeps the lower edge straight above the status bar.
+            list = list.child(row.when(modern, |row| row.rounded(px(4.)))
+                .when(offset == 0, |row| row.rounded_t(px(RADIUS)))
+                .when(offset + 1 == shown && (!modern || !with_status_bar), |row| row.rounded_b(px(RADIUS))));
         }
         list.child(self.list_scroll_layer(super::list_scroll::ListId::Suggest, cx))
     }

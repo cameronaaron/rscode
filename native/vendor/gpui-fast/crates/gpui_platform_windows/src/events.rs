@@ -858,20 +858,14 @@ impl WindowsWindowInner {
             this.state.cursor_visible.store(true, Ordering::Relaxed);
         }
 
-        // When the window is activated (gains focus), reset the modifier tracking state.
-        // This fixes the issue where Alt-Tab away and back leaves stale modifier state
-        // (especially the Alt key) because Windows doesn't always send key-up events to
-        // windows that have lost focus.
+        // WM_ACTIVATE reports keys held across an application switch. Windows
+        // can deliver the matching key down or key up to the other window.
         if activated {
             this.state.last_reported_modifiers.set(None);
             this.state.last_reported_capslock.set(None);
 
             if let Some(mut func) = this.state.callbacks.input.take() {
-                let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: current_modifiers(),
-                    capslock: current_capslock(),
-                });
-                func(input);
+                func(activation_modifiers(current_modifiers(), current_capslock()));
                 this.state.callbacks.input.set(Some(func));
             }
         }
@@ -1719,6 +1713,22 @@ impl Drop for ImeContext {
     }
 }
 
+fn activation_modifiers(modifiers: Modifiers, capslock: Capslock) -> PlatformInput {
+    PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+        modifiers,
+        capslock,
+        is_snapshot: true,
+    })
+}
+
+fn modifier_key_input(modifiers: Modifiers, capslock: Capslock) -> PlatformInput {
+    PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+        modifiers,
+        capslock,
+        is_snapshot: false,
+    })
+}
+
 fn handle_key_event<F>(
     wparam: WPARAM,
     lparam: LPARAM,
@@ -1741,10 +1751,7 @@ where
                 return None;
             }
             state.last_reported_modifiers.set(Some(modifiers));
-            Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                modifiers,
-                capslock: current_capslock(),
-            }))
+            Some(modifier_key_input(modifiers, current_capslock()))
         }
         VK_PACKET => None,
         VK_CAPITAL => {
@@ -1757,10 +1764,7 @@ where
                 return None;
             }
             state.last_reported_capslock.set(Some(capslock));
-            Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                modifiers,
-                capslock,
-            }))
+            Some(modifier_key_input(modifiers, capslock))
         }
         vkey => {
             let keystroke = parse_normal_key(vkey, lparam, modifiers)?;
@@ -2039,6 +2043,31 @@ mod tests {
         Foundation::{E_NOINTERFACE, LPARAM},
         UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
     };
+
+    #[test]
+    fn only_activation_reports_a_focus_snapshot() {
+        use gpui::{Capslock, Modifiers, PlatformInput};
+
+        let capslock = Capslock { on: true };
+        for modifiers in [Modifiers::alt(), Modifiers::none()] {
+            let PlatformInput::ModifiersChanged(activation) =
+                super::activation_modifiers(modifiers, capslock)
+            else {
+                panic!("expected the modifier state on WM_ACTIVATE");
+            };
+            assert!(activation.is_snapshot);
+            assert_eq!(
+                (activation.modifiers, activation.capslock),
+                (modifiers, capslock)
+            );
+            let PlatformInput::ModifiersChanged(key) = super::modifier_key_input(modifiers, capslock)
+            else {
+                panic!("expected a modifier key transition");
+            };
+            assert!(!key.is_snapshot);
+            assert_eq!((key.modifiers, key.capslock), (modifiers, capslock));
+        }
+    }
 
     #[test]
     fn modified_numpad_digits_keep_their_key_identity() {

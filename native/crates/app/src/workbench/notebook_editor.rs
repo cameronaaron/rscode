@@ -238,6 +238,8 @@ fn cell_path_into(uri: &Value, buffer: &mut String) -> bool {
 struct NotebookView {
     scroll_top: f32,
     webview: Option<BackLayer>,
+    #[cfg(test)]
+    recorded: Option<Rc<crate::webview::Placement>>,
     /// The list's bounds as last laid out, in window coordinates.
     bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// Markup cells in edit mode, by handle.
@@ -1388,7 +1390,9 @@ impl Workbench {
         let in_view = |row: &CellRow| focused_index == Some(row.index) || (row.layout.top + row.layout.height >= scroll_top - overscan && row.layout.top <= scroll_top + viewport + overscan);
         // The back layer draws over GPUI: it leaves the find widget uncovered.
         let find_hole = self.notebook_find_widget_bounds(tab, list_width);
-        let webview = view.and_then(|view| view.webview.as_ref()).filter(|layer| layer.initialized).map(|layer| (layer.webview.view(), layer.clip.clone()));
+        let webview = view.and_then(|view| view.webview.as_ref()).filter(|layer| layer.initialized).map(|layer| layer.webview.placement(&self.notifications.overlay, Some(&layer.clip)));
+        #[cfg(test)]
+        let webview = webview.or_else(|| view.and_then(|view| view.recorded.clone()));
         let covered = self.webview_covered();
         // The webview takes presses over outputs and previews only (`ClipView`).
         let mut hit_rects = Vec::new();
@@ -1413,15 +1417,15 @@ impl Workbench {
                         if bounds_cell.replace(bounds).size.height != bounds.size.height {
                             super::part_view::redraw_after_frame(window, cx);
                         }
-                        let Some((view, clip)) = &webview else { return };
+                        let Some(view) = &webview else { return };
                         if covered {
-                            clip.hide();
+                            view.hide_clip();
                             return;
                         }
                         let frame = Bounds::new(point(px(0.), px(-scroll_top)), size(bounds.size.width, px(content_height.max(f32::from(bounds.size.height) + scroll_top))));
                         // The cells end 16px left of the list's right edge: the 10px ruler and scrollbar there stay uncovered.
                         let clip_bounds = Bounds::new(bounds.origin, size(bounds.size.width - px(overview_ruler::RULER_WIDTH), bounds.size.height));
-                        clip.place(view, window, clip_bounds, frame, hit_rects.clone(), find_hole, cx);
+                        view.place_in_clip(window, clip_bounds, frame, hit_rects.clone(), find_hole, cx);
                     },
                     |_, _, _, _| {},
                 )
