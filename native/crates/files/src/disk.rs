@@ -160,13 +160,22 @@ fn validate_move_copy(from: &Path, to: &Path, copy: bool, overwrite: bool) -> Re
 /// it points to stays. A target that is the source, under this name or another one (a link, another case), stays as it is
 /// (`false`).
 pub fn copy_over(source: &Path, target: &Path) -> std::io::Result<bool> {
+    copy_over_if(source, target, || Ok(()))
+}
+
+/// A Save As can be superseded while a provider reads or while the temporary file is being copied.
+/// Claim the rename only after the last byte reached the temporary file.
+pub fn copy_over_if(source: &Path, target: &Path, before_rename: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<bool> {
     check_access(source)?;
     check_access(target)?;
     // A target that does not open is another file, or none.
     if same_file::is_same_file(source, target).unwrap_or(false) {
         return Ok(false);
     }
-    replace_file(target, |temporary| std::fs::copy(source, temporary).map(drop)).map(|()| true)
+    replace_file(target, |temporary| {
+        std::fs::copy(source, temporary)?;
+        before_rename()
+    }).map(|()| true)
 }
 
 /// diskFileSystemProvider.ts `doWriteFileAtomic`: `write` creates a file next to `target`, which is then renamed over it.
@@ -188,9 +197,12 @@ fn replace_file(target: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>)
 }
 
 /// `copy_over` of another provider's file, by its bytes.
-pub fn write_over(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_over(target: &Path, bytes: &[u8], before_rename: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
     check_access(target)?;
-    replace_file(target, |temporary| std::fs::write(temporary, bytes))
+    replace_file(target, |temporary| {
+        std::fs::write(temporary, bytes)?;
+        before_rename()
+    })
 }
 
 fn check_access(path: &Path) -> std::io::Result<()> {
@@ -448,7 +460,14 @@ mod tests {
         std::fs::write(&target, "image").unwrap();
         assert!(copy_over(&dir.join("folder"), &target).is_err(), "a folder has no bytes to copy");
         assert!(copy_over(&target, &dir.join("folder")).is_err());
-        assert!(write_over(&dir.join("folder"), b"bytes").is_err());
+        assert!(write_over(&dir.join("folder"), b"bytes", || Ok(())).is_err());
+        // A text save wins after staging and before the rename. Both paths discard the staged file.
+        let superseded = || Err(ErrorKind::Interrupted.into());
+        let source = dir.join("source");
+        std::fs::write(&source, b"copy").unwrap();
+        assert_eq!(copy_over_if(&source, &target, superseded).unwrap_err().kind(), ErrorKind::Interrupted);
+        assert_eq!(write_over(&target, b"provider", superseded).unwrap_err().kind(), ErrorKind::Interrupted);
+        std::fs::remove_file(source).unwrap();
         let half_written = replace_file(&target, |temporary| {
             #[cfg(unix)]
             assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(temporary.parent().unwrap())?.permissions()) & 0o777, 0o700);
@@ -479,7 +498,7 @@ mod tests {
             assert_eq!(std::fs::read(&link).unwrap(), b"image");
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(points_to, &link).unwrap();
-            write_over(&link, b"bytes").unwrap();
+            write_over(&link, b"bytes", || Ok(())).unwrap();
             assert!(!link.is_symlink(), "{}", points_to.display());
             assert_eq!(std::fs::read(&link).unwrap(), b"bytes");
         }
@@ -498,7 +517,7 @@ mod tests {
         std::fs::write(&file, "image").unwrap();
         let unc = Path::new(r"\\server\share\a.png");
         crate::unc::restrict_unc_access_on_this_thread(Some(&[]));
-        let errors = [copy_over(&file, unc).unwrap_err(), copy_over(unc, &file).unwrap_err(), write_over(unc, b"image").unwrap_err()];
+        let errors = [copy_over(&file, unc).unwrap_err(), copy_over(unc, &file).unwrap_err(), write_over(unc, b"image", || Ok(())).unwrap_err()];
         crate::unc::restrict_unc_access_on_this_thread(None);
         for error in errors {
             assert_eq!(error.kind(), ErrorKind::PermissionDenied);

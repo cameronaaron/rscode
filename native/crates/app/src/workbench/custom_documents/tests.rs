@@ -119,6 +119,27 @@ fn the_editor_limit_keeps_a_dirty_custom_document_with_short_auto_save(cx: &mut 
 }
 
 #[gpui::test]
+fn a_custom_save_protects_the_real_disk_resource_until_the_host_replies(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    register_provider(&workbench, cx);
+    open_document(&workbench, &receiver, &dir, cx);
+    let path = dir.join("folder/a.bin");
+    host_event(&workbench, "$onDidEdit", vec![resource(&dir), json!(VIEW_TYPE), json!(1), json!("Edit")], cx);
+    let (ticket, claim) = workbench.update(cx, |w, _| w.track_media_copy(&path).unwrap());
+    run(&workbench, "workbench.action.files.save", cx);
+    let save = next(&receiver, "$onSave");
+    assert!(claim.load(std::sync::atomic::Ordering::Relaxed));
+    drop(ticket);
+    workbench.update(cx, |w, _| assert!(w.track_media_copy(&path).is_none()));
+    assert!(active_dirty(&workbench, cx));
+    answer(save, Value::Null, cx);
+    assert!(!active_dirty(&workbench, cx));
+    workbench.update(cx, |w, _| assert!(w.track_media_copy(&path).is_some()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
 fn edits_undo_redo_save_and_revert_through_the_host(cx: &mut TestAppContext) {
     let dir = scratch();
     let (workbench, receiver, cx) = open(cx, &dir);

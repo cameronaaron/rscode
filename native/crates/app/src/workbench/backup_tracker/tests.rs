@@ -367,6 +367,7 @@ fn a_notebook_replaces_the_saved_tab_once_it_is_resolved(cx: &mut TestAppContext
     cx.run_until_parked();
     assert_eq!(names(cx), ["a.txt", "b.txt", "c.txt"]);
     answer(next_message(&receiver, "resolveTextContent"), json!("saved"), cx);
+    assert_eq!(names(cx), ["a.txt", "b.txt", "c.txt"]);
     answer(next_message(&receiver, "$dataToNotebook"), notebook_data("x"), cx);
     assert_eq!(names(cx), ["a.tnb", "b.txt", "c.txt"]);
     workbench.read_with(cx, |w, _| assert_eq!(w.editors.active_index(), Some(0)));

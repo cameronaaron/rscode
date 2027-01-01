@@ -5,7 +5,10 @@
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -82,10 +85,61 @@ pub(super) enum SaveError {
 /// `IFileStat` of a model's file as last read or written: its modification time and size (the etag's parts).
 pub(super) type Stat = (SystemTime, u64);
 
+/// A copied or previously missing Save As target. Any file present at write time is a conflict, even at the epoch.
+const MISSING_TARGET: Stat = (SystemTime::UNIX_EPOCH, u64::MAX);
+
+/// Shared by a closing draft, a normal save and the final rename of a media Save As.
+/// The weak path expires when the UI task has observed the result of the write.
+struct PendingSave {
+    path: Weak<PathBuf>,
+    copy: Option<Arc<AtomicBool>>,
+}
+
+impl PendingSave {
+    // As in close_destination, resolve names only when two disk saves actually overlap.
+    fn targeting(path: &Path) -> impl Fn(&Self) -> bool + '_ {
+        let uri = OnceCell::new();
+        let actual = OnceCell::new();
+        let identity = OnceCell::new();
+        move |pending| {
+            let Some(other) = pending.path.upgrade() else { return false };
+            if other.as_path() == path || uri.get_or_init(|| crate::uri::Uri::file(&path.to_string_lossy()))
+                .is_equal_biased_ignore_path_case(&crate::uri::Uri::file(&other.to_string_lossy())) {
+                return true;
+            }
+            if unc_save_path(&other) != unc_save_path(path) { return false }
+            let Some(left) = actual.get_or_init(|| Self::destination(path)).as_ref() else { return true };
+            let Some(right) = Self::destination(&other) else { return true };
+            left == &right || identity.get_or_init(|| hard_link_id(left)).as_ref().is_some_and(|id| hard_link_id(&right).as_ref() == Some(id))
+        }
+    }
+
+    /// A text write through a dangling link creates its target. Do not equate that
+    /// target to the link name. Fail closed if its destination cannot be resolved.
+    fn destination(path: &Path) -> Option<PathBuf> {
+        let mut path = path.to_owned();
+        for _ in 0..40 {
+            files::unc::check_unc_access(&path).ok()?;
+            match path.canonicalize() {
+                Ok(actual) => return Some(actual),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+            let parent = path.parent()?;
+            match std::fs::read_link(&path) {
+                Ok(link) => path = parent.join(link),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(parent.canonicalize().ok()?.join(path.file_name()?)),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 pub(super) struct TextFiles {
     pub(super) stats: HashMap<(String, PathBuf), Stat>,
-    pending_files: Vec<Weak<PathBuf>>,
+    pending_files: Vec<PendingSave>,
     closing_drafts: Vec<Weak<CloseOrigin>>,
     /// textFileEditorModel.ts `preferredLanguageId`: models whose language was picked, which `files.associations`
     /// leaves alone.
@@ -102,12 +156,19 @@ pub(super) struct TextFiles {
     /// editorService.ts `activeOutOfWorkspaceWatchers`, by watch id.
     pub(super) watched_files: HashMap<PathBuf, u64>,
     next_watch: u64,
-    /// Latest `reload_provider_model` generation per `(scheme, path)`, so an older in-flight
-    /// `resolveTextContent` reply cannot overwrite a newer reload or a reopened model.
-    provider_reload_generations: HashMap<(String, PathBuf), u64>,
-    next_provider_reload: u64,
+    /// Only the latest read of a resource can reach its model, whether from disk or a provider.
+    reload_generations: HashMap<(String, PathBuf), u64>,
+    next_reload: u64,
     /// The model the group's code editor showed at the last editors change (`onDidChangeModel`).
     shown_model: Option<u32>,
+}
+
+impl TextFiles {
+    fn begin_reload(&mut self, key: &(String, PathBuf)) -> u64 {
+        self.next_reload = self.next_reload.wrapping_add(1);
+        self.reload_generations.insert(key.clone(), self.next_reload);
+        self.next_reload
+    }
 }
 
 impl Workbench {
@@ -244,35 +305,28 @@ impl Workbench {
         }
     }
 
+    fn file_editor_limit(&self, path: &Path) -> u64 {
+        let overrides = Overrides { resource: Some(path), ..Overrides::default() };
+        let limit_mb = self.settings.lock().unwrap().get_value(Some("workbench.editorLargeFileConfirmation"), &overrides).and_then(|value| value.as_f64()).unwrap_or(1024.);
+        (limit_mb * 1024. * 1024.) as u64
+    }
+
+    fn file_placeholder(&self, scheme: &str, path: &Path, error: OpenError) -> TextDocument {
+        TextDocument { open_error: Some(error), ..TextDocument::from_text(scheme, path, "", "utf8".into(), None, &self.languages, &self.settings.lock().unwrap()) }
+    }
+
     /// A file editor's model as `TextFileEditor.setInput` resolves it: a file over `workbench.editorLargeFileConfirmation`
     /// (unless `unlimited`, Open Anyway), one that seems binary (unless `as_text`) or one that does not read is an
     /// empty model with its `OpenError`, which the editor placeholder shows.
     pub(super) fn read_file_editor_document(&mut self, scheme: &str, path: &Path, unlimited: bool, as_text: bool) -> TextDocument {
-        let settings = self.settings.clone();
-        let settings = settings.lock().unwrap();
-        let empty = |error| TextDocument { open_error: Some(error), ..TextDocument::from_text(scheme, path, "", "utf8".into(), None, &self.languages, &settings) };
-        let overrides = Overrides { resource: Some(path), ..Overrides::default() };
-        let limit_mb = settings.get_value(Some("workbench.editorLargeFileConfirmation"), &overrides).and_then(|value| value.as_f64()).unwrap_or(1024.);
-        if files::unc::check_unc_access(path).is_err() {
-            return empty(OpenError::Failed);
-        }
-        if let Ok(metadata) = std::fs::metadata(path)
-            && !unlimited
-            && metadata.len() as f64 > limit_mb * 1024. * 1024.
-        {
-            return empty(OpenError::TooLarge(metadata.len()));
-        }
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return empty(OpenError::NotFound),
-            Err(_) => return empty(OpenError::Failed),
+        let limit = if unlimited { u64::MAX } else { self.file_editor_limit(path) };
+        let EditorFile { stat, bytes } = match read_editor_file(path, limit, as_text, None) {
+            Ok(Some(file)) => file,
+            Ok(None) => unreachable!("an initial read has no previous stat"),
+            Err(error) => return self.file_placeholder(scheme, path, error),
         };
-        if !as_text && encoding::detect(&bytes).seems_binary {
-            return empty(OpenError::Binary(bytes.len() as u64));
-        }
-        if let Some(stat) = stat(path) {
-            self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
-        }
+        self.keep_stat(scheme, path, stat);
+        let settings = self.settings.lock().unwrap();
         let document = TextDocument::from_bytes(scheme, path, &bytes, None, &self.languages, &settings);
         match as_text {
             // binaryFileEditor.ts `setPreferredLanguageId(BINARY_TEXT_FILE_MODE)`.
@@ -309,7 +363,9 @@ impl Workbench {
             return self.save_custom_document(&path, cx);
         }
         let (sender, receiver) = oneshot::channel();
-        let Some(model) = self.editors.model_mut(&scheme, &path) else {
+        // textFileEditorModel.ts `save` requires a resolved model even for a forced save. A placeholder's
+        // empty document must never reach save participants or the writer.
+        let Some(model) = self.editors.model_mut(&scheme, &path).filter(|model| !on_disk(&scheme) || model.document().open_error.is_none()) else {
             let _ = sender.send(false);
             return receiver;
         };
@@ -322,6 +378,11 @@ impl Workbench {
         if self.readonly(&scheme, &path).is_some() {
             let _ = sender.send(false);
             return receiver;
+        }
+        // A later explicit save takes precedence even while its formatter runs.
+        if reason == SaveReason::Explicit && on_disk(&scheme) && !self.supersede_media_copy(&path) {
+            self.show_save_error(&scheme, &path, SaveError::ModifiedSince);
+            return saved_already(false);
         }
         if !options.skip_participants && !options.skip_code_actions
             && let Some(actions) = self.code_actions_on_save(&scheme, &path, reason, options.close_guard().cloned(), cx)
@@ -344,6 +405,10 @@ impl Workbench {
         let version = editor.alternative_version_id();
         let bytes = editor.saved_bytes();
         if scheme == "file" && options.elevated {
+            if !self.supersede_media_copy(&path) {
+                self.show_save_error(&scheme, &path, SaveError::ModifiedSince);
+                return saved_already(false);
+            }
             let pending = options.pending.clone().unwrap_or_else(|| self.track_file_save(&path));
             let write = cx.background_executor().spawn({
                 let path = path.clone();
@@ -410,8 +475,7 @@ impl Workbench {
             stat(path)
         };
         if let (true, false, Some(&(mtime, size)), Some((disk_mtime, disk_size))) = (prevent_conflicts, options.ignore_modified_since, self.text_files.stats.get(&(scheme.to_string(), path.to_path_buf())), current)
-            && mtime < disk_mtime
-            && size != disk_size
+            && ((mtime, size) == MISSING_TARGET || (mtime < disk_mtime && size != disk_size))
         {
             return Err(SaveError::ModifiedSince);
         }
@@ -425,6 +489,9 @@ impl Workbench {
             return Ok(());
         }
         files::unc::check_unc_access(path).map_err(|error| SaveError::Other(files::unc::provider_message(&error)))?;
+        if !self.supersede_media_copy(path) {
+            return Err(SaveError::ModifiedSince);
+        }
         if options.unlock {
             // diskFileSystemProvider.ts `open` with `unlock`: the owner's write bit, errors logged only.
             if let Err(error) = unlock(path) {
@@ -555,6 +622,14 @@ impl Workbench {
         if scheme == super::webview_panels::WEBVIEW_PANEL_SCHEME {
             return self.save_custom_document_as(&path, cx);
         }
+        // textFileService.ts `doSaveAs` copies an unresolved file through the file service.
+        if on_disk(&scheme) && let Some(model) = self.editors.model(&scheme, &path).filter(|model| model.document().open_error.is_some()) {
+            if model.is_dirty() || !matches!(model.document().open_error, Some(OpenError::Binary(_) | OpenError::TooLarge(_))) {
+                return saved_already(false);
+            }
+            let tab = (self.editors.group_of_tab(model.model_id) == Some(self.editors.id)).then_some(model.model_id);
+            return self.save_editor_copy_as(tab, files::Resource::from_fs_path(&path), cx);
+        }
         let (sender, receiver) = oneshot::channel();
         let suggested = self.suggest_save_path(&scheme, &path);
         let picked = self.pick_file_to_save(suggested, cx);
@@ -657,10 +732,39 @@ impl Workbench {
     }
 
     pub(super) fn track_file_save(&mut self, path: &Path) -> Rc<PathBuf> {
-        self.text_files.pending_files.retain(|save| save.strong_count() > 0);
+        self.track_pending_save(path, None)
+    }
+
+    fn track_pending_save(&mut self, path: &Path, copy: Option<Arc<AtomicBool>>) -> Rc<PathBuf> {
+        self.text_files.pending_files.retain(|save| save.path.strong_count() > 0);
         let save = Rc::new(path.to_path_buf());
-        self.text_files.pending_files.push(Rc::downgrade(&save));
+        self.text_files.pending_files.push(PendingSave { path: Rc::downgrade(&save), copy });
         save
+    }
+
+    pub(super) fn track_media_copy(&mut self, path: &Path) -> Option<(Rc<PathBuf>, Arc<AtomicBool>)> {
+        if self.text_files.pending_files.iter().any(PendingSave::targeting(path)) {
+            return None;
+        }
+        let claimed = Arc::new(AtomicBool::new(false));
+        Some((self.track_pending_save(path, Some(claimed.clone())), claimed))
+    }
+
+    /// The text save and the background rename compete for the same claim. Only the bit is
+    /// shared. No lock is held during the provider read or copy. A second text save can follow
+    /// a successful one even if the cancelled provider has not replied yet.
+    pub(super) fn supersede_media_copy(&mut self, path: &Path) -> bool {
+        let targets = PendingSave::targeting(path);
+        for save in &mut self.text_files.pending_files {
+            let Some(copy) = &save.copy else { continue };
+            if targets(save) {
+                if copy.swap(true, Ordering::Relaxed) {
+                    return false;
+                }
+                save.path = Weak::new();
+            }
+        }
+        true
     }
 
     fn close_destination(&self, path: &Path) -> Option<CloseDestination> {
@@ -681,7 +785,7 @@ impl Workbench {
             on_disk(&doc.scheme) && (same_uri(&doc.path)
                 || (editor.is_dirty() || doc.scheme != "file") && compared.insert(Rc::as_ptr(&editor.model)) && same_disk(&doc.path))
         });
-        let saving = self.text_files.pending_files.iter().filter_map(Weak::upgrade).any(|other| same_uri(&other) || same_disk(&other));
+        let saving = self.text_files.pending_files.iter().filter_map(|save| save.path.upgrade()).any(|other| same_uri(&other) || same_disk(&other));
         if occupied || saving {
             return None;
         }
@@ -733,6 +837,10 @@ impl Workbench {
     /// takes the source editor's place with its cursors and scroll.
     pub(super) fn do_save_as(&mut self, scheme: &str, path: &Path, target: PathBuf, options: SaveOptions, cx: &mut Context<Self>) -> bool {
         let Some(source) = self.editors.model(scheme, path) else { return false };
+        // Either file can have become a placeholder while the save dialog was open.
+        if (on_disk(scheme) && source.document().open_error.is_some()) || self.editors.model("file", &target).is_some_and(|model| model.document().open_error.is_some()) {
+            return false;
+        }
         let text = source.document().lines.join(source.document().eol);
         let (encoding, language, indentation, eol) = (source.document().encoding.clone(), source.document().language_id.clone(), source.document().indentation, source.document().eol);
         let (selections, scroll) = (source.selections.clone(), source.scroll);
@@ -954,7 +1062,7 @@ impl Workbench {
         self.text_files.stats.retain(|key, _| models.contains(key));
         self.text_files.orphaned.retain(|path| models.iter().any(|(scheme, open)| on_disk(scheme) && open == path));
         self.text_files.preferred_languages.retain(|key| models.contains(key));
-        self.text_files.provider_reload_generations.retain(|key, _| models.contains(key));
+        self.text_files.reload_generations.retain(|key, _| models.contains(key));
         self.watch_visible_file();
         let shown = self.editors.active().map(|editor| editor.model_id);
         if shown != std::mem::replace(&mut self.text_files.shown_model, shown) {
@@ -1078,15 +1186,12 @@ impl Workbench {
                 }
                 continue;
             }
-            let dirty = model.is_dirty();
             match change.kind {
                 ChangeType::Updated | ChangeType::Added => {
                     if self.text_files.orphaned.remove(&change.path) {
                         cx.notify();
                     }
-                    if !dirty {
-                        self.reload_model(scheme, &change.path, cx);
-                    }
+                    self.reload_model(scheme, &change.path, cx);
                     if self.editors.model(super::save_conflict::CONFLICT_RESOLUTION_SCHEME, &change.path).is_some() {
                         let _ = self.read_conflict_resolution_model(scheme, &change.path, cx);
                     }
@@ -1123,31 +1228,93 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Find aliases after the rename. A symlink pointing here sees the new file, but a hard link to
+    /// the old inode does not. Keep the write ticket until the matching models have been notified.
+    pub(super) fn copied_file_aliases(&self, path: &Path, cx: &Context<Self>) -> gpui::Task<Vec<PathBuf>> {
+        let others: HashSet<_> = self.editors.all_editors().filter_map(|editor| {
+            let document = editor.document();
+            (on_disk(&document.scheme) && document.open_error.is_none() && document.path != path && unc_save_path(&document.path) == unc_save_path(path))
+                .then(|| document.path.clone())
+        }).collect();
+        if others.is_empty() {
+            return gpui::Task::ready(Vec::new());
+        }
+        let path = path.to_owned();
+        cx.background_executor().spawn(async move {
+            let Some(actual) = save_disk_path(&path) else { return Vec::new() };
+            let id = hard_link_id(&actual);
+            others.into_iter().filter(|other| save_disk_path(other).is_some_and(|alias| {
+                alias == actual || id.as_ref().is_some_and(|id| hard_link_id(&alias).as_ref() == Some(id))
+            })).collect()
+        })
+    }
+
     /// A copy replaced the file: a clean model reads it again, as `TextFileEditorInput.resolve` reloads the model it opens.
     /// Unsaved text stays, and its next save finds the file changed.
     pub(super) fn file_copied_over(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let Some(model) = self.editors.model("file", path).filter(|model| model.document().open_error.is_none()) else { return };
-        let dirty = model.is_dirty();
-        // No file has this stat. The copy can have the one last seen: on macOS it keeps the source's time.
-        self.text_files.stats.insert(("file".into(), path.to_path_buf()), (SystemTime::UNIX_EPOCH, u64::MAX));
-        if !dirty {
-            self.reload_model("file", path, cx);
+        for scheme in ["file", files::user_data::SCHEME] {
+            if self.editors.model(scheme, path).is_none_or(|model| model.document().open_error.is_some()) {
+                continue;
+            }
+            // No file has this stat. The copy can have the one last seen: on macOS it keeps the source's time.
+            self.text_files.stats.insert((scheme.into(), path.to_path_buf()), MISSING_TARGET);
+            self.reload_model(scheme, path, cx);
         }
     }
 
-    /// `resolveFromFile` after a change on disk: a file with the stat the model last saw is not read again
-    /// (`FILE_NOT_MODIFIED_SINCE`), else its text replaces the model's as `updateModel` does and the model is clean.
+    /// textFileEditorModel.ts `resolveFromFile`: remember the version before reading. A copy and its watcher event
+    /// can arrive in either order. Both check the file editor's limits before decoding the replacement.
     fn reload_model(&mut self, scheme: &str, path: &Path, cx: &mut Context<Self>) {
-        let Some(disk) = stat(path) else { return };
+        let Some(model) = self.editors.model(scheme, path).filter(|model| !model.is_dirty()) else { return };
+        let identity = Rc::downgrade(&model.model);
+        let version = model.text_model().version_id;
+        let encoding = model.document().encoding.clone();
+        let as_text = model.document().language_id == BINARY_TEXT_FILE_MODE;
+        let limit = self.file_editor_limit(path);
         let key = (scheme.to_string(), path.to_path_buf());
-        if self.text_files.stats.get(&key) == Some(&disk) {
-            return;
-        }
-        let Ok(bytes) = std::fs::read(path) else { return };
-        let encoding = self.editors.model(scheme, path).expect("the caller found the model").document().encoding.clone();
-        self.update_model(scheme, path, &encoding::decode(&bytes, &encoding), true, cx);
-        self.text_files.stats.insert(key, disk);
-        cx.notify();
+        let known = self.text_files.stats.get(&key).copied();
+        let generation = self.text_files.begin_reload(&key);
+        let path = key.1.clone();
+        cx.spawn(async move |workbench, cx| {
+            let read = cx.background_executor().spawn(async move {
+                read_editor_file(&path, limit, as_text, known).map(|file| file.map(|file| (file.stat, encoding::decode(&file.bytes, &encoding))))
+            }).await;
+            let _ = workbench.update(cx, |workbench, cx| {
+                if workbench.text_files.reload_generations.get(&key) != Some(&generation) || workbench.text_files.stats.get(&key).copied() != known {
+                    return;
+                }
+                let (scheme, path) = (&key.0, &key.1);
+                let Some(model) = workbench.editors.model(scheme, path) else { return };
+                // A tab can move or another split can be active. A reopened file can have the same version.
+                if !identity.ptr_eq(&Rc::downgrade(&model.model)) || model.text_model().version_id != version || model.is_dirty() {
+                    return;
+                }
+                match read {
+                    Ok(Some((stat, text))) => {
+                        workbench.update_model(scheme, path, &text, true, cx);
+                        workbench.keep_stat(scheme, path, stat);
+                    }
+                    Err(error @ (OpenError::Binary(_) | OpenError::TooLarge(_))) => {
+                        // `resolve_placeholder` swaps only tabs and backing models. A diff, multi diff, merge or
+                        // peek side holding the same model would be left editing the old text. Open Anyway can
+                        // also give another split its own model. Keep the conflict until a successful reload.
+                        let owners = workbench.editors.all_editors().filter(|other| Rc::ptr_eq(&other.model, &model.model)).count();
+                        if Rc::strong_count(&model.model) > owners || workbench.editors.all_editors().any(|other| other.document().is(scheme, path) && !Rc::ptr_eq(&other.model, &model.model)) {
+                            workbench.text_files.stats.insert(key, MISSING_TARGET);
+                            return;
+                        }
+                        let placeholder = workbench.file_placeholder(scheme, path, error);
+                        workbench.editors.resolve_placeholder(placeholder);
+                        workbench.text_files.stats.remove(&key);
+                        workbench.editors_changed(cx);
+                    }
+                    // FILE_NOT_MODIFIED_SINCE, or the file disappeared or could not be read.
+                    Ok(None) | Err(_) => return,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// `FileService.onDidFilesChange` for a non-disk scheme (for example `git:`): reloads a clean open model
@@ -1162,14 +1329,12 @@ impl Workbench {
             return;
         }
         let key = (scheme.to_owned(), path);
-        self.text_files.next_provider_reload = self.text_files.next_provider_reload.wrapping_add(1);
-        let generation = self.text_files.next_provider_reload;
-        self.text_files.provider_reload_generations.insert(key.clone(), generation);
+        let generation = self.text_files.begin_reload(&key);
         let read = self.host.call("workbench", "resolveTextContent", vec![uri.clone()]);
         cx.spawn(async move |workbench, cx| {
             let Ok(Ok(content)) = read.await else { return };
             let _ = workbench.update(cx, |workbench, cx| {
-                if workbench.text_files.provider_reload_generations.get(&key) != Some(&generation) {
+                if workbench.text_files.reload_generations.get(&key) != Some(&generation) {
                     return;
                 }
                 let Some(model) = workbench.editors.model(&key.0, &key.1) else { return };
@@ -1244,6 +1409,45 @@ fn write_elevated(path: &Path, bytes: &[u8], unlock: bool) -> Result<(), SaveErr
         true => Ok(()),
         false => Err(SaveError::Other(String::from_utf8_lossy(&output.stderr).trim().to_string())),
     }
+}
+
+struct EditorFile {
+    stat: Option<Stat>,
+    bytes: Vec<u8>,
+}
+
+/// As in `TextFileService.readStream`, check the size before reading and bound the read too, in case the file grows.
+/// Read the stat and the bytes from the same open file, which a later copy may already have replaced.
+fn read_editor_file(path: &Path, limit: u64, as_text: bool, known: Option<Stat>) -> Result<Option<EditorFile>, OpenError> {
+    // `encoding::detect` checks at most ZERO_BYTE_DETECTION_BUFFER_MAX_LEN bytes.
+    const PREFIX: u64 = 512;
+    files::unc::check_unc_access(path).map_err(|_| OpenError::Failed)?;
+    let file = std::fs::File::open(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => OpenError::NotFound,
+        _ => OpenError::Failed,
+    })?;
+    let metadata = file.metadata().map_err(|_| OpenError::Failed)?;
+    let size = metadata.len();
+    let stat = metadata.modified().ok().map(|modified| (modified, size));
+    if known.is_some() && known == stat {
+        return Ok(None);
+    }
+    if size > limit {
+        return Err(OpenError::TooLarge(size));
+    }
+    let mut reader = file.take(limit.saturating_add(1));
+    let mut bytes = Vec::with_capacity(size.min(PREFIX) as usize);
+    reader.by_ref().take(PREFIX).read_to_end(&mut bytes).map_err(|_| OpenError::Failed)?;
+    if !as_text && encoding::detect(&bytes).seems_binary {
+        return Err(OpenError::Binary(size));
+    }
+    if bytes.len() as u64 == PREFIX {
+        reader.read_to_end(&mut bytes).map_err(|_| OpenError::Failed)?;
+    }
+    if bytes.len() as u64 > limit {
+        return Err(OpenError::TooLarge(bytes.len() as u64));
+    }
+    Ok(Some(EditorFile { stat, bytes }))
 }
 
 /// A file's bytes and the stat to keep with them, for a read off the main thread.

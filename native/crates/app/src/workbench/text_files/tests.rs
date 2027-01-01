@@ -7,7 +7,7 @@ use files::watcher::{Change, ChangeType};
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::json;
 
-use crate::editor::Position;
+use crate::editor::{OpenError, Position, TextDocument};
 use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::theme::load_theme;
@@ -354,6 +354,7 @@ fn clean_models_follow_their_file_and_deleted_files_orphan_them(cx: &mut TestApp
     std::fs::write(&file, "two\nlines").unwrap();
     let changed = |kind| vec![Change { path: file.clone(), kind }];
     workbench.update(cx, |workbench, cx| workbench.files_changed(changed(ChangeType::Updated), cx));
+    cx.run_until_parked();
     assert_eq!(active_text(&workbench, cx), ("two\nlines".to_string(), false));
 
     // textFileEditorModelManager.ts: never reload dirty models.
@@ -361,6 +362,7 @@ fn clean_models_follow_their_file_and_deleted_files_orphan_them(cx: &mut TestApp
     type_text(&workbench, "x", cx);
     std::fs::write(&file, "three").unwrap();
     workbench.update(cx, |workbench, cx| workbench.files_changed(changed(ChangeType::Updated), cx));
+    cx.run_until_parked();
     assert_eq!(active_text(&workbench, cx), ("xtwo\nlines".to_string(), true));
 
     std::fs::remove_file(&file).unwrap();
@@ -370,7 +372,113 @@ fn clean_models_follow_their_file_and_deleted_files_orphan_them(cx: &mut TestApp
     assert!(workbench.read_with(cx, |workbench, _| workbench.text_files.orphaned.contains(&file)));
     std::fs::write(&file, "back").unwrap();
     workbench.update(cx, |workbench, cx| workbench.files_changed(changed(ChangeType::Added), cx));
+    cx.run_until_parked();
     assert!(workbench.read_with(cx, |workbench, _| !workbench.text_files.orphaned.contains(&file)));
+    assert_eq!(active_text(&workbench, cx), ("xtwo\nlines".to_string(), true));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An add or update can arrive before the copy completes. The watcher applies the file editor's size limit too.
+#[gpui::test]
+fn a_watcher_reload_checks_the_size_before_decoding(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("reload-size", r#"{ "workbench.editorLargeFileConfirmation": 1 }"#, cx);
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "old").unwrap();
+    open(&workbench, &file, cx);
+    // The source is still text when Save As starts. A replacement arrives while the dialog is open.
+    let target = dir.join("b.txt");
+    std::fs::write(&target, "keep").unwrap();
+    run(&workbench, "workbench.action.files.saveAs", Vec::new(), cx);
+    let size = 1024 * 1024 + 1;
+    std::fs::File::create(&file).unwrap().set_len(size).unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx);
+        assert_eq!(workbench.editors.active().unwrap().document().lines, ["old"]);
+    });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        assert_eq!(editor.document().open_error, Some(OpenError::TooLarge(size)));
+        assert_eq!(editor.document().lines, [""]);
+    });
+    cx.simulate_new_path_selection(|_| Some(target.clone()));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    for command in ["workbench.action.files.save", "workbench.action.files.saveWithoutFormatting"] {
+        run(&workbench, command, Vec::new(), cx);
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), size, "{command}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A diff keeps an editor of its modified model even without a file tab. A binary replacement cannot detach
+/// that editor from its backing model or let a subsequent edit overwrite the new file.
+#[gpui::test]
+fn a_binary_copy_keeps_the_diff_side_attached_and_protects_the_file(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("reload-diff-copy", "{}", cx);
+    let (left, target) = (dir.join("left.txt"), dir.join("target.txt"));
+    std::fs::write(&left, "left").unwrap();
+    std::fs::write(&target, "old").unwrap();
+    run(&workbench, "_workbench.diff", vec![crate::editor::uri_value("file", &left), crate::editor::uri_value("file", &target)], cx);
+    let bytes = b"a\0\0\0b";
+    std::fs::write(&target, bytes).unwrap();
+    // The watcher can arrive before the copy's completion callback.
+    for watcher in [true, false] {
+        workbench.update(cx, |workbench, cx| {
+            if watcher {
+                workbench.files_changed(vec![Change { path: target.clone(), kind: ChangeType::Updated }], cx);
+            } else {
+                workbench.file_copied_over(&target, cx);
+            }
+        });
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert!(!workbench.editors.all_tabs().any(|tab| tab.document().is("file", &target)));
+            let side = workbench.editors.active_diff().unwrap().modified_editor.as_ref().unwrap();
+            let model = workbench.editors.model("file", &target).unwrap();
+            assert!(std::rc::Rc::ptr_eq(&side.model, &model.model));
+            assert_eq!(model.document().lines, ["old"]);
+            assert_eq!(workbench.text_files.stats.get(&("file".into(), target.clone())), Some(&super::MISSING_TARGET));
+        });
+    }
+    type_text(&workbench, "x", cx);
+    run(&workbench, "workbench.action.files.save", Vec::new(), cx);
+    assert_eq!(std::fs::read(&target).unwrap(), bytes);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &target).unwrap().is_dirty()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `resolveFromFile` must not apply a late read to a new version, an unsaved edit or a reopened model of the same URI.
+#[gpui::test]
+fn a_copy_reload_leaves_edited_and_reopened_models_alone(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("reload-late", "{}", cx);
+    let (dirty, clean, reopened) = (dir.join("dirty.txt"), dir.join("clean.txt"), dir.join("reopened.txt"));
+    for path in [&dirty, &clean, &reopened] {
+        std::fs::write(path, "old").unwrap();
+        open(&workbench, path, cx);
+        std::fs::write(path, "copy").unwrap();
+    }
+    workbench.update(cx, |workbench, cx| {
+        for path in [&dirty, &clean, &reopened] {
+            workbench.file_copied_over(path, cx);
+            assert_eq!(workbench.editors.model("file", path).unwrap().document().lines, ["old"]);
+        }
+        workbench.update_model("file", &dirty, "unsaved", false, cx);
+        workbench.update_model("file", &clean, "newer", true, cx);
+        let index = workbench.editors.find("file", &reopened).unwrap();
+        workbench.editors.close(index);
+        let replacement = TextDocument::from_text("file", &reopened, "reopened", "utf8".into(), None, &workbench.languages, &workbench.settings.lock().unwrap());
+        workbench.editors.open(replacement, false);
+        workbench.editors_changed(cx);
+    });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        for (path, text, edited) in [(&dirty, "unsaved", true), (&clean, "newer", false), (&reopened, "reopened", false)] {
+            let model = workbench.editors.model("file", path).unwrap();
+            assert_eq!(model.document().lines, [text]);
+            assert_eq!(model.is_dirty(), edited);
+        }
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -459,6 +567,7 @@ fn user_data_models_save_and_follow_their_file(cx: &mut TestAppContext) {
     std::thread::sleep(Duration::from_millis(20));
     std::fs::write(&file, "{ \"a\": 1 }").unwrap();
     workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: file.clone(), kind: ChangeType::Updated }], cx));
+    cx.run_until_parked();
     assert_eq!(active_text(&workbench, cx), ("{ \"a\": 1 }".to_string(), false));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -500,7 +609,10 @@ fn a_branch_switch_with_many_tabs_takes_less_than_a_frame(cx: &mut TestAppContex
             let changes = changes.clone();
             let start = std::time::Instant::now();
             workbench.update(cx, |workbench, cx| workbench.files_changed(changes, cx));
-            start.elapsed().as_secs_f64() * 1000.
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            // Measure the handler on the UI thread, then finish the reload before the next batch.
+            cx.run_until_parked();
+            elapsed
         })
         .collect();
     times.sort_by(f64::total_cmp);

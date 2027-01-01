@@ -606,6 +606,7 @@ impl Workbench {
         };
         let replaced_at = self.editors.active_index().filter(|&index| diff.is_some() || replaced(&self.editors.editors[index]));
         let front = self.tabs_in_front(group, replaced_at.unwrap_or_default());
+        let sticky = replaced_at.is_some_and(|index| self.editors.editors[index].sticky);
         if let Some(index) = replaced_at {
             self.editors.close(index);
             // The replacement opens in this group, so closing its only editor does not close it (`closeEmptyGroups`).
@@ -624,7 +625,7 @@ impl Workbench {
             None => workbench.open_with_resolver(resource, Some(editor_id), options, window, cx),
         });
         if let Some(index) = replaced_at {
-            self.take_replaced_place(group, index, &front, cx);
+            self.take_replaced_place(group, index, &front, sticky, cx);
         }
         outcome
     }
@@ -640,6 +641,7 @@ impl Workbench {
         let (tabs, active) = self.editors.group_tabs(group);
         let Some(index) = tabs.iter().position(|editor| editor.model_id == tab) else { return };
         let shown_tab = active.filter(|active| *active != index).map(|active| tabs[active].model_id);
+        let sticky = tabs[index].sticky;
         let (resource, options) = (uri_value("file", target), json!({ "pinned": true }));
         let custom = self.custom_editor_for("file", target).filter(|view_type| media_kind(view_type).is_none());
         if let Some(view_type) = custom.as_ref().filter(|view_type| self.is_notebook_type(view_type))
@@ -672,7 +674,7 @@ impl Workbench {
         self.editors.closed_last_editor = false;
         self.editors_changed(cx);
         self.open_in_locked_group(group, |workbench| workbench.open_file_in_active_group("file", target.to_path_buf(), true, window, cx));
-        self.take_replaced_place(group, index, &front, cx);
+        self.take_replaced_place(group, index, &front, sticky, cx);
         let Some(shown) = shown_tab.and_then(|shown| self.editors.group_tabs(group).0.iter().position(|editor| editor.model_id == shown)) else { return };
         if self.editors.id == group {
             self.editors.activate(shown);
@@ -702,15 +704,22 @@ impl Workbench {
 
     /// The editor a reopen opened in the active group takes the place of the one it closed there, pinned. One that was
     /// open already, `front` of the closed one, leaves its own place.
-    fn take_replaced_place(&mut self, group: u32, index: usize, front: &[u32], cx: &mut Context<Self>) {
+    fn take_replaced_place(&mut self, group: u32, index: usize, front: &[u32], sticky: bool, cx: &mut Context<Self>) {
         if self.editors.id == group
             && let Some(opened) = self.editors.active_index()
         {
-            let index = index - usize::from(front.contains(&self.editors.editors[opened].model_id));
-            self.editors.move_editor(opened, index);
-            self.editors.pin(index.min(self.editors.editors.len() - 1));
+            self.position_replacement(opened, index, front, sticky);
             self.editors_changed(cx);
         }
+    }
+
+    /// editorGroupView.ts `replaceEditors` calls `doOpenEditor` while the original still occupies its
+    /// index. Remember that index's sticky state even when closing the last sticky tab shrank the range.
+    fn position_replacement(&mut self, opened: usize, index: usize, front: &[u32], sticky: bool) {
+        let index = index - usize::from(front.contains(&self.editors.editors[opened].model_id));
+        let opened = if sticky { self.editors.stick(opened) } else { self.editors.unstick(opened) };
+        self.editors.move_editor(opened, index);
+        self.editors.pin(index.min(self.editors.editors.len() - 1));
     }
 
     /// editorResolverService.ts `getEditorMatches` (in a diff editor with `diff`): the editors that open the resource
@@ -1059,6 +1068,7 @@ impl Workbench {
         let index = tabs.iter().position(|editor| editor.model_id == tab).filter(|_| group == active_group || self.editors.group(group).is_some())
             .ok_or_else(|| serialized_error(&crate::nls::localize_args("rscode/workbench/errors#replacedEditorClosed", "The editor to replace was closed", &[])))?;
         let previous_tab = active.filter(|active| *active != index).map(|active| tabs[active].model_id);
+        let sticky = tabs[index].sticky;
         let notebook_dirty = self.host.notebooks.editor(tab).and_then(|editor| self.host.notebooks.model(&editor.notebook)).is_some_and(|model| model.dirty);
         let may_close = !tabs[index].is_dirty() && !notebook_dirty;
         open.options["pinned"] = json!(true);
@@ -1080,7 +1090,7 @@ impl Workbench {
             {
                 self.editors.close(source);
                 let opened = self.editors.active_index().expect("the replacement is open");
-                self.editors.move_editor(opened, index - usize::from(front.contains(&self.editors.editors[opened].model_id)));
+                self.position_replacement(opened, index, &front, sticky);
             }
             if let Some(previous) = previous_tab.and_then(|id| self.editors.editors.iter().position(|editor| editor.model_id == id)) {
                 self.editors.activate(previous);

@@ -207,11 +207,24 @@ impl Workbench {
         if uri_parts(&document.resource).is_ok_and(|(scheme, _)| scheme == "untitled") {
             return self.save_custom_document_as(path, cx);
         }
+        // The tab itself has a webview path. A media copy targets the extension's real resource.
+        let saving = if let Ok((scheme, target)) = uri_parts(&document.resource) && crate::editor::on_disk(scheme) {
+            if !self.supersede_media_copy(&target) {
+                self.notify_copy_failed(&target, &std::io::Error::from(std::io::ErrorKind::WouldBlock).to_string(), cx);
+                let _ = sender.send(false);
+                return receiver;
+            }
+            Some(self.track_file_save(&target))
+        } else {
+            None
+        };
+        let document = &mut self.webview_panels.custom_editors.documents[index];
         document.save_generation += 1;
         let (generation, resource, view_type) = (document.save_generation, document.resource.clone(), document.view_type.clone());
         let saved = self.host.call_cancellable("ExtHostCustomEditors", "$onSave", vec![resource.clone(), json!(view_type)]);
         cx.spawn(async move |workbench, cx| {
             let saved = matches!(saved.await, Ok(Ok(_)));
+            drop(saving);
             let _ = workbench.update(cx, |workbench, cx| {
                 let Some(index) = workbench.custom_document_index(&resource, &view_type) else { return };
                 if saved && workbench.webview_panels.custom_editors.documents[index].save_generation == generation {
@@ -243,7 +256,17 @@ impl Workbench {
                 return;
             };
             // A draft that closes meanwhile is not saved to the target.
-            let Ok(saving) = workbench.update(cx, |workbench, _| workbench.track_file_save(&target)) else { return };
+            let Ok(saving) = workbench.update(cx, |workbench, cx| {
+                if !workbench.supersede_media_copy(&target) {
+                    workbench.notify_copy_failed(&target, &std::io::Error::from(std::io::ErrorKind::WouldBlock).to_string(), cx);
+                    return None;
+                }
+                Some(workbench.track_file_save(&target))
+            }) else { return };
+            let Some(saving) = saving else {
+                let _ = sender.send(false);
+                return;
+            };
             let target_uri = Uri::file(&target.to_string_lossy()).to_json();
             let call = workbench.update(cx, |workbench, _| workbench.host.call_cancellable("ExtHostCustomEditors", "$onSaveAs", vec![resource.clone(), json!(view_type), target_uri.clone()]));
             let saved = match call {

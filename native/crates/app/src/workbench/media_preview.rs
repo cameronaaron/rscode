@@ -260,8 +260,13 @@ impl Workbench {
 
     /// Media previews and read-only custom editors both return the copy as an untyped editor (`rename`).
     pub(super) fn save_read_only_editor_as(&mut self, path: &Path, resource: files::Resource, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
-        let (sender, receiver) = oneshot::channel();
         let tab = self.webview_editor_tab(path);
+        self.save_editor_copy_as(tab, resource, cx)
+    }
+
+    /// An editor without a resolved text model saves a copy of the resource's bytes.
+    pub(super) fn save_editor_copy_as(&mut self, tab: Option<u32>, resource: files::Resource, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+        let (sender, receiver) = oneshot::channel();
         let source = PathBuf::from(crate::uri::fs_path(&resource.scheme, &resource.authority, &resource.path));
         let picked = self.pick_file_to_save(source.clone(), cx);
         cx.spawn(async move |workbench, cx| {
@@ -269,22 +274,41 @@ impl Workbench {
                 let _ = sender.send(false);
                 return;
             };
-            // A draft that closes meanwhile is not saved to the target.
-            let Ok(saving) = workbench.update(cx, |workbench, _| workbench.track_file_save(&target)) else { return };
+            let Ok(ticket) = workbench.update(cx, |workbench, _| workbench.track_media_copy(&target)) else { return };
+            let Some((saving, claimed)) = ticket else {
+                let _ = workbench.update(cx, |w, cx| w.notify_copy_failed(&target, &std::io::Error::from(std::io::ErrorKind::WouldBlock).to_string(), cx));
+                let _ = sender.send(false);
+                return;
+            };
+            let copy_claim = claimed.clone();
+            let before_rename = move || {
+                if copy_claim.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    Err(std::io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            };
             let copy = target.clone();
             let copied = if resource.scheme == "file" {
-                cx.background_executor().spawn(async move { files::disk::copy_over(&source, &copy).map_err(|error| error.to_string()) }).await
+                cx.background_executor().spawn(async move { files::disk::copy_over_if(&source, &copy, before_rename).map_err(|error| error.to_string()) }).await
             } else {
                 // Another provider's file, as git's: read through the host.
                 let read = workbench.update(cx, |workbench, _| workbench.host.read_file(resource));
                 match read {
                     Ok(read) => match read.await {
-                        Ok(Ok(bytes)) => cx.background_executor().spawn(async move { files::disk::write_over(&copy, &bytes).map(|()| true).map_err(|error| error.to_string()) }).await,
+                        Ok(Ok(_)) if claimed.load(std::sync::atomic::Ordering::Relaxed) => Err(crate::nls::localize_args("rscode/workbench/textFiles#destinationChanged", "The destination changed on disk.", &[])),
+                        Ok(Ok(bytes)) => cx.background_executor().spawn(async move { files::disk::write_over(&copy, &bytes, before_rename).map(|()| true).map_err(|error| error.to_string()) }).await,
                         Ok(Err(error)) => Err(error.to_string()),
                         Err(_) => Err("Canceled".to_owned()),
                     },
                     Err(_) => return,
                 }
+            };
+            let aliases = if matches!(copied, Ok(true)) {
+                let Ok(aliases) = workbench.update(cx, |w, cx| w.copied_file_aliases(&target, cx)) else { return };
+                aliases.await
+            } else {
+                Vec::new()
             };
             drop(saving);
             let saved = copied.is_ok();
@@ -293,6 +317,9 @@ impl Workbench {
                 Ok(false) => {}
                 Ok(true) => {
                     workbench.file_copied_over(&target, cx);
+                    for alias in aliases {
+                        workbench.file_copied_over(&alias, cx);
+                    }
                     workbench.in_window(cx, move |workbench, window, cx| {
                         if let Some(tab) = tab && let Some(group) = workbench.editors.group_of_tab(tab) {
                             workbench.replace_tab_with_file(group, tab, &target, window, cx);
@@ -1115,7 +1142,7 @@ pub(super) mod tests {
         let tabs = |cx: &mut gpui::VisualTestContext| {
             workbench.read_with(cx, |workbench, _| {
                 let resource = |editor: &crate::editor::OpenEditor| match workbench.webview_panels.panels.iter().find(|panel| panel.shows(editor)) {
-                    Some(panel) => (panel.view_type.clone(), PathBuf::from(&panel.media.as_ref().unwrap().resource.path), false),
+                    Some(panel) => (panel.view_type.clone(), files::disk::fs_path(&panel.media.as_ref().unwrap().resource), false),
                     None => (String::new(), editor.document().path.clone(), editor.document().open_error.is_some()),
                 };
                 (workbench.editors.editors.iter().map(resource).collect::<Vec<_>>(), workbench.editors.active_index())
@@ -1267,6 +1294,40 @@ pub(super) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `replaceEditors` preserves the sticky range even when the last sticky tab has no sticky successor.
+    #[gpui::test]
+    fn save_as_preserves_the_last_sticky_preview_with_new_and_existing_targets(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-sticky", &[("a.png", "image"), ("b.txt", "older"), ("x.txt", "x"), ("y.txt", "y")]);
+        for target in ["b.txt", "copy.png"] {
+            let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+            workbench.update_in(cx, |workbench, window, cx| {
+                for file in ["x.txt", "a.png", "b.txt", "y.txt"] {
+                    workbench.open_file(dir.join(file), true, window, cx);
+                }
+                workbench.editors.stick(0);
+                workbench.editors.stick(1);
+                workbench.editors.activate(1);
+                drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            });
+            cx.simulate_new_path_selection(|_| Some(dir.join(target)));
+            cx.run_until_parked();
+            workbench.read_with(cx, |w, _| {
+                let (names, active, _) = group_names(w, w.editors.id);
+                let mut expected = vec!["x.txt", target];
+                if target != "b.txt" {
+                    expected.push("b.txt");
+                }
+                expected.push("y.txt");
+                assert_eq!(names, expected);
+                assert_eq!(active, Some(1));
+                assert_eq!(w.editors.sticky_count(), 2);
+                assert!(!w.editors.editors[1].preview);
+                assert!(w.editors.editors[2..].iter().all(|tab| !tab.sticky));
+            });
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Unsaved text of the target in another group stays, and its save finds the file changed, though the preview's group
     /// shows that text too now.
     #[gpui::test]
@@ -1286,6 +1347,8 @@ pub(super) mod tests {
         });
         cx.simulate_new_path_selection(|_| Some(target.clone()));
         cx.run_until_parked();
+        // A copy can preserve the source timestamp. The sentinel must also reject the epoch itself.
+        std::fs::File::options().write(true).open(&target).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
         workbench.update_in(cx, |workbench, window, cx| {
             let editor = workbench.editors.active().unwrap();
             assert_eq!((editor.document().lines.concat(), editor.is_dirty()), ("unsaved".to_owned(), true));
@@ -1293,6 +1356,43 @@ pub(super) mod tests {
         });
         cx.run_until_parked();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "a longer image");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A replaced directory entry changes its symlinks and user-data views, but leaves old hard links alone.
+    #[gpui::test]
+    fn a_completed_media_copy_protects_unsaved_aliases_but_not_detached_hard_links(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("media-aliases", &[("a.png", "image"), ("b.txt", "older")]);
+        let target = dir.join("b.txt");
+        let hard = dir.join("hard.txt");
+        std::fs::hard_link(&target, &hard).unwrap();
+        #[cfg(unix)]
+        let link = dir.join("link.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("b.txt", &link).unwrap();
+        let aliases = [(files::user_data::SCHEME, &target), #[cfg(unix)] ("file", &link)];
+        let (w, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        w.update_in(cx, |w, window, cx| {
+            for (scheme, path) in aliases.into_iter().chain([("file", &hard)]) {
+                w.open_text_file(scheme, path.clone(), true, window, cx);
+                w.update_model(scheme, path, "edited", false, cx);
+            }
+            w.open_file(dir.join("a.png"), true, window, cx);
+            drop(w.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+        });
+        cx.simulate_new_path_selection(|_| Some(target.clone()));
+        cx.run_until_parked();
+        w.update(cx, |w, cx| {
+            for (scheme, path) in aliases.into_iter().chain([("file", &hard)]) {
+                let model = w.editors.model(scheme, path).unwrap();
+                assert!(model.is_dirty());
+                assert_eq!(model.document().lines, ["edited"]);
+                let saved = w.save_model_with(scheme.into(), path.clone(), crate::workbench::auto_save::SaveReason::Explicit, Default::default(), cx);
+                assert_eq!(super::super::text_files::saved_now(saved), Some(path == &hard), "{path:?}");
+            }
+        });
+        assert_eq!(std::fs::read(&target).unwrap(), b"image");
+        assert_eq!(std::fs::read(&hard).unwrap(), b"edited");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1339,6 +1439,58 @@ pub(super) mod tests {
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.files.save", Vec::new(), window, cx)));
         cx.run_until_parked();
         assert_eq!(std::fs::read_to_string(dir.join("dirty.txt")).unwrap(), "image");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A preview copied onto a text file in another group opens the same binary placeholder in both groups.
+    #[gpui::test]
+    fn save_as_of_a_png_over_open_text_keeps_both_groups(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-png", &[("a.txt", "older")]);
+        let (image, target) = (dir.join("a.png"), dir.join("a.txt"));
+        let png = Path::new(env!("VSCODE_SRC")).join("src/vs/workbench/services/textfile/test/node/encoding/fixtures/some.png.txt");
+        let size = std::fs::copy(png, &image).unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        let (first, original) = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(target.clone(), true, window, cx);
+            let first = workbench.editors.id;
+            let original = workbench.editors.active_tab_id().unwrap();
+            let second = workbench.add_group_beside(crate::editor_grid::Direction::Right);
+            workbench.focus_group(second, window, cx);
+            workbench.open_file(image.clone(), true, window, cx);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            (first, original)
+        });
+        cx.simulate_new_path_selection(|_| Some(target.clone()));
+        cx.run_until_parked();
+        let bytes = std::fs::read(&image).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        workbench.read_with(cx, |workbench, _| {
+            assert_ne!(workbench.editors.id, first);
+            let other = &workbench.editors.group_tabs(first).0[0];
+            assert_eq!(other.model_id, original);
+            let opened = workbench.editors.active_tab().unwrap();
+            assert!(std::rc::Rc::ptr_eq(&other.model, &opened.model));
+            assert!(opened.document().is("file", &target));
+            assert_eq!(opened.document().open_error, Some(crate::editor::OpenError::Binary(size)));
+            assert_eq!(opened.document().lines, [""]);
+            assert!(!opened.is_dirty());
+        });
+        for command in ["workbench.action.files.save", "workbench.action.files.saveWithoutFormatting"] {
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
+            cx.run_until_parked();
+            assert_eq!(std::fs::read(&target).unwrap(), bytes, "{command}");
+        }
+        // Save As of the placeholder copies the file itself, leaving the other group's tab alone.
+        let copy = dir.join("b.txt");
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx)));
+        cx.simulate_new_path_selection(|_| Some(copy.clone()));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.editors.group_of_tab(original), Some(first));
+            assert!(workbench.editors.active_tab().unwrap().document().is("file", &copy));
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 
