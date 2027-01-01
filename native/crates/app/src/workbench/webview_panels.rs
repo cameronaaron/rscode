@@ -978,11 +978,12 @@ impl Workbench {
         self.groups_including_modal().find_map(|group| self.editors.group_tabs(group).0.iter().position(|editor| panel.shows(editor)).map(|index| (group, index)))
     }
 
-    /// `webview_editor_group`, but `tab` (a `model_id`) of `group` while it still shows the panel.
-    pub(super) fn webview_editor_tab(&self, handle: &str, (group, tab): (u32, Option<u32>)) -> Option<(u32, usize)> {
-        let panel = self.webview_panels.panels.iter().find(|panel| panel.handle == handle)?;
-        let preferred = self.groups_including_modal().find(|id| *id == group).and_then(|_| self.editors.group_tabs(group).0.iter().position(|editor| Some(editor.model_id) == tab && panel.shows(editor)));
-        preferred.map(|index| (group, index)).or_else(|| self.webview_editor_group(handle))
+    /// The tab the command names in this group, possibly inactive. A move keeps its id, while another tab
+    /// sharing the panel (an expanded video, for example) has its own.
+    pub(super) fn webview_editor_tab(&self, path: &Path) -> Option<u32> {
+        let mut tabs = self.editors.editors.iter().filter(|editor| editor.document().is(WEBVIEW_PANEL_SCHEME, path));
+        let tab = tabs.next()?.model_id;
+        tabs.next().is_none().then_some(tab)
     }
 }
 

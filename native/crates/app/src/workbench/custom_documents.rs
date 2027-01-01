@@ -224,15 +224,18 @@ impl Workbench {
         receiver
     }
 
-    /// `CustomEditorInput.saveAs`: the save dialog, `$onSaveAs` to the target, and the editor reopened on it
-    /// (`rename`).
+    /// `CustomEditorInput.saveAs`: an editable document saves through `$onSaveAs`. A read-only one copies its
+    /// resource through the file service (mainThreadCustomEditors.ts `saveCustomEditorAs`).
     pub(super) fn save_custom_document_as(&mut self, path: &Path, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
         let Some(index) = self.custom_document_of(path) else { return self.save_media_preview_as(path, cx) };
-        let (sender, receiver) = oneshot::channel();
         let document = &self.webview_panels.custom_editors.documents[index];
-        let (resource, view_type, editable) = (document.resource.clone(), document.view_type.clone(), document.editable);
+        if !document.editable {
+            return self.save_read_only_editor_as(path, exthost::main_thread_files::resource(&document.resource), cx);
+        }
+        let (sender, receiver) = oneshot::channel();
+        let (resource, view_type) = (document.resource.clone(), document.view_type.clone());
         let source = uri_parts(&resource).map(|(_, path)| path).unwrap_or_default();
-        let picked = self.pick_file_to_save(source.clone(), cx);
+        let picked = self.pick_file_to_save(source, cx);
         let placeholder = path.to_path_buf();
         cx.spawn(async move |workbench, cx| {
             let Ok(Some(target)) = picked.await else {
@@ -242,16 +245,10 @@ impl Workbench {
             // A draft that closes meanwhile is not saved to the target.
             let Ok(saving) = workbench.update(cx, |workbench, _| workbench.track_file_save(&target)) else { return };
             let target_uri = Uri::file(&target.to_string_lossy()).to_json();
-            let saved = match editable {
-                true => {
-                    let call = workbench.update(cx, |workbench, _| workbench.host.call_cancellable("ExtHostCustomEditors", "$onSaveAs", vec![resource.clone(), json!(view_type), target_uri.clone()]));
-                    match call {
-                        Ok(call) => matches!(call.await, Ok(Ok(_))),
-                        Err(_) => false,
-                    }
-                }
-                // A read-only document's file is copied over.
-                false => cx.background_executor().spawn(async move { files::disk::copy_over(&source, &target) }).await.is_ok(),
+            let call = workbench.update(cx, |workbench, _| workbench.host.call_cancellable("ExtHostCustomEditors", "$onSaveAs", vec![resource.clone(), json!(view_type), target_uri.clone()]));
+            let saved = match call {
+                Ok(call) => matches!(call.await, Ok(Ok(_))),
+                Err(_) => false,
             };
             drop(saving);
             let _ = workbench.update(cx, |workbench, cx| {

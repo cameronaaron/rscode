@@ -13,6 +13,7 @@ use super::*;
 use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
 use crate::theme::load_theme;
+use crate::workbench::media_preview::tests::{GitFiles, copy_webview_to_right_group};
 
 const VIEW_TYPE: &str = "test.edit";
 
@@ -1015,23 +1016,77 @@ fn open_uri_waits_for_a_custom_text_editor_in_the_modal_group(cx: &mut TestAppCo
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// `saveCustomEditorAs` of a read-only document copies its file: `fileService.copy` does nothing when the target is the
-/// file itself, which the save dialog suggests.
+fn open_read_only_document(workbench: &gpui::Entity<Workbench>, receiver: &Receiver<HostMessage>, source: &Value, cx: &mut VisualTestContext) {
+    register_provider(workbench, cx);
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.open_with_resolver(source, Some(VIEW_TYPE), json!({ "pinned": true }), window, cx)));
+    cx.run_until_parked();
+    answer(next(receiver, "$createCustomDocument"), json!({ "editable": false }), cx);
+    answer(next(receiver, "$resolveCustomEditor"), Value::Null, cx);
+}
+
+/// `saveCustomEditorAs` of a read-only document copies its file. The same file under either name keeps its webview.
 #[gpui::test]
 fn save_as_of_a_read_only_document_onto_its_file_keeps_it(cx: &mut TestAppContext) {
     let dir = scratch();
     let (workbench, receiver, cx) = open(cx, &dir);
-    register_provider(&workbench, cx);
-    let (file, copy) = (dir.join("folder/a.bin"), dir.join("folder/b.bin"));
-    workbench.update_in(cx, |workbench, window, cx| drop(workbench.open_with_resolver(&resource(&dir), Some(VIEW_TYPE), json!({ "pinned": true }), window, cx)));
-    cx.run_until_parked();
-    answer(next(&receiver, "$createCustomDocument"), json!({ "editable": false }), cx);
-    answer(next(&receiver, "$resolveCustomEditor"), Value::Null, cx);
-    for target in [&file, &copy] {
+    open_read_only_document(&workbench, &receiver, &resource(&dir), cx);
+    let (first, handle) = workbench.update(cx, |workbench, cx| {
+        let (first, _) = copy_webview_to_right_group(workbench, cx);
+        (first, workbench.webview_panels.panels[0].handle.clone())
+    });
+    let (file, alias, copy) = (dir.join("folder/a.bin"), dir.join("folder/alias.bin"), dir.join("folder/b.bin"));
+    std::fs::hard_link(&file, &alias).unwrap();
+    for target in [&file, &alias, &copy] {
         run(&workbench, "workbench.action.files.saveAs", cx);
         cx.simulate_new_path_selection(|_| Some(target.clone()));
         cx.run_until_parked();
         assert_eq!((std::fs::read(&file).unwrap(), std::fs::read(target).unwrap()), (b"a".to_vec(), b"a".to_vec()), "{}", target.display());
+        workbench.read_with(cx, |workbench, _| {
+            let panel = &workbench.webview_panels.panels[0];
+            assert_eq!(panel.handle, handle);
+            assert_eq!(panel.custom.as_ref().unwrap().resource, resource(&dir));
+            assert!(panel.shows(&workbench.editors.group_tabs(first).0[0]));
+            let saved = workbench.editors.active_tab().unwrap();
+            if target == &copy {
+                assert!(saved.document().is("file", &copy));
+            } else {
+                assert!(panel.shows(saved));
+            }
+        });
+        assert!(!receiver.try_iter().any(|message| matches!(message.method, "$onDidDisposeWebviewPanel" | "$disposeCustomDocument" | "$createCustomDocument")));
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// mainThreadCustomEditors.ts `saveCustomEditorAs` asks the file service for the source, even when a local file
+/// has the same path. Closing the tab while the provider reads leaves the other editor of the document alone.
+#[gpui::test]
+fn save_as_of_a_read_only_provider_document_keeps_the_other_tab(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    let mut source = resource(&dir);
+    source["scheme"] = json!("git");
+    let target = dir.join("folder/a.bin");
+    open_read_only_document(&workbench, &receiver, &source, cx);
+    let (first, tab, handle) = workbench.update_in(cx, |workbench, window, cx| {
+        let (first, _) = copy_webview_to_right_group(workbench, cx);
+        drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+        (first, workbench.editors.active_tab_id().unwrap(), workbench.webview_panels.panels[0].handle.clone())
+    });
+    cx.simulate_new_path_selection(|_| Some(target.clone()));
+    cx.run_until_parked();
+    let read = receiver.try_iter().find_map(|message| message.files).expect("a provider read");
+    assert_eq!(std::fs::read(&target).unwrap(), b"a");
+    run(&workbench, "workbench.action.closeActiveEditor", cx);
+    workbench.read_with(cx, |workbench, _| assert_eq!(workbench.editors.group_of_tab(tab), None));
+    read.run(&mut GitFiles);
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&target).unwrap(), vec![0x89; 2048]);
+    workbench.read_with(cx, |workbench, _| {
+        let panel = &workbench.webview_panels.panels[0];
+        assert_eq!(panel.handle, handle);
+        assert_eq!(panel.custom.as_ref().unwrap().resource, source);
+        assert!(panel.shows(&workbench.editors.group_tabs(first).0[0]));
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }

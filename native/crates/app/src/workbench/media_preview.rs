@@ -251,18 +251,18 @@ impl Workbench {
         .detach();
     }
 
-    /// mediaPreviewSaveAs.ts `saveMediaFileAs`: the save dialog, the file copied to the target, and the target opened in
-    /// place of the preview, in the editor its name resolves to (`rename`).
+    /// mediaPreviewSaveAs.ts `saveMediaFileAs` copies the preview's resource, including a provider's query.
     pub(super) fn save_media_preview_as(&mut self, path: &Path, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
-        let (sender, receiver) = oneshot::channel();
         let preview = self.webview_panels.panels.iter().find(|panel| panel.scheme == WEBVIEW_PANEL_SCHEME && panel.path == path);
-        let Some((handle, media)) = preview.and_then(|panel| Some((panel.handle.clone(), panel.media.as_ref()?.resource.clone()))) else {
-            let _ = sender.send(false);
-            return receiver;
-        };
-        // An expanded video is open in the modal part too: the copy goes where the command ran.
-        let started_in = (self.editors.id, self.editors.active_tab().map(|tab| tab.model_id));
-        let source = PathBuf::from(crate::uri::fs_path("file", &media.authority, &media.path));
+        let Some(media) = preview.and_then(|panel| panel.media.as_ref()) else { return super::host_requests::saved_already(false) };
+        self.save_read_only_editor_as(path, media.resource.clone(), cx)
+    }
+
+    /// Media previews and read-only custom editors both return the copy as an untyped editor (`rename`).
+    pub(super) fn save_read_only_editor_as(&mut self, path: &Path, resource: files::Resource, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+        let (sender, receiver) = oneshot::channel();
+        let tab = self.webview_editor_tab(path);
+        let source = PathBuf::from(crate::uri::fs_path(&resource.scheme, &resource.authority, &resource.path));
         let picked = self.pick_file_to_save(source.clone(), cx);
         cx.spawn(async move |workbench, cx| {
             let Ok(Some(target)) = picked.await else {
@@ -272,11 +272,11 @@ impl Workbench {
             // A draft that closes meanwhile is not saved to the target.
             let Ok(saving) = workbench.update(cx, |workbench, _| workbench.track_file_save(&target)) else { return };
             let copy = target.clone();
-            let copied = if media.scheme == "file" {
+            let copied = if resource.scheme == "file" {
                 cx.background_executor().spawn(async move { files::disk::copy_over(&source, &copy).map_err(|error| error.to_string()) }).await
             } else {
                 // Another provider's file, as git's: read through the host.
-                let read = workbench.update(cx, |workbench, _| workbench.host.read_file(media));
+                let read = workbench.update(cx, |workbench, _| workbench.host.read_file(resource));
                 match read {
                     Ok(read) => match read.await {
                         Ok(Ok(bytes)) => cx.background_executor().spawn(async move { files::disk::write_over(&copy, &bytes).map(|()| true).map_err(|error| error.to_string()) }).await,
@@ -289,16 +289,12 @@ impl Workbench {
             drop(saving);
             let saved = copied.is_ok();
             let _ = workbench.update(cx, |workbench, cx| match copied {
-                Ok(wrote) => {
-                    if wrote {
-                        workbench.file_copied_over(&target, cx);
-                    }
+                // The same file, possibly through a hard link. Nothing to reload or replace.
+                Ok(false) => {}
+                Ok(true) => {
+                    workbench.file_copied_over(&target, cx);
                     workbench.in_window(cx, move |workbench, window, cx| {
-                        // The preview may have closed or moved to another group meanwhile.
-                        let Some((group, index)) = workbench.webview_editor_tab(&handle, started_in) else { return };
-                        let panel = workbench.webview_panel_mut(&handle).expect("its editor is open");
-                        if panel.custom.as_ref().is_none_or(|custom| custom.resource != uri_value("file", &target)) {
-                            let tab = workbench.editors.group_tabs(group).0[index].model_id;
+                        if let Some(tab) = tab && let Some(group) = workbench.editors.group_of_tab(tab) {
                             workbench.replace_tab_with_file(group, tab, &target, window, cx);
                         }
                     });
@@ -688,7 +684,7 @@ fn nanos() -> u128 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::mpsc::Receiver;
 
     use super::*;
@@ -779,7 +775,7 @@ mod tests {
     }
 
     /// The `git` file system of the git extension, with a Git LFS pointer and an image.
-    struct GitFiles;
+    pub(in crate::workbench) struct GitFiles;
 
     impl GitFiles {
         fn bytes(path: &str) -> Vec<u8> {
@@ -1367,6 +1363,112 @@ mod tests {
             cx.run_until_parked();
         }
         assert_eq!(std::fs::read_to_string(&image).unwrap(), "edited", "the save finds the file it last saw");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A second name for the same file is a successful Save As without a copy or a new editor.
+    #[gpui::test]
+    fn save_as_to_a_hard_link_keeps_the_preview(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-hard-link", &[("a.png", "image")]);
+        let alias = dir.join("alias.txt");
+        std::fs::hard_link(dir.join("a.png"), &alias).unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        let (tab, saved) = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            let tab = workbench.editors.active_tab().unwrap().model_id;
+            let path = workbench.webview_panels.panels[0].path.clone();
+            (tab, workbench.save_custom_document_as(&path, cx))
+        });
+        cx.simulate_new_path_selection(|_| Some(alias.clone()));
+        cx.run_until_parked();
+        assert_eq!(crate::workbench::text_files::saved_now(saved), Some(true));
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.editors.active_tab().unwrap().model_id, tab);
+            assert_eq!(group_names(workbench, workbench.editors.id).0, ["a.png"]);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two groups sharing a panel, as when a window copies an editor. The copy has its own tab id.
+    pub(in crate::workbench) fn copy_webview_to_right_group(workbench: &mut Workbench, cx: &mut Context<Workbench>) -> (u32, u32) {
+        let first = workbench.editors.id;
+        let copy = workbench.editors.copy_active().unwrap();
+        let second = workbench.add_group_beside(crate::editor_grid::Direction::Right);
+        workbench.activate_group(second);
+        workbench.insert_moved_editor(copy);
+        workbench.editors_changed(cx);
+        (first, second)
+    }
+
+    /// The tab menu can save an inactive tab. Moving that tab keeps the command on it.
+    #[gpui::test]
+    fn save_as_follows_the_inactive_tab_that_moved(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-moved", &[("a.png", "image"), ("a.txt", "text")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        let (first, second, third) = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            let (first, second) = copy_webview_to_right_group(workbench, cx);
+            workbench.open_file(dir.join("a.txt"), true, window, cx);
+            assert_eq!(workbench.editors.active_index(), Some(1));
+            let menu = vec![json!({ "editorIndex": 0 })];
+            drop(workbench.execute_command("workbench.action.files.saveAs", menu.clone(), window, cx));
+            drop(workbench.execute_command("workbench.action.moveEditorToRightGroup", menu, window, cx));
+            (first, second, workbench.editors.id)
+        });
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.png")));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(group_names(workbench, first).0, ["a.png"]);
+            assert_eq!(group_names(workbench, second).0, ["a.txt"]);
+            assert_eq!(group_names(workbench, third).0, ["b.png"]);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// editorGroupView.ts `replaceEditors` skips an editor closed before Save As returns, even if its panel lives on.
+    #[gpui::test]
+    fn save_as_after_closing_the_preview_leaves_the_other_split(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-closed-split", &[("a.png", "image")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        let (first, tab) = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.png"), true, window, cx);
+            let (first, _) = copy_webview_to_right_group(workbench, cx);
+            let tab = workbench.editors.active_tab_id().unwrap();
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            drop(workbench.execute_command("workbench.action.closeActiveEditor", Vec::new(), window, cx));
+            (first, tab)
+        });
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| assert_eq!(workbench.editors.group_of_tab(tab), None));
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.png")));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(dir.join("b.png")).unwrap(), b"image");
+        workbench.read_with(cx, |workbench, _| assert_eq!(group_names(workbench, first).0, ["a.png"]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn save_as_after_closing_the_modal_video_leaves_the_grid_preview(cx: &mut gpui::TestAppContext) {
+        let dir = save_as_folder("save-as-closed-modal", &[("a.mp4", "video")]);
+        let (workbench, cx) = cx.add_window_view(|_, cx| save_as_workbench(cx));
+        let grid = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(dir.join("a.mp4"), true, window, cx);
+            let grid = workbench.editors.id;
+            let handle = workbench.webview_panels.panels[0].handle.clone();
+            workbench.toggle_media_fullscreen(&handle, window, cx);
+            assert_eq!(workbench.editors.id, crate::editor::MODAL_GROUP);
+            drop(workbench.execute_command("workbench.action.files.saveAs", Vec::new(), window, cx));
+            workbench.toggle_media_fullscreen(&handle, window, cx);
+            grid
+        });
+        cx.run_until_parked();
+        cx.simulate_new_path_selection(|_| Some(dir.join("b.mp4")));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(dir.join("b.mp4")).unwrap(), b"video");
+        workbench.read_with(cx, |workbench, _| {
+            assert!(!workbench.modal_group_open());
+            assert_eq!(group_names(workbench, grid).0, ["a.mp4"]);
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 
