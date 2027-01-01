@@ -173,6 +173,10 @@ pub fn copy_over(source: &Path, target: &Path) -> std::io::Result<()> {
 pub fn download(source: &Path, target: &Path) -> std::io::Result<()> {
     check_access(source)?;
     check_access(target)?;
+    // A link to /dev/null reads as empty and would truncate the target, a pipe would block.
+    if !std::fs::metadata(source)?.is_file() {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "The source is not a regular file"));
+    }
     std::fs::write(target, std::fs::read(source)?)
 }
 
@@ -482,6 +486,17 @@ mod tests {
         assert!(copy_over(&source, &dir.join("folder")).is_err());
         assert!(dir.join("folder").is_dir());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_download_of_a_special_file_keeps_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, target) = (dir.path().join("null.png"), dir.path().join("target.png"));
+        std::os::unix::fs::symlink("/dev/null", &source).unwrap();
+        std::fs::write(&target, "image").unwrap();
+        assert_eq!(download(&source, &target).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&target).unwrap(), b"image");
     }
 
     #[test]
