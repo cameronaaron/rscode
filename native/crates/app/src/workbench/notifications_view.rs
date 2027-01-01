@@ -61,6 +61,8 @@ pub(crate) struct NotificationsUi {
     toasts: Vec<Toast>,
     /// Added since the last render, newest last; the render turns them into toasts.
     new_toasts: Vec<u64>,
+    /// Bumped by every notification added or replaced, so a caller can tell the model changed under it.
+    generation: u64,
     recent_toasts: VecDeque<Instant>,
     /// `newNotificationsCount` of notificationsStatus.ts.
     unread: usize,
@@ -99,6 +101,7 @@ impl NotificationsUi {
             center_visible: false,
             toasts: Vec::new(),
             new_toasts: Vec::new(),
+            generation: 0,
             recent_toasts: VecDeque::new(),
             unread: 0,
             sources: Vec::new(),
@@ -119,6 +122,10 @@ impl NotificationsUi {
 
     pub fn toast_shown(&self, key: u64) -> bool {
         self.toasts.iter().take(MAX_TOASTS).any(|toast| toast.key == key)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -247,6 +254,7 @@ impl Workbench {
             }
         }
         let added = ui.model.add(notification)?;
+        ui.generation = ui.generation.wrapping_add(1);
         if let Some(replaced) = added.replaced {
             ui.toasts.retain(|toast| toast.key != replaced.key);
             if let Some(reply) = ui.replies.remove(&replaced.key) {

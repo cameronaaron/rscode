@@ -19,6 +19,9 @@
 		"rscode/editor/comment": {
 			"blockCommentLines": "Bật/tắt chú thích khối quanh các dòng"
 		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Không thể sao chép hình ảnh vào bảng tạm."
+		},
 		"rscode/update": {
 			"downloadCanceled": "Đã hủy tải xuống",
 			"downloadFailed": "Không thể tải xuống bản cập nhật: {0}",

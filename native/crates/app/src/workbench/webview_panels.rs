@@ -47,7 +47,9 @@ pub struct WebviewPanels {
     /// The view states the host heard last.
     view_states: Value,
     /// The panel whose `webview/context` menu showed last, where its Cut, Copy and Paste run.
-    context_menu_panel: Option<String>,
+    pub(super) context_menu_panel: Option<String>,
+    /// Only the image viewer asked to copy may answer with clipboard bytes.
+    pub(super) pending_image_copy: Option<String>,
 }
 
 /// webviewEditorInput.ts `WebviewInput.resource`: `webview-panel/webview-<providerId>-<resourceId>`, the provider id
@@ -615,8 +617,12 @@ impl Workbench {
                 self.handle_release_notes_message(&message);
             }
             "onmessage" if panel.media.is_some() => {
-                let message = data["message"].as_str().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
-                self.handle_media_preview_message(&event.id, &message, window, cx);
+                let message: Value = data["message"].as_str().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
+                if message["type"] == "copy-image" {
+                    self.finish_image_copy(&event.id, data, cx);
+                } else {
+                    self.handle_media_preview_message(&event.id, &message, window, cx);
+                }
             }
             "onmessage" => {
                 // serializeWebviewMessage ran in the host page's bridge: JSON text, the ArrayBuffers as base64.
@@ -945,6 +951,14 @@ impl Workbench {
     /// On Windows the host page leaves paste shortcuts to WebView2.
     /// shortcut: a custom menu's item (`action-menu-item`) with the focus does not count as the active webview editor's.
     pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value]) -> bool {
+        // mediaPreviewActions.ts `registerImageViewerCopyCommand`: a focused viewer copies the image, not a selection.
+        if command == "copy" && args.is_empty()
+            && let Some(panel) = self.active_media_panel()
+            && panel.webview.as_ref().is_some_and(Webview::has_keyboard)
+            && self.request_image_copy(panel.handle.clone())
+        {
+            return true;
+        }
         let webview = if args.first().is_some_and(|arg| arg.get("webview").is_some()) {
             let Some(handle) = self.webview_panels.context_menu_panel.clone() else { return false };
             self.webview_panel_mut(&handle).and_then(|panel| panel.webview.as_mut())

@@ -10,6 +10,7 @@ use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px}
 use serde_json::{Value, json};
 
 use super::FILE_CHANGE_DELAY;
+use crate::editor::find::search::SearchParams;
 use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::menus::MenuAction;
@@ -837,6 +838,23 @@ fn an_unreadable_code_search_file_opens_as_an_error_placeholder(cx: &mut TestApp
 #[test]
 fn a_preview_keeps_its_space_and_punctuation_before_the_ellipsis() {
     assert_eq!(keep_before_ellipsis(" pixel check."), " \u{200B}pixel \u{200B}check.\u{200B}");
+}
+
+/// `workbench.list.horizontalScrolling`: the list takes its width from the longest row, also between rows of one line.
+#[gpui::test]
+fn the_widest_result_row_is_the_one_with_the_longest_text(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-widest-row", cx);
+    let params = SearchParams { search_string: "x", is_regex: false, match_case: false, word_separators: None };
+    let texts = [vec!["x x x".to_string()], vec!["x x".to_string(), format!("x x{}", "é".repeat(500)), "x x".to_string()], vec!["x x x x".to_string()]];
+    let widest = workbench.update(cx, |workbench, _| {
+        for (name, lines) in ["a.txt", "b.txt", "c.txt"].into_iter().zip(&texts) {
+            workbench.search.result.set_model_matches(0, &dir.join(name), lines, &params);
+        }
+        let rows = workbench.search.rows(std::slice::from_ref(&dir), None);
+        rows[workbench.widest_search_row(&rows)].key.clone()
+    });
+    assert_eq!(widest, RowKey::Match(dir.join("b.txt"), [1, 2, 1, 3]));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// historyWidgetKeybindingHint.ts: the "(⇅ for history)" suffix only while Up and Down navigate the history.

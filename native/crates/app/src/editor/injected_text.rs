@@ -10,8 +10,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::cursor::Position;
-use super::folding::tracked;
-use super::{OpenEditor, char_advance, char_columns, edit::end_of, graphemes, is_basic_ascii_line};
+use super::edit_batch::{EditBatch, LineChange};
+use super::{OpenEditor, char_advance, char_columns, graphemes, is_basic_ascii_line};
 
 /// Who injected the text; each owner draws its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,17 +193,16 @@ impl ShapedLineCache {
         self.entries.remove(&line);
     }
 
-    pub fn lines_replaced(&mut self, start: usize, end: usize, inserted: usize) {
+    pub(crate) fn lines_replaced(&mut self, changes: &[LineChange]) {
         if self.entries.is_empty() {
             return;
         }
-        let removed = end - start + 1;
         let old = std::mem::take(&mut self.entries);
         for (line, entry) in old {
-            if line < start {
-                self.entries.insert(line, entry);
-            } else if line > end {
-                self.entries.insert(line - removed + inserted, entry);
+            match changes[..changes.partition_point(|change| change.old.start <= line)].last() {
+                None => drop(self.entries.insert(line, entry)),
+                Some(change) if line >= change.old.end => drop(self.entries.insert(line - change.old.end + change.new.end, entry)),
+                Some(_) => {}
             }
         }
     }
@@ -683,10 +682,9 @@ impl OpenEditor {
     }
 
     /// The injections follow an edit like their owner's decorations (intervalTree.ts `nodeAcceptEdit`).
-    pub(super) fn track_injected_text(&mut self, start: Position, end: Position, text: &str) {
-        let new_end = end_of(start, text);
+    pub(super) fn track_injected_text(&mut self, batch: &EditBatch) {
         for injection in &mut self.injected_text {
-            injection.position = tracked(injection.position, start, end, new_end, injection.at_range_start);
+            injection.position = batch.tracked(injection.position, injection.at_range_start);
         }
         self.injected_text.sort_by_key(|injection| injection.position);
     }

@@ -3,7 +3,7 @@
 //! `suggestSavePath`), Save without Formatting, revert, and models following their file on disk
 //! (textFileEditorModelManager.ts and textFileEditorModel.ts `onDidFilesChange`, editorService.ts watchers).
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::path::{Path, PathBuf};
@@ -25,12 +25,13 @@ use super::actions::{CloseOrigin, when_saved};
 use super::auto_save::SaveReason;
 use super::host_requests::{saved_already, uri_parts};
 use super::modal_editor_group::PREFERENCES_EDITOR_SCHEME;
+use super::model_events::Cursor;
 use super::search_editor_view::SEARCH_EDITOR_SCHEME;
 use super::text_input::SavePhase;
 use crate::commands::Outcome;
 use crate::editor::model_service::compute_edits;
 use crate::editor::view_state::{self, ViewStates};
-use crate::editor::{EditReason, OpenEditor, OpenError, TextDocument, on_disk, uri_string};
+use crate::editor::{EditReason, OpenEditor, OpenError, TextDocument, TextModel, on_disk, uri_string};
 use crate::host_sync::FileJob;
 use crate::languages::{BINARY_TEXT_FILE_MODE, PLAINTEXT};
 use crate::notifications::{Action, Notification, Run, Severity};
@@ -82,11 +83,16 @@ pub(super) enum SaveError {
 /// `IFileStat` of a model's file as last read or written: its modification time and size (the etag's parts).
 pub(super) type Stat = (SystemTime, u64);
 
+/// A missing Save As target. Any file present at write time is a conflict, even at the epoch.
+const MISSING_TARGET: Stat = (SystemTime::UNIX_EPOCH, u64::MAX);
+
 #[derive(Default)]
 pub(super) struct TextFiles {
     pub(super) stats: HashMap<(String, PathBuf), Stat>,
     pending_files: Vec<Weak<PathBuf>>,
     closing_drafts: Vec<Weak<CloseOrigin>>,
+    /// The untitled models that were reverted, once for each time.
+    reverted_drafts: Vec<Weak<RefCell<TextModel>>>,
     /// textFileEditorModel.ts `preferredLanguageId`: models whose language was picked, which `files.associations`
     /// leaves alone.
     pub preferred_languages: HashSet<(String, PathBuf)>,
@@ -108,6 +114,16 @@ pub(super) struct TextFiles {
     next_provider_reload: u64,
     /// The model the group's code editor showed at the last editors change (`onDidChangeModel`).
     shown_model: Option<u32>,
+}
+
+/// An untitled model, and how often it was reverted: upstream a revert disposes it, here another group can still show it.
+type Draft = (Weak<RefCell<TextModel>>, usize);
+
+fn same_draft(before: &Option<Draft>, now: &Option<Draft>) -> bool {
+    match (before, now) {
+        (Some((before, reverts)), Some((now, reverts_now))) => Weak::ptr_eq(before, now) && reverts == reverts_now,
+        (before, now) => before.is_none() && now.is_none(),
+    }
 }
 
 impl Workbench {
@@ -416,8 +432,7 @@ impl Workbench {
             stat(path)
         };
         if let (true, false, Some(&(mtime, size)), Some((disk_mtime, disk_size))) = (prevent_conflicts, options.ignore_modified_since, self.text_files.stats.get(&(scheme.to_string(), path.to_path_buf())), current)
-            && mtime < disk_mtime
-            && size != disk_size
+            && ((mtime, size) == MISSING_TARGET || (mtime < disk_mtime && size != disk_size))
         {
             return Err(SaveError::ModifiedSince);
         }
@@ -565,6 +580,7 @@ impl Workbench {
             return saved_already(false);
         }
         let (sender, receiver) = oneshot::channel();
+        let draft = self.draft(&scheme, &path);
         let suggested = self.suggest_save_path(&scheme, &path);
         let picked = self.pick_file_to_save(suggested, cx);
         cx.spawn(async move |workbench, cx| {
@@ -572,7 +588,10 @@ impl Workbench {
                 let _ = sender.send(false);
                 return;
             };
-            let saved = workbench.update(cx, |workbench, cx| workbench.save_as_to(scheme, path, target, options, cx));
+            let saved = workbench.update(cx, |workbench, cx| match same_draft(&draft, &workbench.draft(&scheme, &path)) {
+                true => workbench.save_as_to(scheme, path, target, options, cx),
+                false => saved_already(false),
+            });
             let saved = match saved {
                 Ok(saved) => saved.await.unwrap_or(false),
                 Err(_) => false,
@@ -581,6 +600,14 @@ impl Workbench {
         })
         .detach();
         receiver
+    }
+
+    /// The model of an untitled editor. Its name is free once it is saved, so a dialog that is still open for it could
+    /// find a new draft there, or the emptied one in another group.
+    fn draft(&self, scheme: &str, path: &Path) -> Option<Draft> {
+        let model = Rc::downgrade(&self.editors.model(scheme, path).filter(|_| scheme == "untitled")?.model);
+        let reverts = self.text_files.reverted_drafts.iter().filter(|reverted| Weak::ptr_eq(reverted, &model)).count();
+        Some((model, reverts))
     }
 
     /// `saveAs(source, target)`: a read-only target asks to save anyway, an untitled model's associated file that
@@ -598,6 +625,7 @@ impl Workbench {
         } else {
             None
         };
+        let draft = self.draft(&scheme, &path);
         let readonly = self.readonly("file", &target).is_some();
         let associated = scheme == "untitled" && self.editors.model(&scheme, &path).is_some_and(|model| model.text_model().associated_file);
         let replace = associated && target == path && close_to.as_ref().map_or_else(|| target.exists(), |destination| destination.stat.is_some());
@@ -633,7 +661,7 @@ impl Workbench {
                             workbench.close_destination_unavailable(&target);
                             return saved_already(false);
                         }
-                        if options.close_guard().is_some_and(|origin| !origin.is_current(workbench)) {
+                        if options.close_guard().is_some_and(|origin| !origin.is_current(workbench)) || !same_draft(&draft, &workbench.draft(&scheme, &path)) {
                             return saved_already(false);
                         }
                         if readonly {
@@ -771,7 +799,7 @@ impl Workbench {
                 let document = TextDocument::from_text("file", &target, "", encoding.clone(), None, &self.languages, &self.settings.lock().unwrap());
                 self.editors.resolve_placeholder(document);
                 // No file has this stat: one that is there by the write, or by a retry of it, is a conflict.
-                self.text_files.stats.insert(("file".into(), target.clone()), (std::time::SystemTime::UNIX_EPOCH, u64::MAX));
+                self.text_files.stats.insert(("file".into(), target.clone()), MISSING_TARGET);
             }
             self.editors_changed(cx);
         }
@@ -939,6 +967,8 @@ impl Workbench {
         let dirty = model.is_dirty();
         model.text_model_mut().associated_file = false;
         model.text_model_mut().host_reference = None;
+        self.text_files.reverted_drafts.retain(|reverted| reverted.strong_count() > 0);
+        self.text_files.reverted_drafts.push(Rc::downgrade(&model.model));
         if dirty {
             let model = self.editors.model("untitled", path).expect("found above");
             self.host.send_dirty_state(&self.editors, model, false);
@@ -950,7 +980,7 @@ impl Workbench {
     /// the host hears the change (textFileEditorModel.ts `ignoreDirtyOnModelContentChange`). Answers whether the
     /// host heard a change.
     pub(super) fn update_model(&mut self, scheme: &str, path: &Path, text: &str, clean: bool, cx: &mut Context<Self>) -> bool {
-        let model = self.editors.model_mut(scheme, path).expect("the caller found the model");
+        let mut model = self.editors.model_mut(scheme, path).expect("the caller found the model");
         let (lines, eol) = crate::editor::split_lines(text);
         let new_eol = eol.unwrap_or(model.document().eol);
         let edit = compute_edits(&model.document().lines, &lines, new_eol);
@@ -959,15 +989,27 @@ impl Workbench {
             model.push_undo_stop();
         }
         let eol_change = eol.and_then(|eol| model.push_eol(if eol == "\r\n" { 1 } else { 0 }));
-        let change = edit.and_then(|edit| model.execute_edits(vec![(edit.start, edit.end, edit.text, true)], None, EditReason::Unknown("updateModel")));
+        let change = if let Some(edit) = edit {
+            // `pushEOL` updates the decorations on the old lines before `pushEditOperations` moves them.
+            if let Some(change) = eol_change {
+                if clean {
+                    model.mark_saved();
+                }
+                self.model_content_changed(Some(change), Cursor::model_change(), cx);
+                model = self.editors.model_mut(scheme, path).expect("the updated model");
+            }
+            model.execute_edits(vec![(edit.start, edit.end, edit.text, true)], None, EditReason::Unknown("updateModel"))
+        } else {
+            eol_change
+        };
         if differs {
             model.push_undo_stop();
         }
         if clean {
             model.mark_saved();
         }
-        let Some(change) = change.or(eol_change) else { return false };
-        self.model_content_changed(Some(change), crate::workbench::model_events::Cursor::model_change(), cx);
+        let Some(change) = change else { return false };
+        self.model_content_changed(Some(change), Cursor::model_change(), cx);
         true
     }
 

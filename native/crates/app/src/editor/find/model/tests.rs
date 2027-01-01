@@ -946,6 +946,26 @@ fn issue_32522_replaceall_with_on_more_than_1000_matches() {
     t.dispose();
 }
 
+/// modelDecorations.test.ts `decorations are updated when changing EOL`, applied to the find scope.
+#[test]
+fn replace_all_stays_in_selection_after_changing_eol() {
+    let mut t = Test::new();
+    t.set_value("x\nxx");
+    t.change(NewFindState { search_string: Some("x".into()), replace_string: Some("y".into()), search_scope: Some(Some(vec![range(2, 1, 2, 3)])), ..Default::default() }, false);
+    t.bind();
+
+    for (sequence, offsets) in [(1, [3, 5]), (0, [2, 4]), (1, [3, 5])] {
+        let change = t.editor.push_eol(sequence).unwrap();
+        let model = t.model.as_mut().unwrap();
+        model.content_changed(&mut t.editor, &mut t.state, VIEWPORT, &change);
+        assert_eq!(model.scopes, [offsets]);
+        assert_eq!(model.find_scopes(&t.editor), Some(vec![range(2, 1, 2, 3)]));
+        assert_eq!(t.state.matches_count, 2);
+    }
+    t.replace_all();
+    assert_eq!((t.line(1), t.line(2)), ("x", "yy"));
+}
+
 /// `_largeReplaceAll`: past `MATCHES_LIMIT` matches without a find scope, one edit that keeps the primary selection.
 #[test]
 fn replace_all_past_the_matches_limit_is_one_edit_keeping_the_selection() {

@@ -473,7 +473,7 @@ impl Workbench {
     /// `configurationService.updateValue(key, value)`: written where the key is set, else in user settings.
     pub(super) fn update_setting(&mut self, key: &str, value: Value) {
         let mut settings = self.settings.lock().unwrap();
-        match settings.update_value_derived(key, Some(&value)) {
+        match settings.update_value_derived_reporting(key, Some(&value)) {
             Ok(change) if !change.is_empty() => {
                 self.host.send_configuration_change(&settings, &change);
                 if let Some(tree) = &self.folder {
@@ -484,10 +484,56 @@ impl Workbench {
             Err(error) if settings.is_active_layout_setting(key) => {
                 let id = settings.layout_settings().expect("active layout").id.clone();
                 drop(settings);
-                self.layout_write_error(&id, error);
+                self.layout_write_error(&id, error.message);
             }
-            Err(error) => eprintln!("writing {key}: {error}"),
+            Err(error) => {
+                drop(settings);
+                self.settings_write_error(key, error);
+            }
         }
+    }
+
+    /// configurationEditing.ts `onError`: a settings write the user asked for that fails is shown in the display
+    /// language. Only an invalid-configuration failure (`onInvalidConfigurationError`) carries a way to open the
+    /// file that rejected it (`openSettings` by target, a standalone file itself); the rest are plain errors.
+    pub(super) fn settings_write_error(&mut self, key: &str, error: config::service::WriteError) {
+        use crate::notifications::{Action, Notification, Run, Severity};
+        use config::service::Target;
+        let message = match &error.nls {
+            Some((nls_key, template, arguments)) => {
+                crate::nls::localize_args(nls_key, template, &arguments.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+            None => crate::nls::localize_key(None, &error.message).into_owned(),
+        };
+        let reveal = vec![json!({ "revealSetting": { "key": key } })];
+        let (id, label, run) = match (error.standalone, &error.resource) {
+            (Some(standalone), Some(resource)) => {
+                let (nls_key, english) = match standalone {
+                    "tasks" => ("vs/workbench/services/configuration/common/configurationEditing#openTasksConfiguration", "Open Tasks Configuration"),
+                    "launch" => ("vs/workbench/services/configuration/common/configurationEditing#openLaunchConfiguration", "Open Launch Configuration"),
+                    _ => ("vs/workbench/services/configuration/common/configurationEditing#openMcpConfiguration", "Open MCP Configuration"),
+                };
+                ("vscode.open", crate::nls::localize_key(Some(nls_key), english).into_owned(), Run::Command("vscode.open".into(), vec![crate::editor::uri_value("file", resource)]))
+            }
+            _ => {
+                let command = match error.target {
+                    Target::Workspace => "workbench.action.openWorkspaceSettingsFile",
+                    Target::Application => "workbench.action.openApplicationSettingsJson",
+                    Target::WorkspaceFolder => "vscode.open",
+                    _ => "workbench.action.openSettingsJson",
+                };
+                let args = match (error.target, &error.resource) {
+                    (Target::WorkspaceFolder, Some(resource)) => vec![crate::editor::uri_value("file", resource)],
+                    _ => reveal,
+                };
+                (command, crate::nls::localize_key(Some("vs/workbench/services/configuration/common/configurationEditing#open"), "Open Settings").into_owned(), Run::Command(command.into(), args))
+            }
+        };
+        let mut notification = Notification::new(Severity::Error, message);
+        if error.invalid_configuration {
+            notification.primary.push(Action { id: id.into(), label, run });
+        }
+        self.notify(notification);
     }
 
     pub(super) fn setting(&self, key: &str) -> Value {

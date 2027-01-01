@@ -59,6 +59,88 @@ enum Editable {
     WorkspaceFolder,
 }
 
+impl Editable {
+    fn target(self) -> Target {
+        match self {
+            Editable::UserLocal => Target::UserLocal,
+            Editable::Workspace => Target::Workspace,
+            Editable::WorkspaceFolder => Target::WorkspaceFolder,
+        }
+    }
+}
+
+/// `ConfigurationEditingError`: the English message, the target whose file rejected the write, that file, and the
+/// upstream NLS call (`module#key`, English template, arguments) the message came from, so the workbench can show
+/// it in the display language and open the file that failed. `standalone` names a tasks, launch or mcp file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WriteError {
+    pub message: String,
+    pub target: Target,
+    pub resource: Option<PathBuf>,
+    pub standalone: Option<&'static str>,
+    pub nls: Option<(&'static str, &'static str, Vec<String>)>,
+    /// `ERROR_INVALID_CONFIGURATION`: the file does not parse, the one category whose notification carries a
+    /// file-opening action (`onInvalidConfigurationError`); every other failure is a plain error (`onError`).
+    pub invalid_configuration: bool,
+}
+
+impl WriteError {
+    fn plain(message: String, target: Target) -> WriteError {
+        WriteError { message, target, resource: None, standalone: None, nls: None, invalid_configuration: false }
+    }
+
+    fn localized(editable: Editable, key: &'static str, template: &'static str, arguments: Vec<String>) -> WriteError {
+        WriteError {
+            message: format_nls(template, &arguments),
+            target: editable.target(),
+            resource: None,
+            standalone: None,
+            nls: Some((key, template, arguments)),
+            invalid_configuration: false,
+        }
+    }
+}
+
+/// nls.ts `_format`: each `{n}` replaced by argument n in one pass.
+fn format_nls(template: &str, arguments: &[String]) -> String {
+    let mut text = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}').map(|at| open + at) else { break };
+        let Ok(index) = rest[open + 1..close].parse::<usize>() else { break };
+        let Some(argument) = arguments.get(index) else { break };
+        text.push_str(&rest[..open]);
+        text.push_str(argument);
+        rest = &rest[close + 1..];
+    }
+    text + rest
+}
+
+/// The `module#key` of a configurationEditing `localize` call.
+fn configuration_editing_key(name: &str) -> &'static str {
+    match name {
+        "errorPolicyConfiguration" => "vs/workbench/services/configuration/common/configurationEditing#errorPolicyConfiguration",
+        "errorUnknownKey" => "vs/workbench/services/configuration/common/configurationEditing#errorUnknownKey",
+        "errorInvalidWorkspaceConfigurationApplication" => {
+            "vs/workbench/services/configuration/common/configurationEditing#errorInvalidWorkspaceConfigurationApplication"
+        }
+        "errorInvalidWorkspaceConfigurationMachine" => "vs/workbench/services/configuration/common/configurationEditing#errorInvalidWorkspaceConfigurationMachine",
+        "errorInvalidFolderConfiguration" => "vs/workbench/services/configuration/common/configurationEditing#errorInvalidFolderConfiguration",
+        "errorInvalidUserTarget" => "vs/workbench/services/configuration/common/configurationEditing#errorInvalidUserTarget",
+        "errorInvalidFolderTarget" => "vs/workbench/services/configuration/common/configurationEditing#errorInvalidFolderTarget",
+        "errorInvalidResourceLanguageConfiguration" => "vs/workbench/services/configuration/common/configurationEditing#errorInvalidResourceLanguageConfiguration",
+        "errorNoWorkspaceOpened" => "vs/workbench/services/configuration/common/configurationEditing#errorNoWorkspaceOpened",
+        "errorInvalidTaskConfiguration" => "vs/workbench/services/configuration/common/configurationEditing#errorInvalidTaskConfiguration",
+        "errorInvalidLaunchConfiguration" => "vs/workbench/services/configuration/common/configurationEditing#errorInvalidLaunchConfiguration",
+        "errorInvalidMCPConfiguration" => "vs/workbench/services/configuration/common/configurationEditing#errorInvalidMCPConfiguration",
+        "errorInvalidConfiguration" => "vs/workbench/services/configuration/common/configurationEditing#errorInvalidConfiguration",
+        "errorInvalidConfigurationWorkspace" => "vs/workbench/services/configuration/common/configurationEditing#errorInvalidConfigurationWorkspace",
+        "errorInvalidConfigurationFolder" => "vs/workbench/services/configuration/common/configurationEditing#errorInvalidConfigurationFolder",
+        "fsError" => "vs/workbench/services/configuration/common/configurationEditing#fsError",
+        _ => unreachable!("a configurationEditing key"),
+    }
+}
+
 /// Port decision, not upstream: a folder's configuration is read from each, the later winning per key. `.vsrustium`
 /// is the folder of the port's name before RSCode.
 pub const FOLDER_CONFIG_DIRS: [&str; 3] = [".vscode", ".vsrustium", ".rscode"];
@@ -330,17 +412,27 @@ impl Settings {
     /// `updateValue(key, value, overrides, target)` with a target, as MainThreadConfiguration calls it:
     /// writes the value (`None` removes it) into that target's file, reloads the file and returns what changed.
     pub fn update_value(&mut self, key: &str, value: Option<&Value>, target: Target, resource: Option<&Path>, override_identifiers: &[String]) -> Result<Change, String> {
+        self.update_value_reporting(key, value, target, resource, override_identifiers).map_err(|error| error.message)
+    }
+
+    fn update_value_reporting(&mut self, key: &str, value: Option<&Value>, target: Target, resource: Option<&Path>, override_identifiers: &[String]) -> Result<Change, WriteError> {
         let editable = match target {
             Target::Application | Target::User | Target::UserLocal => Editable::UserLocal,
             Target::Workspace => Editable::Workspace,
             Target::WorkspaceFolder => Editable::WorkspaceFolder,
-            Target::Layout => return self.update_layout_value(key, value, None, override_identifiers),
-            Target::UserRemote | Target::Default | Target::Memory => return Err("Invalid configuration target".into()),
+            Target::Layout => return self.update_layout_value(key, value, None, override_identifiers).map_err(|message| WriteError::plain(message, target)),
+            Target::UserRemote | Target::Default | Target::Memory => return Err(WriteError::plain("Invalid configuration target".into(), target)),
         };
         let operation = self.edit_operation(editable, key, resource, override_identifiers);
-        self.validate(editable, &operation, value, override_identifiers)?;
-        let path = operation.path.as_ref().ok_or_else(|| self.error(Error::InvalidFolderTarget, editable, key))?;
-        self.write(path, &operation, value, editable)?;
+        let report = |mut error: WriteError| {
+            error.target = target;
+            error.resource = operation.path.clone();
+            error.standalone = operation.standalone;
+            error
+        };
+        self.validate(editable, &operation, value, override_identifiers).map_err(&report)?;
+        let path = operation.path.as_ref().ok_or_else(|| report(self.error(Error::InvalidFolderTarget, editable, key)))?;
+        self.write(path, &operation, value, editable).map_err(&report)?;
         Ok(self.reload_after_write(editable))
     }
 
@@ -348,13 +440,18 @@ impl Settings {
     /// define the key, else where the key is already set (`deriveConfigurationTargets`), else into user settings,
     /// where the default value removes the key.
     pub fn update_value_derived(&mut self, key: &str, value: Option<&Value>) -> Result<Change, String> {
+        self.update_value_derived_reporting(key, value).map_err(|error| error.message)
+    }
+
+    /// `update_value_derived` keeping the `ConfigurationEditingError`, for a caller that shows the failure.
+    pub fn update_value_derived_reporting(&mut self, key: &str, value: Option<&Value>) -> Result<Change, WriteError> {
         let inspected = self.configuration.inspect(key, &Overrides::default());
         if value.cloned() == inspected.value {
             return Ok(Change::default());
         }
         // Changes of a setting the active named layout can define belong to that layout.
         if let Some(result) = self.update_layout_value_derived(key, value, &inspected) {
-            return result;
+            return result.map_err(|message| WriteError::plain(message, Target::Layout));
         }
         let mut targets = Vec::new();
         if inspected.workspace_folder.value.is_some() {
@@ -378,7 +475,7 @@ impl Settings {
         };
         let mut changes = Vec::new();
         for target in targets {
-            changes.push(self.update_value(key, value, target, None, &[])?);
+            changes.push(self.update_value_reporting(key, value, target, None, &[])?);
         }
         Ok(merge_changes(&changes))
     }
@@ -653,7 +750,7 @@ impl Settings {
     }
 
     /// `ConfigurationEditing.validate`.
-    fn validate(&self, editable: Editable, operation: &Operation, value: Option<&Value>, override_identifiers: &[String]) -> Result<(), String> {
+    fn validate(&self, editable: Editable, operation: &Operation, value: Option<&Value>, override_identifiers: &[String]) -> Result<(), WriteError> {
         let key = &operation.key;
         if self.configuration.inspect(key, &Overrides::default()).policy_value.is_some() {
             return Err(self.error(Error::PolicyConfiguration, editable, key));
@@ -693,7 +790,7 @@ impl Settings {
 
     /// `resolveModelReference`, `updateConfiguration` and `save`: creates the file if missing, edits it in place
     /// with the file's own indentation and line breaks, and saves only when the text changed.
-    fn write(&self, path: &Path, operation: &Operation, value: Option<&Value>, editable: Editable) -> Result<(), String> {
+    fn write(&self, path: &Path, operation: &Operation, value: Option<&Value>, editable: Editable) -> Result<(), WriteError> {
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
             // A file that exists but cannot be read (not UTF-8, no permission) is an error, never replaced by `{}`.
@@ -713,7 +810,7 @@ impl Settings {
         let options = formatting_options(&content, &self.configuration, path);
         let new_content = match whole_file {
             true => stringify(value.unwrap_or(&Value::Null), &options),
-            false => match try_set_property(&content, &operation.json_path, value, &options)?.first() {
+            false => match try_set_property(&content, &operation.json_path, value, &options).map_err(|message| WriteError::plain(message, editable.target()))?.first() {
                 Some(edit) => format!("{}{}{}", &content[..edit.offset], edit.content, &content[edit.offset + edit.length..]),
                 None => return Ok(()),
             },
@@ -734,41 +831,50 @@ impl Settings {
     }
 
     /// `toErrorMessage` for the API constraint errors `validate` raises.
-    fn error(&self, error: Error, editable: Editable, key: &str) -> String {
-        match error {
-            Error::PolicyConfiguration => format!("Unable to write {key} because it is configured in system policy."),
-            Error::UnknownKey => format!("Unable to write to {} because {key} is not a registered configuration.", target_name(editable)),
-            Error::InvalidWorkspaceConfigurationApplication | Error::InvalidWorkspaceConfigurationMachine => {
-                format!("Unable to write {key} to Workspace Settings. This setting can be written only into User settings.")
+    fn error(&self, error: Error, editable: Editable, key: &str) -> WriteError {
+        let (name, template, arguments): (&str, &str, Vec<String>) = match error {
+            Error::PolicyConfiguration => ("errorPolicyConfiguration", "Unable to write {0} because it is configured in system policy.", vec![key.into()]),
+            Error::UnknownKey => ("errorUnknownKey", "Unable to write to {0} because {1} is not a registered configuration.", vec![target_name(editable).into(), key.into()]),
+            Error::InvalidWorkspaceConfigurationApplication => {
+                ("errorInvalidWorkspaceConfigurationApplication", "Unable to write {0} to Workspace Settings. This setting can be written only into User settings.", vec![key.into()])
             }
-            Error::InvalidFolderConfiguration => format!("Unable to write to Folder Settings because {key} does not support the folder resource scope."),
-            Error::InvalidUserTarget => format!("Unable to write to User Settings because {key} does not support for global scope."),
-            Error::InvalidFolderTarget => "Unable to write to Folder Settings because no resource is provided.".into(),
-            Error::InvalidResourceLanguageConfiguration => format!("Unable to write to Language Settings because {key} is not a resource language setting."),
-            Error::NoWorkspaceOpened => {
-                format!("Unable to write to {} because no workspace is opened. Please open a workspace first and try again.", target_name(editable))
+            Error::InvalidWorkspaceConfigurationMachine => {
+                ("errorInvalidWorkspaceConfigurationMachine", "Unable to write {0} to Workspace Settings. This setting can be written only into User settings.", vec![key.into()])
             }
-        }
+            Error::InvalidFolderConfiguration => ("errorInvalidFolderConfiguration", "Unable to write to Folder Settings because {0} does not support the folder resource scope.", vec![key.into()]),
+            Error::InvalidUserTarget => ("errorInvalidUserTarget", "Unable to write to User Settings because {0} does not support for global scope.", vec![key.into()]),
+            Error::InvalidFolderTarget => ("errorInvalidFolderTarget", "Unable to write to Folder Settings because no resource is provided.", Vec::new()),
+            Error::InvalidResourceLanguageConfiguration => {
+                ("errorInvalidResourceLanguageConfiguration", "Unable to write to Language Settings because {0} is not a resource language setting.", vec![key.into()])
+            }
+            Error::NoWorkspaceOpened => ("errorNoWorkspaceOpened", "Unable to write to {0} because no workspace is opened. Please open a workspace first and try again.", vec![target_name(editable).into()]),
+        };
+        WriteError::localized(editable, configuration_editing_key(name), template, arguments)
     }
 
     /// `ERROR_INVALID_CONFIGURATION`: the file does not parse, so an edit could corrupt it.
-    fn invalid_configuration_error(&self, editable: Editable, operation: &Operation) -> String {
-        match (operation.standalone, editable) {
-            (Some("tasks"), _) => "Unable to write into the tasks configuration file. Please open it to correct errors/warnings in it and try again.".into(),
-            (Some("launch"), _) => "Unable to write into the launch configuration file. Please open it to correct errors/warnings in it and try again.".into(),
-            (Some("mcp"), _) => "Unable to write into the MCP configuration file. Please open it to correct errors/warnings in it and try again.".into(),
-            (_, Editable::UserLocal) => "Unable to write into user settings. Please open the user settings to correct errors/warnings in it and try again.".into(),
-            (_, Editable::Workspace) => "Unable to write into workspace settings. Please open the workspace settings to correct errors/warnings in the file and try again.".into(),
+    fn invalid_configuration_error(&self, editable: Editable, operation: &Operation) -> WriteError {
+        let (name, template, arguments): (&str, &str, Vec<String>) = match (operation.standalone, editable) {
+            (Some("tasks"), _) => ("errorInvalidTaskConfiguration", "Unable to write into the tasks configuration file. Please open it to correct errors/warnings in it and try again.", Vec::new()),
+            (Some("launch"), _) => ("errorInvalidLaunchConfiguration", "Unable to write into the launch configuration file. Please open it to correct errors/warnings in it and try again.", Vec::new()),
+            (Some("mcp"), _) => ("errorInvalidMCPConfiguration", "Unable to write into the MCP configuration file. Please open it to correct errors/warnings in it and try again.", Vec::new()),
+            (_, Editable::UserLocal) => ("errorInvalidConfiguration", "Unable to write into user settings. Please open the user settings to correct errors/warnings in it and try again.", Vec::new()),
+            (_, Editable::Workspace) => {
+                ("errorInvalidConfigurationWorkspace", "Unable to write into workspace settings. Please open the workspace settings to correct errors/warnings in the file and try again.", Vec::new())
+            }
             (_, Editable::WorkspaceFolder) => {
                 let folder = operation.path.as_deref().and_then(|path| self.folder_of(Some(path)));
-                let name = folder.and_then(|folder| folder.file_name()).map_or("<<unknown>>".into(), |name| name.to_string_lossy());
-                format!("Unable to write into folder settings. Please open the '{name}' folder settings to correct errors/warnings in it and try again.")
+                let name = folder.and_then(|folder| folder.file_name()).map_or("<<unknown>>".into(), |name| name.to_string_lossy().into_owned());
+                ("errorInvalidConfigurationFolder", "Unable to write into folder settings. Please open the '{0}' folder settings to correct errors/warnings in it and try again.", vec![name])
             }
-        }
+        };
+        let mut error = WriteError::localized(editable, configuration_editing_key(name), template, arguments);
+        error.invalid_configuration = true;
+        error
     }
 
-    fn fs_error(&self, editable: Editable, error: &std::io::Error) -> String {
-        format!("Error while writing to {}. {error}", target_name(editable))
+    fn fs_error(&self, editable: Editable, error: &std::io::Error) -> WriteError {
+        WriteError::localized(editable, configuration_editing_key("fsError"), "Error while writing to {0}. {1}", vec![target_name(editable).into(), error.to_string()])
     }
 }
 
@@ -1087,6 +1193,19 @@ mod tests {
         write_file(&fixture.user("tasks.json"), ",,,,,,,,,,,,,,");
         let error = fixture.write("tasks.version", Some(json!("1.0.0")), Target::User).unwrap_err();
         assert_eq!(error, "Unable to write into the tasks configuration file. Please open it to correct errors/warnings in it and try again.");
+
+        // A derived write reports the target and file that rejected it, with the upstream NLS call.
+        write_file(&fixture.folder("settings.json"), "{ \"configurationEditing.service.testSetting\": \"workspace\" }");
+        fixture.settings.reload_changed_files();
+        write_file(&fixture.folder("settings.json"), ",,,,,,,,,,,,,,");
+        let error = fixture.settings.update_value_derived_reporting("configurationEditing.service.testSetting", Some(&json!("written"))).unwrap_err();
+        assert_eq!(error.target, Target::Workspace);
+        assert_eq!(error.resource, Some(fixture.folder("settings.json")));
+        assert_eq!(error.nls.as_ref().map(|(key, _, _)| *key), Some("vs/workbench/services/configuration/common/configurationEditing#errorInvalidConfigurationWorkspace"));
+        assert_eq!(error.message, "Unable to write into workspace settings. Please open the workspace settings to correct errors/warnings in the file and try again.");
+        assert!(error.invalid_configuration, "an unparsable file is the invalid-configuration category");
+        let error = fixture.settings.fs_error(Editable::UserLocal, &std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(!error.invalid_configuration, "a filesystem failure is a plain error, not invalid configuration");
 
         let mut empty_window = Fixture::new("no-workspace", false);
         let error = empty_window.write("configurationEditing.service.testSetting", Some(json!("value")), Target::Workspace).unwrap_err();

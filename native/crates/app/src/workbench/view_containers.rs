@@ -233,7 +233,8 @@ impl Workbench {
             let (key, verb) = if container.location == Part::SideBar { ("vs/workbench/services/views/browser/viewsService#show view", "Show {0}") } else { ("vs/workbench/services/views/browser/viewsService#toggle view", "Toggle {0}") };
             let title = crate::nls::localize_key(Some(key), verb).replace("{0}", &container.title);
             let category = crate::nls::localize_key(Some("vs/platform/action/common/actionCommonCategories#view"), "View").into_owned();
-            self.quick_access.menu.push(MenuItem { id: id.into(), title, category: Some(category), description: None, when: enabled.clone(), precondition: enabled, source: None });
+            let original = verb.replace("{0}", &container.title);
+            self.quick_access.menu.push(MenuItem { id: id.into(), title, category: Some(category), alias: None, description: None, when: enabled.clone(), precondition: enabled, source: None }.with_original(&original, Some("View")));
         }
         for view in &self.tree_views.views {
             let id = view.id;
@@ -246,9 +247,12 @@ impl Workbench {
                 self.tree_views.command_registrations.insert(command.clone(), registration);
             }
             // viewsService.ts `registerFocusViewAction`: "Focus on {0} View", its default container's title as category.
-            let category = self.tree_view_default_container(&view.container).map(|(container, _)| crate::nls::localize_in(container, &self.container_title(container)).into_owned());
+            let original_category = self.tree_view_default_container(&view.container).map(|(container, _)| (container, self.container_title(container)));
+            let category = original_category.as_ref().map(|(container, title)| crate::nls::localize_in(container, title).into_owned());
             let title = crate::nls::localize_key(Some("vs/workbench/services/views/browser/viewsService#focus view"), "Focus on {0} View").replace("{0}", &view.name);
-            self.quick_access.menu.push(MenuItem { id: command, title, category, description: None, when: view.when.clone(), precondition: None, source: None });
+            let original = "Focus on {0} View".replace("{0}", &view.name);
+            let item = MenuItem { id: command, title, category, alias: None, description: None, when: view.when.clone(), precondition: None, source: None };
+            self.quick_access.menu.push(item.with_original(&original, original_category.as_ref().map(|(_, title)| &**title)));
         }
     }
 

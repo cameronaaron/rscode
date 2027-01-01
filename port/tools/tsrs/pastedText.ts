@@ -3,10 +3,18 @@ import type { Position, TextEdit } from 'vscode-languageclient/node';
 /** A document's text with the paste applied; the pasted part runs from `start` to `end`. */
 export interface Pasted { text: string; start: number; end: number }
 
+// Match extHostDocumentData.ts _validatePosition before applying a language server edit.
 export function offsetAt(text: string, { line, character }: Position) {
+	if (line < 0) return 0;
 	let lineStart = 0;
-	for (; line > 0; line--) lineStart = text.indexOf('\n', lineStart) + 1;
-	return lineStart + character;
+	for (; line > 0; line--) {
+		const newline = text.indexOf('\n', lineStart);
+		if (newline === -1) return text.length;
+		lineStart = newline + 1;
+	}
+	const newline = text.indexOf('\n', lineStart);
+	const lineEnd = newline === -1 ? text.length : text[newline - 1] === '\r' ? newline - 1 : newline;
+	return Math.min(lineStart + Math.max(0, character), lineEnd);
 }
 
 export function positionAt(text: string, offset: number): Position {

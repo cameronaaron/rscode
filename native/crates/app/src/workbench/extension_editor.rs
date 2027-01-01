@@ -240,15 +240,6 @@ impl Workbench {
                 editor.webview = None;
                 continue;
             }
-            let markdown = match editor.tab {
-                Tab::Details => &editor.readme,
-                Tab::Changelog => &editor.changelog,
-                Tab::Features => {
-                    editor.webview = None;
-                    continue;
-                }
-            };
-            let Some(Ok(text)) = markdown else { continue };
             let focus_moved = editor.gpui_focus.moved(&focused);
             if let Some((_, webview)) = &editor.webview {
                 if covered {
@@ -258,15 +249,30 @@ impl Workbench {
                 }
                 continue;
             }
+            let Some(content) = editor.markdown_content(&self.extensions_viewlet.installed, &self.languages, &self.theme, &styles, &tokens_css) else { continue };
             let id = format!("extension-editor-{}", editor.id.to_lowercase());
-            let sanitizer = if is_builtin(&self.extensions_viewlet.installed, &editor.id) { &BUILTIN_README_SANITIZER } else { &README_SANITIZER };
             let mut webview = Webview::new(window, &id, &webview_origin(&editor.id), "", pre.clone(), Vec::new(), events.clone());
             webview.send("styles", theme_styles.clone());
-            // allowScripts: WebKit runs no listener in a frame sandboxed without scripts, so the host page's link clicks
-            // (pre/index.html `handleInnerClick`) never fire; the CSP's `script-src 'none'` still blocks the readme's own.
-            webview.send("content", json!({ "contents": render_body(&styles, &tokens_css, &render_markdown_document(text, sanitizer, |code, lang| highlight_markdown_code(&self.languages, &self.theme, code, lang))), "title": if editor.tab == Tab::Details { localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#Readme title"), "Readme") } else { localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#Changelog title"), "Changelog") }, "options": { "allowMultipleAPIAcquire": false, "allowScripts": true, "allowForms": false }, "state": Value::Null, "cspSource": "'self' https://*.vscode-cdn.net", "confirmBeforeClose": "keyboardOnly" }));
+            webview.send("content", content);
             editor.webview = Some((editor.tab, webview));
             editor.webview_at_start = true;
+        }
+    }
+
+    /// extensionEditor.ts `onDidColorThemeChange`: the document embeds the theme's token colors.
+    pub(super) fn refresh_extension_markdown(&mut self) {
+        if !self.extension_editors.iter().any(|editor| editor.webview.is_some()) {
+            return;
+        }
+        let styles = self.extension_markdown_styles();
+        let tokens_css = self.tokens_css();
+        let theme_styles = self.webview_theme_styles();
+        for editor in self.extension_editors.iter_mut().filter(|editor| editor.webview.is_some()) {
+            let Some(content) = editor.markdown_content(&self.extensions_viewlet.installed, &self.languages, &self.theme, &styles, &tokens_css) else { continue };
+            if let Some((_, webview)) = &mut editor.webview {
+                webview.send("styles", theme_styles.clone());
+                webview.send("content", content);
+            }
         }
     }
 
@@ -741,6 +747,21 @@ impl Workbench {
                 start.and_then(|start| source[start..].find('`').map(|end| source[start..start + end].to_owned())).unwrap_or_default()
             })
             .clone()
+    }
+}
+
+impl ExtensionEditor {
+    fn markdown_content(&self, installed: &[exthost::scan::ScannedExtension], languages: &crate::languages::Languages, theme: &crate::theme::Theme, styles: &str, tokens_css: &str) -> Option<Value> {
+        let text = match self.tab {
+            Tab::Details => &self.readme,
+            Tab::Changelog => &self.changelog,
+            Tab::Features => return None,
+        }.as_ref()?.as_ref().ok()?;
+        let sanitizer = if is_builtin(installed, &self.id) { &BUILTIN_README_SANITIZER } else { &README_SANITIZER };
+        let body = render_markdown_document(text, sanitizer, |code, lang| highlight_markdown_code(languages, theme, code, lang));
+        // allowScripts: WebKit runs no listener in a frame sandboxed without scripts, so the host page's link clicks
+        // (pre/index.html `handleInnerClick`) never fire; the CSP's `script-src 'none'` still blocks the readme's own.
+        Some(json!({ "contents": render_body(styles, tokens_css, &body), "title": if self.tab == Tab::Details { localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#Readme title"), "Readme") } else { localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#Changelog title"), "Changelog") }, "options": { "allowMultipleAPIAcquire": false, "allowScripts": true, "allowForms": false }, "state": Value::Null, "cspSource": "'self' https://*.vscode-cdn.net", "confirmBeforeClose": "keyboardOnly" }))
     }
 }
 

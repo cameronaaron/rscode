@@ -438,12 +438,12 @@ class Adapters {
 	async resolve(folder, configuration) {
 		const binary = await this.binary(folder, configuration);
 		const resolved = resolvedDebugConfiguration(configuration, binary);
-		this.resolved.set(sessionKey(resolved), binary);
+		this.resolved.set(sessionKey(resolved, folder?.uri.fsPath), binary);
 		return resolved;
 	}
 
 	async descriptor(session) {
-		const key = sessionKey(session.configuration);
+		const key = sessionKey(session.configuration, session.workspaceFolder?.uri.fsPath);
 		const resolved = this.resolved.get(key);
 		this.resolved.delete(key);
 		const binary = resolved ?? await this.binary(session.workspaceFolder, session.configuration);

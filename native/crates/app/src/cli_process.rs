@@ -39,6 +39,7 @@ pub fn run(args: &ParsedArgs, user_data: &Path, working_dir: &Path, system: &[Sc
     };
     // cliProcessMain.ts reads the default profile's settings whatever `--profile` is.
     let default_settings = default_profile_settings(&profiles.default_profile().settings_resource);
+    exthost::stores::set_request_timeout(default_settings.get(exthost::stores::REQUEST_TIMEOUT_SETTING));
     let installer = Installer {
         user: &user,
         system,
@@ -217,13 +218,10 @@ impl Installer<'_> {
     /// `installExtensions` with `getAllDepsAndPackExtensions`: what `id` brings along installs before it.
     fn install_dependencies_and_packs(&self, store: Option<&str>, id: &str, dependencies: &[String], pack: &[String], pre_release: bool) -> anyhow::Result<()> {
         let installed: Vec<ScannedExtension> = self.system.iter().cloned().chain(self.user.scan()?).collect();
-        let mut verified = Vec::new();
-        for extension in self.stores.dependencies_and_packs(store, id, dependencies, pack, &installed, pre_release)? {
-            let vsix = self.stores.download(&extension, Operation::Install, &self.downloads, self.verify_signature)?;
-            verified.push((extension, vsix));
-        }
-        for (extension, vsix) in verified {
-            self.user.install_gallery(&vsix, &extension).map_err(|error| anyhow::anyhow!("Error while installing extension {}: {error:#}", extension.id))?;
+        let extensions = self.stores.dependencies_and_packs(store, id, dependencies, pack, &installed, pre_release)?;
+        let vsixs = self.stores.download_all(&extensions, Operation::Install, &self.downloads, self.verify_signature)?;
+        for (extension, vsix) in extensions.iter().zip(vsixs) {
+            self.user.install_gallery(&vsix, extension).map_err(|error| anyhow::anyhow!("Error while installing extension {}: {error:#}", extension.id))?;
         }
         Ok(())
     }
@@ -233,14 +231,22 @@ impl Installer<'_> {
     fn update_extensions(&self, out: &mut dyn Write) -> anyhow::Result<()> {
         let installed: Vec<ScannedExtension> = self.user.scan()?.into_iter().filter(|extension| extension.description["uuid"].is_string() || extension.description[exthost::stores::STORE_KEY].is_string()).collect();
         let queries: Vec<_> = installed.iter().map(exthost::stores::update_query).collect();
+        let check = self.stores.updates(&queries);
+        let mut errors = check.errors.into_iter();
         let mut updates = Vec::new();
-        for latest in self.stores.updates(&queries)? {
+        for latest in check.extensions {
             let old = installed.iter().find(|extension| extension.id.eq_ignore_ascii_case(&latest.id));
             if old.is_some_and(|old| semver_version(&latest.version) > semver_version(version(old))) {
                 updates.push(latest);
             }
         }
         if updates.is_empty() {
+            if let Some(error) = errors.next() {
+                for error in errors {
+                    eprintln!("{error:#}");
+                }
+                return Err(error);
+            }
             writeln!(out, "No extension to update")?;
             return Ok(());
         }
@@ -254,6 +260,12 @@ impl Installer<'_> {
                 Ok(local) => writeln!(out, "Extension '{}' v{} was successfully updated.", update.id, version(&local))?,
                 Err(error) => eprintln!("Error while updating extension {}: {error:#}", update.id),
             }
+        }
+        if let Some(error) = errors.next() {
+            for error in errors {
+                eprintln!("{error:#}");
+            }
+            return Err(error);
         }
         Ok(())
     }

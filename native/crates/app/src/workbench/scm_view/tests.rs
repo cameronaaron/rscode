@@ -1209,12 +1209,12 @@ fn the_horizontal_activity_bar_shows_scm_count_and_progress(cx: &mut TestAppCont
     assert!(count.size.width > px(13.), "two digits");
     workbench.update_in(cx, |workbench, window, cx| {
         drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx));
-        workbench.start_activity_progress(1, &json!(3), None, None, window, cx);
+        workbench.start_activity_progress(1, &json!(3), None, None, cx);
     });
     assert_eq!(badge(cx).unwrap().size, count.size);
     cx.executor().advance_clock(Duration::from_millis(300));
     assert_eq!(badge(cx).unwrap().size, gpui::size(px(13.), px(13.)));
-    workbench.update_in(cx, |workbench, window, cx| workbench.end_activity_progress(1, window, cx));
+    workbench.update(cx, |workbench, cx| workbench.end_activity_progress(1, cx));
     cx.executor().advance_clock(Duration::from_millis(300));
     assert_eq!(badge(cx).unwrap().size, count.size);
     workbench.update(cx, |workbench, cx| {

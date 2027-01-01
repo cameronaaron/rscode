@@ -203,6 +203,8 @@ impl Webview {
     }
 
     pub fn set_local_resource_roots(&self, roots: Vec<files::Resource>) {
+        #[cfg(target_os = "linux")]
+        self.native.trust_resource_roots(&roots);
         *self.resources.roots.borrow_mut() = roots;
     }
 
@@ -431,6 +433,26 @@ pub fn resource_uri(host: &str, decoded_path: &str, decoded_query: &str) -> Opti
     let authority = host.strip_suffix(RESOURCE_AUTHORITY)?.strip_suffix('.')?;
     let (scheme, encoded_authority) = authority.split_once('+')?;
     Some(files::Resource { scheme: scheme.to_owned(), authority: decode_authority(encoded_authority), path: decoded_path.to_owned(), query: decoded_query.to_owned() })
+}
+
+/// The host `asWebviewUri` gives a resource of `root`, lowercase as WebKit sends it: `{scheme}+{authority}` with the
+/// authority as webview.ts `encodeAuthority` writes it, under RESOURCE_AUTHORITY.
+#[cfg(any(target_os = "linux", test))]
+pub fn resource_host(root: &files::Resource) -> String {
+    format!("{}+{}.{RESOURCE_AUTHORITY}", root.scheme, encode_authority(&root.authority)).to_ascii_lowercase()
+}
+
+/// webview.ts `encodeAuthority`: an ASCII letter or digit stays, any other UTF-16 code unit is `-` and four hex digits.
+#[cfg(any(target_os = "linux", test))]
+fn encode_authority(authority: &str) -> String {
+    let mut encoded = String::with_capacity(authority.len());
+    for unit in authority.encode_utf16() {
+        match char::from_u32(unit.into()).filter(char::is_ascii_alphanumeric) {
+            Some(character) => encoded.push(character),
+            None => encoded.push_str(&format!("-{unit:04x}")),
+        }
+    }
+    encoded
 }
 
 /// webview.ts `decodeAuthority`: each `-` and four hex digits is the character of that code.
@@ -768,7 +790,15 @@ const BRIDGE_SCRIPT: &str = concat!(
     }
     port = transfer[0];
     port.onmessage = e => {
+      // The page already received keyup. Only did-keydown feeds the workbench's keybindings.
+      if (e.data.channel === 'did-keyup') {
+        return;
+      }
       const { channel, data } = e.data;
+      // webviewElement.ts relays mouse activity to the outer DOM window. GPUI has no listener for it.
+      if (channel === 'did-mouse-move') {
+        return;
+      }
       native.postMessage(JSON.stringify({ channel, data: channel === 'onmessage' ? serialize(data.message) : data }));
     };
     native.postMessage(JSON.stringify({ channel: 'webview-ready', data: message.data }));
@@ -989,6 +1019,21 @@ mod tests {
         assert_eq!(pre_dir_on(package, Os::Windows), package.join(pre));
         for os in [Os::Macintosh, Os::Linux] {
             assert_eq!(pre_dir_on(checkout, os), checkout.join(pre));
+        }
+    }
+
+    #[test]
+    fn a_root_s_resource_host_is_the_one_as_webview_uri_gives_its_resources() {
+        let resource = |scheme: &str, authority: &str, path: &str| files::Resource { scheme: scheme.into(), authority: authority.into(), path: path.into(), query: String::new() };
+        assert_eq!(resource_host(&resource("file", "", "/w")), "file+.vscode-resource.vscode-cdn.net");
+        assert_eq!(resource_host(&resource("memfs", "my-host", "/")), "memfs+my-002dhost.vscode-resource.vscode-cdn.net");
+        assert_eq!(resource_host(&resource("vscode-remote", "wsl+x", "/")), "vscode-remote+wsl-002bx.vscode-resource.vscode-cdn.net");
+        // A code unit past ASCII, and each half of a surrogate pair, as `charCodeAt` gives them.
+        assert_eq!(resource_host(&resource("memfs", "é😀", "/")), "memfs+-00e9-d83d-de00.vscode-resource.vscode-cdn.net");
+        // resource_uri reads the root back from its host.
+        for root in [resource("file", "", "/w"), resource("memfs", "my-host", "/a"), resource("vscode-remote", "wsl+x", "/a")] {
+            let back = resource_uri(&resource_host(&root), &root.path, "").expect("a resource host");
+            assert_eq!((back.scheme, back.authority), (root.scheme, root.authority));
         }
     }
 

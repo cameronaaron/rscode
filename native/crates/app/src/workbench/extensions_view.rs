@@ -228,6 +228,9 @@ pub struct Pane {
     /// The gallery's total for a gallery query, the pages after the first load on scroll.
     pub total: usize,
     pub loading: bool,
+    /// The query being loaded is the view's `show` or a store's Retry, not the pager's next page: the container shows
+    /// its progress bar.
+    showing: bool,
     /// The message of an empty or failed result (`IMessage`).
     pub message: Option<(Severity, String)>,
     /// A `setExpanded` waiting for the view's pane to be laid out.
@@ -325,6 +328,8 @@ pub struct ExtensionsViewlet {
     pub(super) profile_change: Option<Task<()>>,
     /// The gallery queries sent for any view, counted across rebuilds of the views.
     pub(super) requests: usize,
+    /// The handle of the container's progress while a view's `show` is out.
+    progress: Option<u64>,
     /// The extension a manage menu was opened on, whose Install asks the store of that row: id and store.
     pub(super) menu_store: Option<(String, String)>,
 }
@@ -356,6 +361,7 @@ impl ExtensionsViewlet {
             profile_watcher: None,
             profile_change: None,
             requests: 0,
+            progress: None,
             menu_store: None,
         }
     }
@@ -957,6 +963,7 @@ impl Workbench {
                 extensions: Vec::new(),
                 total: 0,
                 loading: false,
+                showing: false,
                 message: None,
                 expand: None,
                 scroll: UniformListScrollHandle::new(),
@@ -969,7 +976,22 @@ impl Workbench {
         for index in 0..self.extensions_viewlet.panes.len() {
             self.load_pane(index, cx);
         }
+        self.update_extensions_progress(cx);
         cx.notify();
+    }
+
+    /// extensionsViewlet.ts `progress`: `withProgress` at `ProgressLocation.Extensions` until every view's `show`
+    /// settles; a failed one and one a newer query replaced settle too.
+    fn update_extensions_progress(&mut self, cx: &mut Context<Self>) {
+        let showing = self.extensions_viewlet.panes.iter().any(|pane| pane.loading && pane.showing);
+        match self.extensions_viewlet.progress {
+            None if showing => self.extensions_viewlet.progress = Some(self.start_own_progress(&Value::from(5), cx)),
+            Some(handle) if !showing => {
+                self.extensions_viewlet.progress = None;
+                self.end_activity_progress(handle, cx);
+            }
+            _ => {}
+        }
     }
 
     /// `extensions.stores` changed: every view loads again from the stores now enabled.
@@ -980,10 +1002,15 @@ impl Workbench {
             pane.gallery = None;
             pane.stores.clear();
             pane.no_stores = false;
+            // A reload can finish synchronously, including when the last store was disabled.
+            // Retire the previous request even if load_pane does not send another one.
+            pane.request = 0;
+            pane.loading = false;
             pane.message = None;
             pane.total = 0;
             self.load_pane(index, cx);
         }
+        self.update_extensions_progress(cx);
         cx.notify();
     }
 
@@ -998,6 +1025,7 @@ impl Workbench {
 
     /// `ExtensionsListView.show(query)`: local queries filter the installed extensions, the others ask the gallery.
     fn load_pane(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.extensions_viewlet.panes[index].showing = true;
         let pane = &self.extensions_viewlet.panes[index];
         let query = self.parse_query(&pane.query);
         let descriptor = &pane.descriptor;
@@ -1041,6 +1069,7 @@ impl Workbench {
         if expands {
             pane.expand = Some(count > 0);
         }
+        self.update_extensions_progress(cx);
         self.update_extensions_panes(cx);
     }
 
@@ -1189,6 +1218,7 @@ impl Workbench {
             return;
         }
         let pages = pane.stores.iter().filter(|paging| paging.has_more()).map(|paging| (paging.store.clone(), paging.pages_loaded + 1)).collect();
+        self.extensions_viewlet.panes[index].showing = false;
         self.query_stores(index, pages, cx);
     }
 
@@ -1201,7 +1231,9 @@ impl Workbench {
         }
         paging.error = None;
         let page = paging.pages_loaded + 1;
+        pane.showing = true;
         self.query_stores(index, vec![(store.to_owned(), page)], cx);
+        self.update_extensions_progress(cx);
         cx.notify();
     }
 
@@ -1409,11 +1441,13 @@ impl Workbench {
         self.local_extensions().into_iter().filter(|extension| extension.outdated()).collect()
     }
 
-    /// `install(extension)` of the gallery's latest version over the installed one.
+    /// `install(extension)` of the gallery's latest version over the installed one, from the store the update
+    /// check found it in: a storeless install must not move to an earlier store that also carries the id.
     pub(super) fn update_extension(&mut self, extension: &Extension, cx: &mut Context<Self>) -> Outcome {
         let pre_release = extension.pre_release();
         let id = extension.identifier().id;
-        self.install_from_gallery(id, None, pre_release, None, cx)
+        let store = extension.store().filter(|store| !store.is_empty()).map(str::to_owned);
+        self.install_from_gallery(id, None, pre_release, store, cx)
     }
 
     pub(crate) fn registry_startup_delay(&self, cx: &App) -> Duration {
@@ -1454,7 +1488,7 @@ impl Workbench {
         self.check_for_updates_task(UpdateScope::All, cx).detach();
     }
 
-    fn check_for_updates_task(&mut self, scope: UpdateScope, cx: &mut Context<Self>) -> Task<()> {
+    fn check_for_updates_task(&mut self, scope: UpdateScope, cx: &mut Context<Self>) -> Task<Vec<String>> {
         let installed: Vec<_> = self.extensions_viewlet.installed.iter()
             .filter(|extension| extension.description["isBuiltin"] != true)
             .filter(|extension| {
@@ -1471,15 +1505,17 @@ impl Workbench {
             .map(exthost::stores::update_query)
             .collect();
         if installed.is_empty() {
-            return Task::ready(());
+            return Task::ready(Vec::new());
         }
         let stores = self.stores.clone();
         let fetch = cx.background_executor().spawn(async move { stores.updates(&installed) });
         cx.spawn(async move |workbench, cx| {
-            let found = match fetch.await {
-                Ok(found) => found,
-                Err(error) => return eprintln!("[extensions] checking for updates: {error:#}"),
-            };
+            let check = fetch.await;
+            let errors: Vec<String> = check.errors.iter().map(|error| format!("{error:#}")).collect();
+            for error in &errors {
+                eprintln!("[extensions] checking for updates: {error}");
+            }
+            let found = check.extensions;
             let _ = workbench.update(cx, |workbench, cx| {
                 let mut checked = std::collections::HashSet::with_capacity(found.len());
                 for gallery in found {
@@ -1490,6 +1526,7 @@ impl Workbench {
                 workbench.refresh_extensions_views(cx);
                 workbench.auto_update_extensions(&checked, cx);
             });
+            errors
         })
     }
 
@@ -1497,15 +1534,20 @@ impl Workbench {
     fn check_for_updates_and_notify(&mut self, cx: &mut Context<Self>) {
         let check = self.check_for_updates_task(UpdateScope::All, cx);
         cx.spawn(async move |workbench, cx| {
-            check.await;
+            let errors = check.await;
             let _ = workbench.update(cx, |workbench, cx| {
+                if let Some(error) = errors.first() {
+                    drop(workbench.prompt_notification(Severity::Error, error.clone(), &[]));
+                }
                 let outdated = workbench.outdated_extensions();
                 let message = match outdated.len() {
                     0 => localize_key(Some("vs/workbench/contrib/extensions/browser/extensions.contribution#noUpdatesAvailable"), "All extensions are up to date.").into(),
                     1 => crate::nls::localize_args("rscode/workbench/extensions#oneUpdate", "1 extension has an update available.", &[]),
                     count => crate::nls::localize_args("rscode/workbench/extensions#manyUpdates", "{0} extensions have updates available.", &[&count.to_string()]),
                 };
-                drop(workbench.prompt_notification(Severity::Info, message, &[]));
+                if errors.is_empty() || !outdated.is_empty() {
+                    drop(workbench.prompt_notification(Severity::Info, message, &[]));
+                }
                 cx.notify();
             });
         })

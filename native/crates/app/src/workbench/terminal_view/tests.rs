@@ -152,6 +152,35 @@ pub(in crate::workbench) fn workbench_with_extension_terminal(cx: &mut gpui::Tes
     (workbench, id, cx)
 }
 
+/// xterm.css and terminalLink.ts: the link modifier changes the cursor without another pointer move.
+#[gpui::test]
+fn terminal_mouse_cursor_follows_link_activation_and_mouse_tracking(cx: &mut gpui::TestAppContext) {
+    use gpui::{CursorStyle, Modifiers, Styled};
+
+    let (workbench, id, cx) = workbench_with_extension_terminal(cx);
+    let cursor = |cx: &mut gpui::VisualTestContext| {
+        workbench.update(cx, |w, cx| w.terminal_pane(id, false, w.color("terminal.border"), cx).style().mouse_cursor)
+    };
+    workbench.update_in(cx, |w, window, cx| {
+        w.terminal_data(id, b"https://example.com/", window, cx);
+        w.terminal_link_hover(id, 0, 3, Modifiers::none(), window, cx);
+    });
+    assert_eq!(cursor(cx), Some(CursorStyle::IBeam));
+    cx.simulate_modifiers_change(crate::keybindings::ctrl_cmd_key());
+    assert_eq!(cursor(cx), Some(CursorStyle::PointingHand));
+    cx.simulate_modifiers_change(Modifiers::none());
+    assert_eq!(cursor(cx), Some(CursorStyle::IBeam));
+    workbench.update_in(cx, |w, window, cx| w.terminal_data(id, b"\x1b[?1002h", window, cx));
+    assert_eq!(cursor(cx), Some(CursorStyle::Arrow));
+    let modifier = crate::keybindings::ctrl_cmd_key();
+    cx.simulate_modifiers_change(modifier);
+    assert_eq!(cursor(cx), Some(CursorStyle::PointingHand));
+    workbench.update_in(cx, |w, window, cx| w.terminal_link_hover(id, 1, 3, modifier, window, cx));
+    assert_eq!(cursor(cx), Some(CursorStyle::Arrow));
+    workbench.update_in(cx, |w, window, cx| w.terminal_data(id, b"\x1b[?1002l", window, cx));
+    assert_eq!(cursor(cx), Some(CursorStyle::IBeam));
+}
+
 #[gpui::test]
 fn zero_line_height_restores_the_default_terminal_grid(cx: &mut gpui::TestAppContext) {
     let (workbench, id, cx) = workbench_with_extension_terminal(cx);
@@ -1397,6 +1426,22 @@ fn a_program_gets_the_kitty_keyboard_protocol_it_asked_for(cx: &mut gpui::TestAp
     assert_eq!(press("enter", cx), "\r");
     assert_eq!(press("escape", cx), "\x1b[27u");
     assert_eq!(press("x", cx), "x", "text goes on as text");
+    #[cfg(target_os = "linux")]
+    {
+        // The XKB Compose prefix must not reach the application before the composed character.
+        received.borrow_mut().clear();
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke { modifiers: gpui::Modifiers::none(), key: "[".into(), key_char: None },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke { modifiers: gpui::Modifiers::none(), key: "aacute".into(), key_char: Some("á".into()) },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        assert_eq!(received.borrow().as_str(), "á", "Compose prefix sends nothing and composed char reaches the terminal");
+    }
     // Ctrl+Shift+- on Linux and Windows, where GPUI's keystroke has no Shift.
     cx.simulate_modifiers_change(gpui::Modifiers { control: true, shift: true, ..Default::default() });
     assert_eq!(press("ctrl-_", cx), "\x1b[95;6u");
@@ -1695,6 +1740,55 @@ fn an_osc2_title_reaches_the_host_without_a_process_or_cwd_change(cx: &mut gpui:
         let titles: Vec<_> = receiver.try_iter().filter(|message| message.method == "$acceptTerminalTitleChange").map(|message| message.args).collect();
         assert_eq!(titles, vec![vec![serde_json::json!(id), serde_json::json!("build")]], "the host hears one title change");
     });
+}
+
+/// mainThreadTerminalService.ts `$startSendingCommandEvents`: while an extension listens, each finished command goes to
+/// the host with its own output, all of it even when the extension began to listen while the command ran.
+#[gpui::test]
+fn finished_commands_go_to_the_host_with_their_output_while_an_extension_listens(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(0, cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        workbench.host = crate::host_sync::HostSync::new(sender);
+        let launch = crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+        let id = workbench.add_terminal(launch, None, window, cx);
+        let start = |command: &str| format!("\x1b]633;A\x07$ \x1b]633;B\x07{command}\r\n\x1b]633;E;{command}\x07\x1b]633;C\x07");
+        let end = "\x1b]633;D;0\x07";
+        let request = |method: &str| exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTerminalService", method: method.into(), args: Vec::new() };
+        let finished = || -> Vec<(serde_json::Value, serde_json::Value)> {
+            receiver.try_iter().filter(|message| message.method == "$acceptDidExecuteCommand").map(|message| (message.args[1]["commandLine"].clone(), message.args[1]["output"].clone())).collect()
+        };
+        workbench.terminal_data(id, format!("{}unheard\r\n{end}{}one\r\n", start("a"), start("b")).as_bytes(), window, cx);
+        drop(workbench.handle_terminal_request(request("$startSendingCommandEvents"), window, cx));
+        assert!(finished().is_empty(), "nobody listened yet");
+        workbench.terminal_data(id, format!("two\r\n{end}{}three\r\n{end}", start("c")).as_bytes(), window, cx);
+        assert_eq!(finished(), [("b".into(), "one\r\ntwo\r\n".into()), ("c".into(), "three\r\n".into())]);
+        drop(workbench.handle_terminal_request(request("$stopSendingCommandEvents"), window, cx));
+        workbench.terminal_data(id, format!("{}unheard\r\n{end}", start("d")).as_bytes(), window, cx);
+        assert!(finished().is_empty(), "nobody listens any more");
+    });
+}
+
+/// decorationAddon.ts `terminal.copyOutput` of a command that printed more than its terminal keeps: the lines still in
+/// the scrollback are all there, up to the last.
+#[gpui::test]
+fn copy_output_has_the_scrollbacks_lines_after_a_flood(cx: &mut gpui::TestAppContext) {
+    let (workbench, id, cx) = workbench_with_extension_terminal(cx);
+    let (copied, first) = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.terminal_data(id, b"\x1b]633;A\x07$ \x1b]633;B\x07seq\r\n\x1b]633;C\x07", window, cx);
+        let packet: Vec<String> = (0..30_000).map(|line| format!("{line:0>90}\r\n")).collect();
+        for lines in packet.chunks(500) {
+            workbench.terminal_data(id, lines.concat().as_bytes(), window, cx);
+        }
+        workbench.terminal_data(id, b"\x1b]633;D;0\x07", window, cx);
+        workbench.execute_command("terminal.copyOutput", vec![serde_json::json!(id), serde_json::json!(0)], window, cx);
+        let term = &workbench.terminal_view.instance(id).unwrap().term;
+        assert!(term.history_size() > 900, "a full scrollback, not {} lines", term.history_size());
+        (cx.read_from_clipboard().and_then(|item| item.text()).unwrap(), 30_000 - term.history_size() - term.screen_lines())
+    });
+    assert!(copied.len() < 30_000 * 92 / 2, "{} bytes", copied.len());
+    let lines: Vec<&str> = copied.lines().collect();
+    assert!((first..30_000).rev().zip(lines.iter().rev()).all(|(line, copied)| *copied == format!("{line:0>90}")) && lines.len() > 30_000 - first);
 }
 
 /// terminalInstance.ts `instance.workspaceFolder`: a terminal launched outside every folder keeps the root

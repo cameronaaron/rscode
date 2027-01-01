@@ -41,7 +41,7 @@ fn workbench_on_gallery<'a>(name: &str, entries: &[(&str, &[&str], &[&str])], cx
     std::fs::create_dir_all(&downloads).unwrap();
     for (id, _, _) in entries {
         let extension = stores.installable_extension(id, None, false, None).unwrap();
-        std::fs::write(exthost::stores::download_location(&extension, &downloads).unwrap(), b"").unwrap();
+        std::fs::write(exthost::stores::download_location(&extension, &downloads).unwrap(), exthost::zip::write_stored(&[("extension/package.json", b"{}")])).unwrap();
     }
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
@@ -176,6 +176,49 @@ fn an_outdated_extension_updates_by_itself_at_the_next_interval(cx: &mut TestApp
     assert_eq!(sent_jobs(&fixture.messages), ["a.yaml"]);
 }
 
+/// An update installs from the store the check found it in: a storeless install whose update came from the second
+/// store does not move to the first store carrying the same id.
+#[gpui::test]
+fn an_update_installs_from_the_store_that_was_checked(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("update-checked-store", &[("a.yaml", &[], &[])], cx);
+    let entry = || vec![("a.yaml".to_string(), gallery_entry("a.yaml", &[], &[]))];
+    let stores = exthost::stores::Stores::new(
+        vec![
+            exthost::stores::test_support::vscode_store("first", &serve_gallery(entry())),
+            exthost::stores::test_support::vscode_store("mirror", &serve_gallery(entry())),
+        ],
+        &crate::VERSION,
+    );
+    let downloads = fixture.dir.join("data/CachedExtensionVSIXs");
+    let mut trusted = Vec::new();
+    for store in ["first", "mirror"] {
+        let extension = stores.installable_extension("a.yaml", None, false, Some(store)).unwrap();
+        trusted.push((extension.publisher_trust_key(), extension.publisher_display_name.clone()));
+        std::fs::write(exthost::stores::download_location(&extension, &downloads).unwrap(), exthost::zip::write_stored(&[("extension/package.json", b"{}")])).unwrap();
+    }
+    let description = json!({ "name": "yaml", "publisher": "a", "version": "1.0.0", "uuid": "uuid-a.yaml" });
+    let installed = exthost::scan::ScannedExtension { id: "a.yaml".into(), location: fixture.dir.clone(), description: description.into() };
+    workbench.update(cx, |workbench, cx| {
+        workbench.stores = stores;
+        workbench.trust_publishers(&trusted);
+        workbench.extensions = vec![installed.clone()];
+        workbench.extensions_viewlet.installed = vec![installed];
+        workbench.extensions_viewlet.gallery.insert("a.yaml".into(), GalleryExtension { id: "a.yaml".into(), version: "2.0.0".into(), store: "mirror".into(), ..Default::default() });
+        let extension = workbench.find_extension("a.yaml").unwrap();
+        drop(workbench.update_extension(&extension, cx));
+    });
+    cx.run_until_parked();
+    let job_stores: Vec<String> = fixture
+        .messages
+        .try_iter()
+        .filter_map(|message| match message.extensions {
+            Some((Job::InstallGallery(_, extension), _)) => Some(extension.store),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(job_stores, ["mirror"]);
+}
+
 /// extensionsActions.ts `InstallAnotherVersionAction`: a pre-release install picks from every compatible version, the
 /// installed one marked current, and the picked version installs.
 #[gpui::test]
@@ -308,6 +351,18 @@ fn the_stores_follow_the_setting(cx: &mut TestAppContext) {
         let messages: Vec<&str> = workbench.notifications.model.items.iter().map(|item| item.message.raw.as_str()).collect();
         assert_eq!(messages, ["The store 'mirror' no longer checks signatures: its extensions install without a signature check."]);
     });
+}
+
+#[test]
+fn a_missing_gallery_key_uses_the_signature_message_in_the_active_language() {
+    let error = anyhow::Error::new(exthost::stores::vscode::InstallError::MissingGalleryKey);
+    assert!(super::install_error(&error).contains("public key"));
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/platform/extensionManagement/node/extensionManagementService": {
+            "signature verification failed": "Signaturkontrollen mislyktes med feilen {0}."
+        }
+    }));
+    assert_eq!(super::install_error(&error), "Signaturkontrollen mislyktes med feilen MissingOpenVSXPublicKey.");
 }
 
 #[gpui::test]
@@ -462,4 +517,31 @@ fn a_store_that_cannot_install_is_named_in_the_display_language() {
     }
     // The error itself stays English, for a caller without the pack.
     assert_eq!(InstallError::NotFound(id, None).to_string(), "The extension 'a.b' cannot be installed because it was not found.");
+}
+
+/// `installExtensions` runs its tasks together, and the dependencies and pack members still install in their order.
+#[test]
+fn a_pack_downloads_together_into_jobs_in_its_order() {
+    let ids = ["a.one", "a.two", "a.three", "a.four", "a.five", "a.six"];
+    let stores = exthost::stores::test_support::product_gallery(&serve_gallery(ids.iter().map(|id| (id.to_string(), gallery_entry(id, &[], &[]))).collect()), &crate::VERSION);
+    let downloads = std::env::temp_dir().join(format!("code-download-all-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&downloads);
+    let packages: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let extension = stores.installable_extension(id, None, false, None).unwrap();
+            std::fs::write(exthost::stores::download_location(&extension, &downloads).unwrap(), exthost::zip::write_stored(&[("extension/package.json", b"{}")])).unwrap();
+            (extension, exthost::stores::Operation::Install)
+        })
+        .collect();
+    let jobs = super::download_all(&stores, packages, &downloads, false).unwrap();
+    let installed: Vec<&str> = jobs
+        .iter()
+        .map(|job| match job {
+            Job::InstallGallery(_, extension) => extension.id.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(installed, ids);
+    std::fs::remove_dir_all(&downloads).unwrap();
 }

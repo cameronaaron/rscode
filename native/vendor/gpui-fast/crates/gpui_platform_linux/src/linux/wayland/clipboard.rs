@@ -160,9 +160,24 @@ impl Clipboard {
         }
     }
 
-    pub(super) fn set(&mut self, item: Option<ClipboardItem>, formats: Vec<(String, Vec<u8>)>) {
+    /// Returns whether to offer text alongside the explicit formats. Some clients prefer
+    /// even an empty text offer to an image.
+    pub(super) fn set(
+        &mut self,
+        item: Option<ClipboardItem>,
+        mut formats: Vec<(String, Vec<u8>)>,
+    ) -> bool {
+        let has_text = match item.as_ref().map(ClipboardItem::entries) {
+            Some([ClipboardEntry::Image(image)]) => {
+                formats.push((image.format.mime_type().to_owned(), image.bytes.clone()));
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
         self.contents = item;
         self.formats = formats;
+        has_text
     }
 
     /// `App::mirror_clipboard`: a type of its own for each item, so an offer is never read as another item.
@@ -312,6 +327,19 @@ mod tests {
     use wayland_client::Proxy;
 
     use super::*;
+
+    #[test]
+    fn image_only_selection_offers_png_without_empty_text() {
+        let (socket, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(socket).unwrap();
+        let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let mut clipboard = Clipboard::new(connection, event_loop.handle());
+        let image = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+        assert!(!clipboard.set(Some(ClipboardItem::new_image(&image)), Vec::new()));
+        assert_eq!(clipboard.formats, [("image/png".to_owned(), image.bytes)]);
+        assert!(clipboard.set(Some(ClipboardItem::new_string("next".into())), Vec::new()));
+        assert!(clipboard.formats.is_empty());
+    }
 
     #[test]
     fn a_second_read_before_the_next_offer_gives_the_mirrored_item_again() {

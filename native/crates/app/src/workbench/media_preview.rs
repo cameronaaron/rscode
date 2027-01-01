@@ -96,6 +96,18 @@ pub(super) fn media_kind(editor_id: &str) -> Option<MediaKind> {
 
 impl Workbench {
     pub(super) fn register_media_preview_commands(&mut self) {
+        self.commands.register("imagePreview.copyImage", |workbench, args, _, _| {
+            // mediaPreviewActions.ts `getImageViewer`: a right click need not have focused that side of a diff.
+            let handle = if args.first().is_some_and(|arg| arg["webview"] == IMAGE_PREVIEW_EDITOR_ID) {
+                workbench.webview_panels.context_menu_panel.clone()
+            } else {
+                workbench.active_media_panel().map(|panel| panel.handle.clone())
+            };
+            if let Some(handle) = handle {
+                workbench.request_image_copy(handle);
+            }
+            Outcome::done()
+        });
         self.commands.register("imagePreview.zoomIn", |workbench, _, _, _| workbench.post_to_active_image(json!({ "type": "zoom-in" })));
         self.commands.register("imagePreview.zoomOut", |workbench, _, _, _| workbench.post_to_active_image(json!({ "type": "zoom-out" })));
         self.commands.register(SELECT_IMAGE_ZOOM_LEVEL_COMMAND_ID, |workbench, _, window, cx| {
@@ -402,6 +414,43 @@ impl Workbench {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn request_image_copy(&mut self, handle: String) -> bool {
+        let Some(panel) = self.webview_panel_mut(&handle) else { return false };
+        if !panel.media.as_ref().is_some_and(|media| media.kind == MediaKind::Image && media.dimensions.is_some()) {
+            return false;
+        }
+        post_media_message(panel, json!({ "type": "copy-image" }));
+        self.webview_panels.pending_image_copy = Some(handle);
+        true
+    }
+
+    /// imageViewer.ts `copyImage`: the page returns the displayed PNG as an ArrayBuffer. The file may have changed.
+    pub(super) fn finish_image_copy(&mut self, handle: &str, mut data: Value, cx: &mut Context<Self>) {
+        use base64::Engine;
+
+        if self.webview_panels.pending_image_copy.as_deref() != Some(handle) {
+            return;
+        }
+        self.webview_panels.pending_image_copy = None;
+        let encoded = data["buffers"].get_mut(0).map(Value::take);
+        let image = cx.background_executor().spawn(async move {
+            let Value::String(encoded) = encoded? else { return None };
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n").then(|| gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes))
+        });
+        cx.spawn(async move |workbench, cx| {
+            let image = image.await;
+            let _ = workbench.update(cx, |workbench, cx| match image {
+                Some(image) => cx.write_to_clipboard(gpui::ClipboardItem { entries: vec![gpui::ClipboardEntry::Image(image)] }),
+                None => {
+                    workbench.notify_error(crate::nls::localize_key(Some("rscode/mediaPreview#copyImageError"), "Could not copy the image to the clipboard.").into_owned());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn post_to_active_image(&mut self, message: Value) -> Outcome {
@@ -923,6 +972,75 @@ mod tests {
             assert_eq!((status(workbench), zoomed(workbench)), (vec!["50%".to_owned(), "10x10".to_owned(), "2.00KB".to_owned()], Some(original.clone())));
             send(workbench, &modified, "did-focus");
             assert_eq!(zoomed(workbench), Some(modified.clone()));
+        });
+    }
+
+    /// mediaPreviewActions.ts `getImageViewer`: the context menu's viewer wins over the focused side.
+    #[gpui::test]
+    fn copy_image_uses_the_displayed_png_of_the_right_clicked_preview(cx: &mut gpui::TestAppContext) {
+        use crate::menus::MenuAction;
+        use crate::webview::WebviewEvent;
+        use base64::Engine;
+
+        let (workbench, cx, host, files) = open_image_diff(git_image(""), cx);
+        answer_files(files, &host, cx);
+        let [original, modified] = workbench.read_with(cx, |workbench, _| diff_side_handles(workbench));
+        let png = include_bytes!("../../../../../port/fixtures/webviews/image.png");
+        let reply = |handle: &str| WebviewEvent {
+            id: handle.into(),
+            channel: "onmessage".into(),
+            data: json!({ "message": r#"{"type":"copy-image"}"#, "buffers": [base64::engine::general_purpose::STANDARD.encode(png)] }),
+            read: None,
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into()));
+        workbench.update_in(cx, |workbench, window, cx| {
+            for handle in [&original, &modified] {
+                workbench.handle_media_preview_message(handle, &json!({ "type": "image-info", "width": 2, "height": 1 }), window, cx);
+            }
+            assert_eq!(workbench.active_media_panel().unwrap().handle, modified);
+            let data = json!({ "context": { "preventDefaultContextMenuItems": true } });
+            workbench.handle_webview_event(WebviewEvent { id: original.clone(), channel: "did-context-menu".into(), data, read: None }, window, cx);
+            assert!(workbench.context_menu.is_none(), "no Copy while loading or showing a load error");
+            let data = json!({ "context": { "preventDefaultContextMenuItems": true, "webviewSection": "image" } });
+            workbench.handle_webview_event(WebviewEvent { id: original.clone(), channel: "did-context-menu".into(), data, read: None }, window, cx);
+            let menu = workbench.context_menu.as_ref().expect("the image preview has a context menu");
+            let [MenuAction::Command { id, title, enabled: true, .. }] = menu.levels[0].actions.as_slice() else { panic!("expected only Copy") };
+            assert_eq!((id.as_str(), title.as_str()), ("imagePreview.copyImage", "Copy"));
+            drop(workbench.execute_command("imagePreview.copyImage", menu.args.clone(), window, cx));
+            workbench.handle_webview_event(reply(&modified), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("keep"));
+        workbench.update_in(cx, |workbench, window, cx| workbench.handle_webview_event(reply(&original), window, cx));
+        cx.run_until_parked();
+        let clipboard = cx.read_from_clipboard().unwrap();
+        let [gpui::ClipboardEntry::Image(image)] = clipboard.entries() else { panic!("expected a clipboard image") };
+        assert_eq!(image.format, gpui::ImageFormat::Png);
+        assert_eq!(image.bytes, png.as_slice());
+    }
+
+    /// image.html sends a copy-image reply without a buffer when imageViewer.ts `copyImage` fails.
+    #[gpui::test]
+    fn copy_image_failure_shows_an_error_toast_and_keeps_the_clipboard(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx, host, files) = open_image_diff(git_image(""), cx);
+        answer_files(files, &host, cx);
+        let [_, modified] = workbench.read_with(cx, |workbench, _| diff_side_handles(workbench));
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into()));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.handle_media_preview_message(&modified, &json!({ "type": "image-info", "width": 2, "height": 1 }), window, cx);
+            drop(workbench.execute_command("imagePreview.copyImage", Vec::new(), window, cx));
+        });
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| {
+            let data = json!({ "message": r#"{"type":"copy-image"}"#, "buffers": [] });
+            workbench.handle_webview_event(crate::webview::WebviewEvent { id: modified, channel: "onmessage".into(), data, read: None }, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("keep"));
+        workbench.read_with(cx, |workbench, _| {
+            let item = &workbench.notifications.model.items[0];
+            assert_eq!(item.severity, crate::notifications::Severity::Error);
+            assert!(workbench.notifications.toast_shown(item.key));
         });
     }
 

@@ -133,6 +133,9 @@ pub struct TerminalInstance {
     pub prompt_input: prompt_input::PromptInputModel,
     /// commandDetectionCapability.ts `commands`: the finished commands of this session, oldest first.
     pub commands: Vec<FinishedCommand>,
+    /// The bytes of output that `commands` keep, and how many of the oldest keep none: a trim starts past them.
+    finished_output: usize,
+    trimmed_commands: usize,
     /// cwdDetectionCapability.ts `cwds`: each cwd once, the last one entered last.
     pub cwds: Vec<String>,
     /// The marks and output of the command being entered or run.
@@ -182,6 +185,7 @@ pub struct FinishedCommand {
     pub exit_code: Option<i32>,
     /// Milliseconds since the Unix epoch when it finished.
     pub timestamp: u64,
+    /// The text between C and D as the process wrote it, less the alternate screen's and what `trim_output` dropped.
     pub output: String,
     /// The A (prompt start), B (command start), C (executed) and D (finished) lines.
     pub prompt_line: Option<i64>,
@@ -210,6 +214,9 @@ pub struct Processed {
 
 /// terminalProcessManager.ts `ErrorLaunchThresholdDuration`: an exit this soon after launch is a failed launch.
 const ERROR_LAUNCH_THRESHOLD: Duration = Duration::from_millis(500);
+
+/// The raw output kept per cell of the scrollback: a character and its color sequences, the size of Ghostty's cell.
+const OUTPUT_BYTES_PER_CELL: usize = 8;
 
 impl TerminalInstance {
     pub fn new(id: u32, launch: ShellLaunchConfig, cols: u16, rows: u16, config: Config) -> (Self, Option<PtyReceiver>) {
@@ -256,6 +263,8 @@ impl TerminalInstance {
             shell_type: None,
             prompt_input: prompt_input::PromptInputModel::default(),
             commands: Vec::new(),
+            finished_output: 0,
+            trimmed_commands: 0,
             cwds: Vec::new(),
             current: FinishedCommand::default(),
             current_mark: marks::CurrentMark::Bottom,
@@ -381,10 +390,7 @@ impl TerminalInstance {
         let mut input_changed = false;
         let mut render_hold_released = false;
         for sequence in self.shell_integration.scan(&text) {
-            if self.shell_integration.executing() && sequence.start > fed {
-                self.push_shell_event(&mut shell_events, ShellEvent::ExecutionData(text[fed..sequence.start].to_owned()));
-            }
-            render_hold_released |= self.feed(&text[fed..sequence.end], colors);
+            render_hold_released |= self.feed_output(&text[fed..sequence.end], sequence.start.saturating_sub(fed), &mut shell_events, colors);
             fed = sequence.end;
             if let Some(data) = sequence.payload.strip_prefix("99;") {
                 self.osc99_sequences.push(data.to_owned());
@@ -410,10 +416,7 @@ impl TerminalInstance {
                 self.push_shell_event(&mut shell_events, event);
             }
         }
-        if self.shell_integration.executing() && fed < text.len() {
-            self.push_shell_event(&mut shell_events, ShellEvent::ExecutionData(text[fed..].to_owned()));
-        }
-        render_hold_released |= self.feed(&text[fed..], colors);
+        render_hold_released |= self.feed_output(&text[fed..], text.len() - fed, &mut shell_events, colors);
         input_changed |= self.prompt_input.sync(&self.term);
         if input_changed && self.recording.is_some() {
             self.record(json!({ "type": "promptInputChange", "data": self.prompt_input.get_combined_string(false) }));
@@ -421,10 +424,26 @@ impl TerminalInstance {
         Processed { text, shell_events, input_changed, render_hold_released }
     }
 
+    /// Feeds `text` to the screen. While a command runs, the first `output` bytes are its output: the rest is the
+    /// sequence that ends the text. Returns what `feed` does.
+    fn feed_output(&mut self, text: &str, output: usize, events: &mut Vec<ShellEvent>, colors: &colors::TerminalColors) -> bool {
+        if !self.shell_integration.executing() || output == 0 {
+            return self.feed(text, colors);
+        }
+        let data = &text[..output];
+        let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let render_hold_released = self.feed(text, colors);
+        // terminalCommand.ts `getOutput` finds no line of vim's or less's screen in the buffer.
+        if !alternate || !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.keep_output(data);
+        }
+        events.push(ShellEvent::ExecutionData(data.to_owned()));
+        render_hold_released
+    }
+
     /// Keeps `commands` and `cwds` as the command and cwd detection capabilities do, then queues the event.
     fn push_shell_event(&mut self, events: &mut Vec<ShellEvent>, event: ShellEvent) {
         match &event {
-            ShellEvent::ExecutionData(data) => self.current.output.push_str(data),
             ShellEvent::CommandFinished(command) => {
                 let mut finished = std::mem::take(&mut self.current);
                 finished.command = command.command_line.clone();
@@ -433,16 +452,52 @@ impl TerminalInstance {
                 finished.exit_code = command.exit_code;
                 finished.timestamp = now_ms();
                 finished.duration = finished.executed_timestamp.map_or(0, |executed| finished.timestamp.saturating_sub(executed));
+                finished.output.shrink_to_fit();
+                self.finished_output += finished.output.len();
                 self.commands.push(finished);
+                self.trim_output();
             }
             ShellEvent::Cwd(cwd) => {
                 self.cwds.retain(|seen| seen != cwd);
                 self.cwds.push(cwd.clone());
             }
             ShellEvent::CommandExecuted(command) => self.current.command = command.command_line.clone(),
-            ShellEvent::CommandDetectionAdded => {}
+            ShellEvent::CommandDetectionAdded | ShellEvent::ExecutionData(_) => {}
         }
         events.push(event);
+    }
+
+    fn keep_output(&mut self, data: &str) {
+        self.current.output.push_str(data);
+        // At twice the limit, so a trim moves no more bytes than came since the last one.
+        if self.current.output.len() / 2 > self.output_limit() {
+            self.trim_output();
+        }
+    }
+
+    /// The most raw output the commands keep together: what the full scrollback and the screen could hold.
+    fn output_limit(&self) -> usize {
+        let lines = self.term.max_history_size().saturating_add(self.term.screen_lines());
+        lines.saturating_mul(self.term.columns() * OUTPUT_BYTES_PER_CELL)
+    }
+
+    /// Drops the oldest output over the limit, as the scrollback drops its oldest lines.
+    fn trim_output(&mut self) {
+        let mut excess = (self.finished_output + self.current.output.len()).saturating_sub(self.output_limit());
+        while excess > 0 {
+            let finished = self.commands.get_mut(self.trimmed_commands);
+            let is_finished = finished.is_some();
+            let output = &mut finished.unwrap_or(&mut self.current).output;
+            let cut = output.ceil_char_boundary(excess.min(output.len()));
+            output.drain(..cut);
+            excess = excess.saturating_sub(cut);
+            // The running command fills its buffer again, and macOS caches each large block that a shrink frees.
+            if is_finished {
+                output.shrink_to_fit();
+                self.trimmed_commands += usize::from(output.is_empty());
+                self.finished_output -= cut;
+            }
+        }
     }
 
     /// The prompt input model's side of shellIntegrationAddon.ts: B starts the input, C and D end it, `P;Prompt=`

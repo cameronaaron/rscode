@@ -489,6 +489,27 @@ fn progress_at_a_view_container_shows_its_progress_bar_under_the_title(cx: &mut 
     });
 }
 
+/// The latest progress shows, whether the workbench or an extension started it.
+#[gpui::test]
+fn an_extension_s_later_progress_shows_over_the_workbench_s_own(cx: &mut TestAppContext) {
+    let stores = stores();
+    let dir = std::env::temp_dir().join(format!("code-gpui-own-progress-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (workbench, window_cx) = open(Some(dir), &stores, cx);
+    let worked = |window_cx: &mut VisualTestContext| {
+        window_cx.run_until_parked();
+        window_cx.debug_bounds("scoped-progress-worked").is_some()
+    };
+    let explorer = serde_json::json!(1);
+    workbench.update(window_cx, |workbench, cx| {
+        workbench.start_own_progress(&explorer, cx);
+        workbench.start_activity_progress(7, &explorer, None, Some(100.), cx);
+    });
+    assert!(worked(window_cx));
+    workbench.update(window_cx, |workbench, cx| workbench.start_own_progress(&explorer, cx));
+    assert!(!worked(window_cx));
+}
+
 /// layoutActions.ts `CustomizeLayoutAction`: the sections with their icons, eye buttons and checks; a pick runs its
 /// command and the items follow; Restore Defaults puts the side bar left and the quick input on top; a second run
 /// hides the picker.

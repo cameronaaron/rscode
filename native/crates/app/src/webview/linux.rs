@@ -20,7 +20,7 @@ use base64::Engine;
 use futures::channel::oneshot;
 use futures::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use gpui::{
-    AnyWindowHandle, App, Bounds, ContentMask, DevicePixels, DispatchPhase, DynamicTexture, Hitbox, HitboxBehavior, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, ScrollDelta, ScrollEvent, TouchPhase,
+    AnyWindowHandle, App, Bounds, ContentMask, CursorStyle, DevicePixels, DispatchPhase, DynamicTexture, Hitbox, HitboxBehavior, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, ScrollDelta, ScrollEvent, TouchPhase,
     Window, canvas, point, prelude::*, px, size,
 };
 use gtk::glib::translate::{FromGlibPtrFull, ToGlibPtr};
@@ -48,6 +48,8 @@ mod pump;
 
 thread_local! {
     static SUPPORTED: OnceCell<bool> = const { OnceCell::new() };
+    /// The single event pump, if it started waiting before the first webview or dialog requested GTK.
+    static GTK_READY: Cell<Option<oneshot::Sender<bool>>> = const { Cell::new(None) };
     /// GPUI receives the physical events, so GTK may never see a touchpad of its own.
     static TOUCHPAD: Option<gdk::Device> = touchpad_source();
     /// Every live view, for `pump_gtk` to upload what GTK painted and to hand keys to the one with the keyboard.
@@ -63,7 +65,29 @@ thread_local! {
 
 /// GTK lives on the thread that initialized it: GPUI's main thread, which unit tests do not run on.
 pub fn supported() -> bool {
-    SUPPORTED.with(|supported| *supported.get_or_init(|| std::thread::current().name() == Some("main") && init_gtk()))
+    init_gtk_once(|| std::thread::current().name() == Some("main") && init_gtk())
+}
+
+fn init_gtk_once(init: impl FnOnce() -> bool) -> bool {
+    SUPPORTED.with(|supported| {
+        *supported.get_or_init(|| {
+            let ready = init();
+            if let Some(pump) = GTK_READY.take() {
+                let _ = pump.send(ready);
+            }
+            ready
+        })
+    })
+}
+
+/// Wait without polling or starting GTK. The first request can precede the pump's first poll.
+async fn wait_for_gtk() -> bool {
+    if let Some(ready) = SUPPORTED.with(|supported| supported.get().copied()) {
+        return ready;
+    }
+    let (sender, receiver) = oneshot::channel();
+    GTK_READY.set(Some(sender));
+    receiver.await.unwrap_or(false)
 }
 
 /// `gtk::init` with the backends of `gdk_backends`, set before GTK opens a display.
@@ -76,6 +100,9 @@ fn init_gtk() -> bool {
     }
     if gtk::init().is_err() {
         return false;
+    }
+    if clipboard::bridged() {
+        keep_selections_without_primary();
     }
     follow_popups_to_anchors();
     POPUP_STYLE.with(|style| {
@@ -223,6 +250,24 @@ fn anchor_popup(popup: &gtk::Window) {
     view.state.borrow_mut().pressed = false;
 }
 
+/// Keeps a page's selection when the compositor refuses it the PRIMARY selection. WebKitGTK puts every selection a page
+/// makes on PRIMARY and collapses it once GTK reports PRIMARY lost. On GDK's Wayland connection, which never has the
+/// keyboard, Mutter and Muffin cancel each such claim, so a drag over text selected nothing (rscode#1332). Chromium keeps
+/// a page's selection whoever owns PRIMARY, so GTK is never told of the loss.
+fn keep_selections_without_primary() {
+    unsafe extern "C" fn handle(event: *mut gdk::ffi::GdkEvent, _: glib::ffi::gpointer) {
+        // SAFETY: GDK hands its handler a live event of its own; `selection` is the union member of a selection event.
+        unsafe {
+            if (*event).any.type_ == gdk::ffi::GDK_SELECTION_CLEAR && (*event).selection.selection == gdk::SELECTION_PRIMARY.to_glib_none().0 {
+                return;
+            }
+            gtk::ffi::gtk_main_do_event(event);
+        }
+    }
+    // SAFETY: GTK is initialized on this thread; the handler takes no data, and GDK calls it on this thread only.
+    unsafe { gdk::ffi::gdk_event_handler_set(Some(handle), std::ptr::null_mut(), None) };
+}
+
 /// The GDK backends to try, in order, for GPUI's `compositor` and `$XDG_CURRENT_DESKTOP`; `None` for GDK's own choice.
 /// In GPUI's X11 session GDK is held to X11 (a Wayland desktop with `WAYLAND_DISPLAY` unset still offers GTK
 /// `wayland-0`), so message boxes can be transient for GPUI's window (`gpui_x_window`). On GNOME's Wayland, X11
@@ -255,20 +300,21 @@ pub fn pump_gtk(cx: &mut App) {
     // GTK's events run as soon as one of GLib's poll fds is ready, a GLib timeout is due, or GPUI hands
     // GTK something (`pump::nudge_pump`); at least every 50 ms, and every 8 ms while there is no doorbell.
     cx.spawn(async move |cx| {
+        if !wait_for_gtk().await {
+            return;
+        }
         let mut pump = pump::Pump::new(Duration::from_millis(8));
         loop {
-            if SUPPORTED.with(|supported| supported.get() == Some(&true)) {
-                let context = glib::MainContext::default();
-                let mut dispatched = false;
-                while context.iteration(false) {
-                    dispatched = true;
-                }
-                cx.update(upload_painted);
-                if clipboard::bridged() {
-                    cx.update(clipboard::sync);
-                }
-                pump.ran(&context, dispatched);
+            let context = glib::MainContext::default();
+            let mut dispatched = false;
+            while context.iteration(false) {
+                dispatched = true;
             }
+            cx.update(upload_painted);
+            if clipboard::bridged() {
+                cx.update(clipboard::sync);
+            }
+            pump.ran(&context, dispatched);
             pump.wait(cx.background_executor()).await;
         }
     })
@@ -330,9 +376,58 @@ fn live_views() -> Vec<Rc<Offscreen>> {
 
 fn upload_painted(cx: &mut App) {
     for view in live_views() {
+        // A cursor change alone damages no pixels. Repaint just the view that registered the hitboxes.
+        if let Some(cursor) = view.pending_cursor.take() {
+            let mut state = view.state.borrow_mut();
+            if std::mem::replace(&mut state.cursor, cursor) != cursor && let Some(id) = state.painted_in {
+                cx.notify(id);
+            }
+        }
         let Some(handle) = view.state.borrow().window.filter(|_| view.state.borrow().damage.is_some()) else { continue };
         let _ = handle.update(cx, |_, window, cx| view.upload(window, cx));
     }
+}
+
+/// WebKit uses named GDK cursors, all of type GDK_CURSOR_IS_PIXMAP. Both GTK 3 backends cache
+/// them by name on the display, so compare the objects only when WebKit changes the cursor.
+fn web_cursor(target: &gdk::Window) -> CursorStyle {
+    use CursorStyle::*;
+
+    let Some(cursor) = target.cursor() else { return Arrow };
+    let display = target.display();
+    for (name, style) in [
+        ("default", Arrow),
+        ("text", IBeam),
+        ("pointer", PointingHand),
+        ("crosshair", Crosshair),
+        ("grab", OpenHand),
+        ("grabbing", ClosedHand),
+        ("not-allowed", OperationNotAllowed),
+        ("no-drop", OperationNotAllowed),
+        ("ew-resize", ResizeLeftRight),
+        ("ns-resize", ResizeUpDown),
+        ("col-resize", ResizeColumn),
+        ("row-resize", ResizeRow),
+        ("w-resize", ResizeLeft),
+        ("e-resize", ResizeRight),
+        ("n-resize", ResizeUp),
+        ("s-resize", ResizeDown),
+        ("nwse-resize", ResizeUpLeftDownRight),
+        ("nesw-resize", ResizeUpRightDownLeft),
+        ("nw-resize", ResizeUpLeftDownRight),
+        ("se-resize", ResizeUpLeftDownRight),
+        ("ne-resize", ResizeUpRightDownLeft),
+        ("sw-resize", ResizeUpRightDownLeft),
+        ("vertical-text", IBeamCursorForVerticalLayout),
+        ("alias", DragLink),
+        ("copy", DragCopy),
+        ("context-menu", ContextualMenu),
+    ] {
+        if gdk::Cursor::from_name(&display, name).as_ref() == Some(&cursor) {
+            return style;
+        }
+    }
+    Arrow
 }
 
 /// A WebKitGTK view in a GTK offscreen window, and the texture GPUI draws it from.
@@ -340,6 +435,7 @@ pub struct Offscreen {
     web: webkit2gtk::WebView,
     window: gtk::OffscreenWindow,
     state: RefCell<OffscreenState>,
+    pending_cursor: Cell<Option<CursorStyle>>,
     /// The keys typed since the last press until its page reports it (`PressOrder`).
     order: RefCell<press_order::PressOrder<Keystroke>>,
 }
@@ -359,6 +455,7 @@ struct OffscreenState {
     texture: Option<(DynamicTexture, gpui::Size<DevicePixels>)>,
     /// What GTK painted since the last upload, in device pixels from the view's origin.
     damage: Option<Bounds<DevicePixels>>,
+    cursor: CursorStyle,
     keyboard: bool,
     /// The view was sent Control's press and not its release (`send_control`).
     control: bool,
@@ -537,7 +634,7 @@ impl Offscreen {
         }
         window.set_app_paintable(true);
         window.add(&web);
-        let view = Rc::new(Offscreen { web, window, state: RefCell::new(OffscreenState { zoom: 1., ..Default::default() }), order: RefCell::default() });
+        let view = Rc::new(Offscreen { web, window, state: RefCell::new(OffscreenState { zoom: 1., ..Default::default() }), pending_cursor: Cell::default(), order: RefCell::default() });
         view.follow_press_reports();
         let weak = Rc::downgrade(&view);
         view.window.connect_damage_event(move |window, event| {
@@ -550,6 +647,15 @@ impl Offscreen {
             false
         });
         view.window.show_all();
+        // Upstream's webviewElement.ts iframe owns the cursor. Here GPUI owns the visible window.
+        if let Some(target) = view.web.window() {
+            let weak = Rc::downgrade(&view);
+            target.connect_cursor_notify(move |target| {
+                if let Some(view) = weak.upgrade() {
+                    view.pending_cursor.set(Some(web_cursor(target)));
+                }
+            });
+        }
         // The anchor sits at the view's origin, so offscreen and embedder coordinates are the same.
         if let Some(offscreen) = view.window.window() {
             for signal in ["to-embedder", "from-embedder"] {
@@ -630,7 +736,12 @@ impl Offscreen {
         let mut element = canvas(
             move |_, window, _| hit.iter().map(|rect| window.insert_hitbox(*rect, HitboxBehavior::BlockMouse)).collect::<Vec<Hitbox>>(),
             move |_, hitboxes, window, _| {
-                view.state.borrow_mut().painted_in = Some(window.current_view());
+                let mut state = view.state.borrow_mut();
+                state.painted_in = Some(window.current_view());
+                for hitbox in &hitboxes {
+                    window.set_cursor_style(state.cursor, hitbox);
+                }
+                drop(state);
                 if let Some((texture, _)) = view.state.borrow().texture {
                     let shown = view.state.borrow().shown;
                     let logical = |pixels: DevicePixels| px(pixels.0 as f32 / scale);
@@ -1413,6 +1524,9 @@ pub(super) struct Native {
     view: View,
     content: UserContentManager,
     proxy: gio::SocketService,
+    /// The view's context and the proxy's certificate, to trust the hosts of local resource roots set later.
+    context: WebContext,
+    certificate: gio::TlsCertificate,
 }
 
 impl Native {
@@ -1423,6 +1537,8 @@ impl Native {
         let address = gio::InetSocketAddress::new(&gio::InetAddress::new_loopback(gio::SocketFamily::Ipv4), 0);
         let address = proxy.add_address(&address, gio::SocketType::Stream, gio::SocketProtocol::Tcp, None::<&glib::Object>).expect("a loopback port");
         let port = address.downcast::<gio::InetSocketAddress>().expect("an inet address").port();
+        let trusted = certificate.clone();
+        let hosts = resource_hosts(&resources.roots.borrow());
         let (proxy_token, proxy_auth) = proxy_credentials();
         let state = Rc::new(ProxyState { resources: resources.clone(), context: context.clone(), certificate, tls, port, proxy_auth });
         proxy.connect_incoming(move |_, connection, _| {
@@ -1482,9 +1598,16 @@ impl Native {
         });
         // The page background shows until the host page paints, as the transparent iframe does upstream.
         web.set_background_color(&gdk::RGBA::new(0., 0., 0., 0.));
-        load_with_http_rules(&web, &content, url);
+        trust_then_load(&hosts, |host| context.allow_tls_certificate_for_host(&trusted, host), || load_with_http_rules(&web, &content, url));
         pump::nudge_pump();
-        Native { view: Offscreen::new(web), content, proxy }
+        Native { view: Offscreen::new(web), content, proxy, context, certificate: trusted }
+    }
+
+    /// Trusts the hosts of `roots` before the page can load from them, as the constructor does for the first roots.
+    pub(super) fn trust_resource_roots(&self, roots: &[files::Resource]) {
+        for host in resource_hosts(roots) {
+            self.context.allow_tls_certificate_for_host(&self.certificate, &host);
+        }
     }
 
     pub(super) fn view(&self) -> View {
@@ -1540,6 +1663,24 @@ impl Native {
         self.view.web.evaluate_javascript(script, None, None, None::<&gio::Cancellable>, |_| {});
         pump::nudge_pump();
     }
+}
+
+/// The hosts of a view's local resource roots, the only hosts it can load resources from: each is trusted before the
+/// first load and again when the roots change, because the trust a `CONNECT` asks for can reach the network process
+/// after the handshake (port/notes.md Webviews).
+fn resource_hosts(roots: &[files::Resource]) -> Vec<String> {
+    let mut hosts: Vec<String> = roots.iter().map(super::resource_host).collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    hosts
+}
+
+/// Runs `trust` for each host, then `load`: the trust travels to the network process ahead of the first load.
+fn trust_then_load(hosts: &[String], mut trust: impl FnMut(&str), load: impl FnOnce()) {
+    for host in hosts {
+        trust(host);
+    }
+    load();
 }
 
 /// Loads `url` in `view` once HTTP_LOOPBACK_ONLY_RULES are a filter of `content`; webkit2gtk-rs binds no filter store.
@@ -1874,12 +2015,35 @@ fn gdk_scroll_delta(delta: ScrollDelta) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
     use gpui::{Modifiers, MouseButton};
     use gtk::gdk;
 
-    use super::{GdkPointer, OffscreenState, Pointer, ProxyAuth, authorize_proxy_client, gdk_pointer, is_own_connection, proxy_credentials, read_image, unpremultiply_bgra};
+    use super::{GdkPointer, OffscreenState, Pointer, ProxyAuth, authorize_proxy_client, gdk_pointer, is_own_connection, proxy_credentials, read_image, resource_hosts, trust_then_load, unpremultiply_bgra};
+
+    #[gpui::test]
+    fn the_pump_sets_no_timer_before_gtk_starts_or_when_it_fails(cx: &mut gpui::TestAppContext) {
+        cx.update(super::pump_gtk);
+        cx.run_until_parked();
+        assert!(!cx.dispatcher.advance_clock_to_next_timer(), "GTK has not been requested");
+
+        assert!(!super::supported(), "test threads cannot start GTK");
+        cx.run_until_parked();
+        assert!(!cx.dispatcher.advance_clock_to_next_timer(), "GTK is unavailable");
+    }
+
+    #[test]
+    fn the_pump_observes_gtk_starting_before_or_after_it_waits() {
+        use futures::FutureExt;
+
+        let mut waiting = std::pin::pin!(super::wait_for_gtk());
+        assert_eq!(waiting.as_mut().now_or_never(), None);
+        assert!(super::init_gtk_once(|| true));
+        assert_eq!(waiting.now_or_never(), Some(true));
+        assert_eq!(super::wait_for_gtk().now_or_never(), Some(true));
+    }
 
     /// A pinch reaches the page as Chromium's Ctrl+wheel: zooming in by 10% is a `deltaY` of -100 * ln 1.1, whatever the
     /// view's height, which WebKitGTK scales a GDK unit by (44 pixels in a view 300 high, 106 in one 1100 high).
@@ -1967,6 +2131,28 @@ mod tests {
         assert_eq!(out, [12, 1, 2, 255, 25, 1, 3, 128, 22, 1, 2, 255, 45, 1, 3, 128]);
         let outside = Bounds::new(point(DevicePixels(4), DevicePixels(3)), size(DevicePixels(2), DevicePixels(1)));
         assert_eq!(read_image(&image, outside, &mut out), None);
+    }
+
+    fn root(scheme: &str, authority: &str, path: &str) -> files::Resource {
+        files::Resource { scheme: scheme.into(), authority: authority.into(), path: path.into(), query: String::new() }
+    }
+
+    #[test]
+    fn a_view_trusts_the_hosts_of_its_local_resource_roots() {
+        let roots = [root("file", "", "/home/a/media"), root("file", "", "/home/a/out"), root("memfs", "my-host", "/")];
+        assert_eq!(resource_hosts(&roots), ["file+.vscode-resource.vscode-cdn.net", "memfs+my-002dhost.vscode-resource.vscode-cdn.net"]);
+        // A resource URL's host, as WebKit reads it from the page (`%2B` included), is one of them.
+        let requested = url::Url::parse("https://file%2B.vscode-resource.vscode-cdn.net/home/a/media/pre.js").expect("a resource URL");
+        assert!(resource_hosts(&roots).iter().any(|host| Some(host.as_str()) == requested.host_str()));
+        assert!(resource_hosts(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_view_trusts_local_resources_before_its_first_load() {
+        let hosts = resource_hosts(&[root("file", "", "/w"), root("memfs", "my-host", "/")]);
+        let steps = RefCell::new(Vec::new());
+        trust_then_load(&hosts, |host| steps.borrow_mut().push(format!("trust {host}")), || steps.borrow_mut().push("load".into()));
+        assert_eq!(steps.into_inner(), ["trust file+.vscode-resource.vscode-cdn.net", "trust memfs+my-002dhost.vscode-resource.vscode-cdn.net", "load"]);
     }
 
     fn loopback(last: u8, port: u16) -> SocketAddrV4 {
@@ -2100,6 +2286,95 @@ mod tests {
         let status = std::process::Command::new(std::env::current_exe().unwrap()).args([path.as_str(), "--exact", "--test-threads=1", "--nocapture"]).env("RSCODE_GTK_TEST", "1").status().unwrap();
         assert!(status.success(), "{path} under GTK: {status}");
         false
+    }
+
+    /// WebKit can change its cursor without changing a pixel. Only the webview's hitbox should get that cursor.
+    #[gpui::test]
+    fn a_webviews_cursor_follows_webkit_without_pixel_damage(cx: &mut gpui::TestAppContext) {
+        use gpui::{Bounds, CursorStyle, InteractiveElement, IntoElement, ParentElement, Styled, canvas, deferred, div, point, px, size};
+        use gtk::prelude::*;
+
+        if !in_gtk_child("a_webviews_cursor_follows_webkit_without_pixel_damage") {
+            return;
+        }
+        struct Page(super::View);
+        impl gpui::Render for Page {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let view = self.0.clone();
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.)));
+                let page = canvas(move |_, window, cx| super::place(&view, window, bounds, cx), |_, _, _, _| {}).size_full();
+                // A menu above the page, as in webview_panels.rs `over_webviews`.
+                let menu = div().absolute().top_0().left_0().size(px(25.)).occlude().cursor(CursorStyle::Crosshair);
+                div().size_full().child(page).child(deferred(menu).with_priority(2))
+            }
+        }
+        let view = super::Offscreen::new(webkit2gtk::WebView::new());
+        let target = view.web.window().unwrap();
+        let (_, cx) = cx.add_window_view(|_, _| Page(view.clone()));
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.simulate_mouse_move(point(px(50.), px(50.)), None, Modifiers::none());
+        let cursor = |cx: &gpui::VisualTestContext| cx.read(|app| app.debug_state()["windows"][0]["cursor_style"].clone());
+        for (name, expected) in [
+            (Some("text"), "IBeam"),
+            (None, "Arrow"),
+            (Some("pointer"), "PointingHand"),
+            (Some("nw-resize"), "ResizeUpLeftDownRight"),
+            (Some("se-resize"), "ResizeUpLeftDownRight"),
+            (Some("ne-resize"), "ResizeUpRightDownLeft"),
+            (Some("sw-resize"), "ResizeUpRightDownLeft"),
+        ] {
+            let shape = name.map(|name| gdk::Cursor::from_name(&target.display(), name).unwrap());
+            target.set_cursor(shape.as_ref());
+            view.state.borrow_mut().damage = None;
+            cx.cx.update(super::upload_painted);
+            cx.run_until_parked();
+            assert_eq!(cursor(cx), expected, "{name:?}");
+        }
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        assert_eq!(cursor(cx), "Crosshair");
+        cx.simulate_mouse_move(point(px(150.), px(50.)), None, Modifiers::none());
+        assert!(cursor(cx).is_null());
+    }
+
+    /// rscode#1332: GTK hears nothing of a lost PRIMARY, for which WebKit collapses the page's selection, and still
+    /// hears of a lost CLIPBOARD. The events go to a window of the test's own, which claims neither selection: a claim
+    /// would replace what the developer has copied.
+    #[test]
+    fn a_lost_primary_selection_leaves_the_pages_selection() {
+        use gtk::glib::translate::ToGlibPtr;
+        use gtk::prelude::*;
+        use gtk::{gdk, glib};
+
+        if !in_gtk_child("a_lost_primary_selection_leaves_the_pages_selection") {
+            return;
+        }
+        super::keep_selections_without_primary();
+        // GTK's clipboard learns of a loss by this signal of its owner widget, and then runs WebKit's clear callback.
+        let owner = gtk::Window::new(gtk::WindowType::Toplevel);
+        let losses = std::rc::Rc::new(std::cell::Cell::new(0));
+        let heard = losses.clone();
+        owner.connect_selection_clear_event(move |_, _| {
+            heard.set(heard.get() + 1);
+            glib::Propagation::Stop
+        });
+        owner.realize();
+        let window = owner.window().unwrap();
+        let hears_loss = |selection: gdk::Atom| {
+            let before = losses.get();
+            // SAFETY: a new selection event, filled through its union member; it owns the window reference, and GDK
+            // copies what it queues.
+            unsafe {
+                let event = gdk::ffi::gdk_event_new(gdk::ffi::GDK_SELECTION_CLEAR);
+                (*event).selection.window = window.to_glib_full();
+                (*event).selection.selection = selection.to_glib_none().0;
+                gdk::ffi::gdk_event_put(event);
+                gdk::ffi::gdk_event_free(event);
+            }
+            while glib::MainContext::default().iteration(false) {}
+            losses.get() > before
+        };
+        assert!(!hears_loss(gdk::SELECTION_PRIMARY));
+        assert!(hears_loss(gdk::SELECTION_CLIPBOARD));
     }
 
     /// A view on an anchor at `position` in an X window of its own, with GPUI's XCB connection played by `connection`.

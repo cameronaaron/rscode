@@ -162,6 +162,10 @@ jobs:
       - run: |
           test -f upstream/src/vs/workbench/contrib/webview/browser/pre/index.html
           bun test port/tools/build/webview-paste.test.ts
+      # Ubuntu 24.04 blocks unprivileged user namespaces, and the inotify watch limit tests pass without running there.
+      - run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          unshare -r true
       - name: Install the Zed extension fixture target
         working-directory: native
         run: rustup target add wasm32-wasip2

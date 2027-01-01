@@ -167,11 +167,18 @@ impl Workbench {
     fn run_handler(&mut self, id: &str, handler: &Handler, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let announced = crate::editor::ANNOUNCES_CURSOR_CHANGE.contains(&id);
         let before = self.editors.active().filter(|_| announced).map(|editor| editor.selections.clone());
+        let notifications_before = self.notifications.generation();
         let outcome = handler(self, args, window, cx);
         if let Some(before) = before
             && let Some(message) = self.editors.active().and_then(|editor| editor.cursor_change_announcement(&before))
         {
             self.aria_status(&message);
+        }
+        // A handler that only added a notification (a failed settings write, say) may not notify itself, and
+        // a queued toast or an open center shows it only when the workbench renders: wake it here, for every
+        // command path alike. The generation also moves when a notification replaces another in the center.
+        if self.notifications.generation() != notifications_before {
+            cx.notify();
         }
         outcome
     }

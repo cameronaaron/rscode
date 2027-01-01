@@ -17,6 +17,9 @@
 		"rscode/editor/comment": {
 			"blockCommentLines": "Veksle blokkommentar rundt linjer"
 		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Kunne ikke kopiere bildet til utklippstavlen."
+		},
 		"rscode/update": {
 			"downloadCanceled": "Nedlastingen ble avbrutt",
 			"downloadFailed": "Kunne ikke laste ned oppdateringen: {0}",

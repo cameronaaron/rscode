@@ -30,8 +30,6 @@ pub(super) struct Reported {
     selection: Option<String>,
     /// The command whose start was sent, so a double event is sent once (`currentCommand`).
     executing: Option<Command>,
-    /// The executing command's output, for `ITerminalCommandDto.output`.
-    output: String,
 }
 
 /// Stores the newest collections handed over, if any. The storage is locked before the value is taken, so the writes
@@ -440,6 +438,9 @@ impl Workbench {
         let supports_execute_command = !instance.launch.is_feature_terminal;
         let shell_type = instance.shell_type;
         let cwd = instance.shell_integration.cwd().map(str::to_owned);
+        // `process` has already added the chunk's finished commands, in the order of their events.
+        let finishes = processed.shell_events.iter().filter(|event| matches!(event, ShellEvent::CommandFinished(_))).count();
+        let mut finished = instance.commands.len() - finishes;
         for event in processed.shell_events {
             match event {
                 ShellEvent::CommandDetectionAdded => {
@@ -460,24 +461,20 @@ impl Workbench {
                         continue;
                     }
                     reported.executing = Some(command.clone());
-                    reported.output.clear();
                     let args = vec![json!(id), json!(supports_execute_command), json!(command.command_line), json!(command.confidence), json!(command.is_trusted), json!(command.cwd)];
                     self.host.send("ExtHostTerminalShellIntegration", "$shellExecutionStart", args);
                 }
-                ShellEvent::ExecutionData(data) => {
-                    self.terminal_view.host.reported.entry(id).or_default().output.push_str(&data);
-                    self.host.send("ExtHostTerminalShellIntegration", "$shellExecutionData", vec![json!(id), json!(data)]);
-                }
+                ShellEvent::ExecutionData(data) => self.host.send("ExtHostTerminalShellIntegration", "$shellExecutionData", vec![json!(id), json!(data)]),
                 ShellEvent::CommandFinished(command) => {
-                    let reported = self.terminal_view.host.reported.entry(id).or_default();
-                    reported.executing = None;
-                    let output = std::mem::take(&mut reported.output);
+                    self.terminal_view.host.reported.entry(id).or_default().executing = None;
                     let args = vec![json!(id), json!(command.command_line), json!(command.confidence), json!(command.is_trusted), json!(command.exit_code)];
                     self.host.send("ExtHostTerminalShellIntegration", "$shellExecutionEnd", args);
                     if self.terminal_view.host.command_events {
+                        let output = self.terminal_view.instance(id).map(|instance| &instance.commands[finished].output);
                         let dto = json!({ "commandLine": command.command_line, "cwd": command.cwd, "exitCode": command.exit_code, "output": output });
                         self.host.send("ExtHostTerminalService", "$acceptDidExecuteCommand", vec![json!(id), dto]);
                     }
+                    finished += 1;
                 }
             }
         }

@@ -417,6 +417,13 @@ fn save_as_to_a_missing_file_with_a_placeholder(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(&new).unwrap(), "one");
     assert_eq!(save_as(&late, &|| std::fs::write(&late, "late").unwrap(), cx), (false, None));
     assert_eq!(std::fs::read_to_string(&late).unwrap(), "late");
+    let epoch = dir.join("epoch.txt");
+    let created = || {
+        std::fs::write(&epoch, "another writer").unwrap();
+        std::fs::File::options().write(true).open(&epoch).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    };
+    assert_eq!(save_as(&epoch, &created, cx), (false, None));
+    assert_eq!(std::fs::read_to_string(&epoch).unwrap(), "another writer");
     for (folder, created, left) in [("retry", None, "one"), ("conflict", Some("someone else's"), "someone else's"), ("empty", Some(""), "")] {
         let target = dir.join(folder).join("b.txt");
         assert_eq!(save_as(&target, &|| (), cx), (false, None), "{folder}");

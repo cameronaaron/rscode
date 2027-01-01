@@ -160,13 +160,15 @@ runs:
       run: |
         git ls-files -z native/vendor | xargs -0 touch -t 200001010000
         touch -t 200001020000 native/vendor/khronos-egl/Cargo.toml
+    # With the crates built on them (gpui_platform, wgpu): rust-cache does not save again when only native/vendor changes, and
+    # its older copies would then be rebuilt in every run.
     - id: vendored
       if: inputs.rust-cache-job != ''
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
-          native/target/debug/build/gpui
-          native/target/debug/build/gpui_platform_*
+          native/target/debug/build/gpui*
+          native/target/debug/build/wgpu*
           native/target/debug/build/khronos-egl
           native/target/debug/build/notify
           native/target/debug/build/onig
@@ -176,8 +178,8 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
-          native/target/debug/build/gpui
-          native/target/debug/build/gpui_platform_*
+          native/target/debug/build/gpui*
+          native/target/debug/build/wgpu*
           native/target/debug/build/khronos-egl
           native/target/debug/build/notify
           native/target/debug/build/onig

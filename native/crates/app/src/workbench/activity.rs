@@ -65,6 +65,8 @@ pub(super) enum CompositeProgress {
 /// The progress bar of a container (`withPaneCompositeProgress`) or of a view (`withViewProgress`), by its id.
 struct ScopedProgress {
     scope: String,
+    /// The count of the bars started before it: the latest one shows.
+    order: u64,
     state: CompositeProgress,
     /// `ProgressBar.show(delay)`: hidden until `options.delay` passes.
     visible: bool,
@@ -74,6 +76,8 @@ struct ScopedProgress {
 pub(super) struct Activities {
     progress: HashMap<u64, ProgressActivity>,
     bars: HashMap<u64, ScopedProgress>,
+    /// The bars started, by an extension or by the workbench itself.
+    started: u64,
 }
 
 /// compositeBarActions.ts `getVisibleBadges` and `updateActivity`: progress wins over icons, icons over numbers (the
@@ -245,7 +249,7 @@ impl Workbench {
 
     /// `showOnActivityBar` and `withCompositeProgress` for `$startProgress` at a view container or view location
     /// (Explorer, Source Control, Extensions, or an id): the badge, and the progress bar of the container or the view.
-    pub(crate) fn start_activity_progress(&mut self, handle: u64, location: &Value, delay: Option<u64>, total: Option<f64>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_activity_progress(&mut self, handle: u64, location: &Value, delay: Option<u64>, total: Option<f64>, cx: &mut Context<Self>) {
         let (container, scope) = match location {
             Value::Number(number) => match number.as_u64() {
                 Some(1) => ("workbench.view.explorer".to_owned(), "workbench.view.explorer".to_owned()),
@@ -264,9 +268,10 @@ impl Workbench {
             Some(total) => CompositeProgress::Discrete { total, worked: 0. },
             None => CompositeProgress::Infinite { after_discrete: false },
         };
-        self.activities.bars.insert(handle, ScopedProgress { scope, state, visible: delay.is_none() });
+        self.activities.started += 1;
+        self.activities.bars.insert(handle, ScopedProgress { scope, order: self.activities.started, state, visible: delay.is_none() });
         if let Some(delay) = delay {
-            cx.spawn_in(window, async move |workbench, cx| {
+            cx.spawn(async move |workbench, cx| {
                 cx.background_executor().timer(Duration::from_millis(delay)).await;
                 let _ = workbench.update(cx, |workbench, cx| {
                     if let Some(bar) = workbench.activities.bars.get_mut(&handle) {
@@ -279,7 +284,7 @@ impl Workbench {
         }
         self.activities.progress.insert(handle, ProgressActivity { container, shown: None });
         let delay = delay.map_or(PROGRESS_DELAY, Duration::from_millis);
-        cx.spawn_in(window, async move |workbench, cx| {
+        cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(delay).await;
             let _ = workbench.update(cx, |workbench, cx| {
                 let now = cx.background_executor().now();
@@ -290,6 +295,15 @@ impl Workbench {
             });
         })
         .detach();
+    }
+
+    /// `withProgress({ location })` of the workbench's own work, and its handle for `end_activity_progress`: above the
+    /// extension host's handles, which count from 0.
+    pub(super) fn start_own_progress(&mut self, location: &Value, cx: &mut Context<Self>) -> u64 {
+        let handle = (1 << 63) | self.activities.started;
+        self.start_activity_progress(handle, location, None, None, cx);
+        cx.notify();
+        handle
     }
 
     /// `withCompositeProgress` `updateProgress` for a reported step: an increment works the discrete bar, starting one
@@ -308,7 +322,7 @@ impl Workbench {
     /// The 2px `progressBar.background` bar of the latest shown progress at `scope`, a container or view id: worked
     /// of total (progressbar.ts `worked`), else the infinite bit. The caller places it.
     pub(super) fn scoped_progress_bar(&self, scope: &str) -> Option<Div> {
-        let (_, progress) = self.activities.bars.iter().filter(|(_, bar)| bar.visible && bar.scope == scope).max_by_key(|(handle, _)| **handle)?;
+        let progress = self.activities.bars.values().filter(|bar| bar.visible && bar.scope == scope).max_by_key(|bar| bar.order)?;
         Some(self.progress_bar(progress.state, "scoped-progress").debug_selector(|| "scoped-progress-bar".into()))
     }
 
@@ -324,7 +338,7 @@ impl Workbench {
     }
 
     /// The progress ended: its bar goes (`done`), an unshown badge goes, a shown one after its minimum time.
-    pub(crate) fn end_activity_progress(&mut self, handle: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn end_activity_progress(&mut self, handle: u64, cx: &mut Context<Self>) {
         if self.activities.bars.remove(&handle).is_some() {
             cx.notify();
         }
@@ -334,7 +348,7 @@ impl Workbench {
             return;
         };
         let remaining = (shown + PROGRESS_MIN_TIME).saturating_duration_since(cx.background_executor().now());
-        cx.spawn_in(window, async move |workbench, cx| {
+        cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(remaining).await;
             let _ = workbench.update(cx, |workbench, cx| {
                 workbench.activities.progress.remove(&handle);

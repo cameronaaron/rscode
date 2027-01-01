@@ -273,3 +273,80 @@ fn four_clicks_select_everything_and_keep_the_viewport(cx: &mut TestAppContext) 
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// toggleRenderWhitespace.ts: a Set Render Whitespace action whose settings write fails tells the user, instead of
+/// leaving the setting unchanged in silence.
+#[gpui::test]
+fn a_failed_render_whitespace_write_notifies_the_user(cx: &mut TestAppContext) {
+    let (workbench, cx, _host, dir) = open(cx, "render-whitespace-write-error", "");
+    let user = std::env::temp_dir().join(format!("code-gpui-goto-render-whitespace-write-error-{}-data", std::process::id())).join("User");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("settings.json"), "{ not json").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("editor.action.renderWhitespace.all", vec![], window, cx)));
+    cx.run_until_parked();
+    let (setting, errors) = workbench.read_with(cx, |workbench, _| {
+        let errors: Vec<(String, Vec<String>)> = workbench
+            .notifications
+            .model
+            .items
+            .iter()
+            .filter(|item| item.severity == crate::notifications::Severity::Error)
+            .map(|item| (item.message.raw.clone(), item.primary.iter().map(|action| action.id.clone()).collect()))
+            .collect();
+        (workbench.setting("editor.renderWhitespace"), errors)
+    });
+    assert_ne!(setting, json!("all"), "the failed write leaves the setting unchanged");
+    assert!(
+        errors.iter().any(|(message, actions)| message.starts_with("Unable to write into user settings.") && actions == &["workbench.action.openSettingsJson"]),
+        "the write failure is notified with a way to open user settings: {errors:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(user.parent().unwrap());
+}
+
+/// configurationEditing.ts `onError`: a filesystem failure writing settings is a plain error notification, with no
+/// Open Settings action; that action belongs to invalid configuration only (`onInvalidConfigurationError`).
+#[gpui::test]
+fn a_filesystem_settings_write_error_has_no_open_settings_action(cx: &mut TestAppContext) {
+    let (workbench, cx, _host, dir) = open(cx, "render-whitespace-fs-error", "");
+    let user = std::env::temp_dir().join(format!("code-gpui-goto-render-whitespace-fs-error-{}-data", std::process::id())).join("User");
+    std::fs::create_dir_all(user.join("settings.json")).unwrap();
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("editor.action.renderWhitespace.all", vec![], window, cx)));
+    cx.run_until_parked();
+    let errors = workbench.read_with(cx, |workbench, _| {
+        workbench
+            .notifications
+            .model
+            .items
+            .iter()
+            .filter(|item| item.severity == crate::notifications::Severity::Error)
+            .map(|item| (item.message.raw.clone(), item.primary.iter().map(|action| action.id.clone()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        errors.iter().any(|(message, actions)| message.starts_with("Error while writing to") && actions.is_empty()),
+        "the filesystem failure is a plain error with no Open Settings action: {errors:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(user.parent().unwrap());
+}
+
+/// A terminal suggest command whose settings write fails shows its error toast at once: the handler does not
+/// notify the workbench itself, so the command path wakes the render that turns the queued toast visible.
+#[gpui::test]
+fn a_failed_terminal_suggest_write_shows_its_toast(cx: &mut TestAppContext) {
+    let (workbench, cx, _host, dir) = open(cx, "terminal-suggest-write-error", "");
+    let user = std::env::temp_dir().join(format!("code-gpui-goto-terminal-suggest-write-error-{}-data", std::process::id())).join("User");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("settings.json"), "{ not json").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.terminal.changeSelectionModeAlways", vec![], window, cx)));
+    cx.run_until_parked();
+    let (shown, errors) = workbench.read_with(cx, |workbench, _| {
+        let errors = workbench.notifications.model.items.iter().filter(|item| item.severity == crate::notifications::Severity::Error).count();
+        (workbench.notifications.toasts_visible(), errors)
+    });
+    assert!(errors > 0, "the failed write is notified");
+    assert!(shown, "the error toast shows without waiting for a later render");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(user.parent().unwrap());
+}

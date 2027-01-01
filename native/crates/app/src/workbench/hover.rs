@@ -294,6 +294,7 @@ enum LinkTitle {
 struct ShownHover {
     target: HoverTarget,
     text: String,
+    has_markdown_link: bool,
     fade_in: bool,
     serial: usize,
     /// `IHoverOptions.trapFocus`: Tab stays in the hover.
@@ -558,7 +559,8 @@ impl Workbench {
         if let HoverContent::TreeItem { view, handle } = &target.content {
             self.resolve_tree_item_hover(view, handle.clone(), target.id.clone(), window, cx);
         }
-        self.hovers.shown = Some(ShownHover { target, text, fade_in, serial: self.hovers.shown_count, trap_focus: false, return_focus: None, focused_link: None, hovered_link: 0, link_title: None, last_scroll_y: Cell::default(), measured: Rc::default(), scroll: ScrollHandle::new() });
+        let has_markdown_link = markdown_has_link(&target.content, &text);
+        self.hovers.shown = Some(ShownHover { target, text, has_markdown_link, fade_in, serial: self.hovers.shown_count, trap_focus: false, return_focus: None, focused_link: None, hovered_link: 0, link_title: None, last_scroll_y: Cell::default(), measured: Rc::default(), scroll: ScrollHandle::new() });
         cx.notify();
     }
 
@@ -579,6 +581,7 @@ impl Workbench {
         shown.hovered_link = 0;
         shown.link_title = None;
         shown.measured = Rc::default();
+        shown.has_markdown_link = markdown_has_link(&content, &text);
         shown.text = text;
         shown.target.content = content.clone();
         self.hovers.last = Some(shown.target.clone());
@@ -823,8 +826,9 @@ impl Workbench {
             .when(measuring, |panel| panel.invisible())
             .when(!measuring, |panel| panel.w(px(size.width)))
             .when(!update && !measuring, |panel| panel.h(px(size.height)))
-            // The wheel over a scrolling hover moves its contents, not what is under it.
+            // Only a scrolling hover takes the wheel. Short linked hovers shield their links from covered targets.
             .when(scrolls, |panel| panel.occlude())
+            .when(!scrolls && !measuring && hover.has_markdown_link, |panel| panel.block_mouse_except_scroll())
             .px(px(padding_x))
             .py(px(PADDING_Y))
             .border_1()
@@ -1141,6 +1145,11 @@ fn section_values(markdown: &Value) -> Vec<&Value> {
         Value::Array(sections) => sections.iter().filter(|section| !crate::markdown::is_empty(section)).collect(),
         _ => vec![markdown],
     }
+}
+
+/// hoverWidget.ts checks the raw Markdown for these link markers when deciding hideOnHover.
+fn markdown_has_link(content: &HoverContent, text: &str) -> bool {
+    matches!(content, HoverContent::Markdown(_)) && (text.contains("](") || text.contains("</a>"))
 }
 
 fn markdown_value(markdown: &Value) -> String {

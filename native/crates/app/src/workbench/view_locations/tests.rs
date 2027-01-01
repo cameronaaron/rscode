@@ -571,7 +571,7 @@ fn a_moved_container_tab_shows_its_progress_badge(cx: &mut TestAppContext) {
     let extensions = crate::workbench::extensions_view::VIEWLET_ID;
     workbench.update_in(cx, |workbench, window, cx| {
         drop(workbench.execute_command(&format!("moveViewContainerTo{}", location_code(Part::Panel)), vec![json!(extensions)], window, cx));
-        workbench.start_activity_progress(1, &json!(5), None, None, window, cx);
+        workbench.start_activity_progress(1, &json!(5), None, None, cx);
     });
     cx.executor().advance_clock(std::time::Duration::from_millis(400));
     cx.run_until_parked();

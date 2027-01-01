@@ -315,6 +315,7 @@ impl Workbench {
         match change {
             ScmChange::None => return Outcome::done(),
             ScmChange::Registered(handle) => self.scm_registered(handle, args.get(6).cloned().unwrap_or(Value::Null), cx),
+            ScmChange::HistoryProviderChanged(handle) => self.scm_graph.invalidate_provider(handle),
             ScmChange::Changed => {}
         }
         if method == "$spliceResourceStates" {

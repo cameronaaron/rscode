@@ -14,6 +14,7 @@ use super::Workbench;
 use super::hover::{HoverContent, HoverOptions};
 use super::markdown_view::MarkdownStyle;
 use super::opener::{OpenOptions, Target};
+use super::scm_view::ROW_HEIGHT;
 use crate::commands::Outcome;
 use crate::contextkey::Expr;
 use crate::custom_tree::{Collapsible, CustomTree, DragAndDrop, TreeItem};
@@ -596,6 +597,24 @@ impl Workbench {
         self.fetch_missing_children(cx);
     }
 
+    /// The most height the list of view `id` has in this frame. Only the side bar always lays out its panes first: a panel
+    /// draws a lone view without (`panel_container_content`), whose last pane layout may be smaller than the list.
+    pub(super) fn view_list_height(&self, id: &str, window: &Window) -> f32 {
+        let part = self.movable_view(id).map(|view| self.container_location(self.view_container(&view)));
+        if part == Some(super::layout::Part::SideBar) { self.pane_body_height(id, window) } else { f32::from(window.viewport_size().height) }
+    }
+
+    /// listView.ts `getRenderRange`: which of the `count` rows of `ROW_HEIGHT` to build in list `list` of view `id`, with
+    /// `above` of other content over them.
+    pub(super) fn rows_in_view(&self, list: &'static str, id: &str, above: f32, count: usize, window: &Window) -> std::ops::Range<usize> {
+        let height = self.view_list_height(id, window);
+        let view = self.list_view_range(list, height);
+        // A list that lost rows stays scrolled past its end until it is laid out, so its last page is built too.
+        let start = (view.start - above).min(count as f32 * ROW_HEIGHT - height);
+        let first = (start / ROW_HEIGHT).max(0.) as usize;
+        first.min(count)..((view.end / ROW_HEIGHT).ceil() as usize).min(count)
+    }
+
     /// The pane of a contributed view: its title (the view's `name`, or `TreeView.title`), title actions, message
     /// and rows.
     pub(super) fn tree_view_pane(&self, id: &'static str, window: &Window, cx: &mut Context<Self>) -> super::view_panes::ViewPane {
@@ -634,10 +653,15 @@ impl Workbench {
         let active: Vec<usize> = tree_rows.iter().enumerate().filter(|(_, (item, _))| tree.selection.contains(&item.handle) || tree.focus.as_ref() == Some(&item.handle)).map(|(index, _)| index).collect();
         let group = gpui::SharedString::from(format!("tree-body-{id}"));
         let guides = self.tree_guides_in_group(group.clone(), depths, &active);
+        // The message scrolls with the rows. When its height changes, `list_scroll_layer` draws again.
+        let message_height = message.as_ref().and_then(|_| self.scrollable_handle(id).bounds_for_item(0)).map_or(0., |bounds| f32::from(bounds.size.height));
+        let count = tree_rows.len();
+        let shown = self.rows_in_view(id, id, message_height, count, window);
+        let space = |rows: usize| (rows > 0).then(|| div().h(px(rows as f32 * ROW_HEIGHT)).flex_none());
         // `.monaco-tl-row` starts at the 4px row margin, its guides 16px further (TreeGuides adds 3px to the inset).
-        let rows: Vec<AnyElement> = tree_rows.into_iter().enumerate().map(|(index, (item, depth))| div().relative().child(self.tree_row(id, tree, item, depth, index, focused, window, cx)).children(guides.row(index, 4.)).into_any_element()).collect();
+        let rows: Vec<AnyElement> = tree_rows.into_iter().enumerate().take(shown.end).skip(shown.start).map(|(index, (item, depth))| div().relative().child(self.tree_row(id, tree, item, depth, index, focused, &context, cx)).children(guides.row(index, 4.)).into_any_element()).collect();
         // treeView.ts `updateContentAreas`: a message over an empty tree makes the view's node the focus target, outlined.
-        let outlined = focused && message.is_some() && rows.is_empty();
+        let outlined = focused && message.is_some() && count == 0;
         let body = div()
             .id(id)
             .group(group)
@@ -646,7 +670,9 @@ impl Workbench {
             .flex()
             .flex_col()
             .children(message)
+            .children(space(shown.start))
             .children(rows)
+            .children(space(count - shown.end))
             .when(outlined, |body| body.child(self.focus_outline().debug_selector(move || format!("tree-view-outline-{id}"))))
             .can_drop(move |dragged, _, _| dragged.downcast_ref::<DraggedTreeItems>().is_some_and(|dragged| accepts_drop(id, controller.as_ref(), dragged)))
             .on_drop(cx.listener(move |workbench, dragged: &DraggedTreeItems, _, cx| workbench.drop_tree_items(id, None, dragged, cx)));
@@ -722,14 +748,13 @@ impl Workbench {
             })
     }
 
-    fn tree_row(&self, id: &'static str, tree: &CustomTree, item: &TreeItem, depth: usize, index: usize, focused: bool, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn tree_row(&self, id: &'static str, tree: &CustomTree, item: &TreeItem, depth: usize, index: usize, focused: bool, context: &crate::contextkey::KeyContext, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let foreground = self.foreground_or("sideBar.foreground");
         let handle = item.handle.clone();
         let selected = tree.selection.contains(&handle);
         let is_focus = focused && tree.focus.as_ref() == Some(&handle);
         let expanded = tree.expanded.contains(&handle);
-        let mut context = self.key_context(window);
-        context.insert("view".into(), json!(id));
+        let mut context = context.clone();
         context.insert("viewItem".into(), item.dto["contextValue"].clone());
         // treeView.ts `TreeViewItemHandleArg`, revived by the host into the extension's element.
         let args = vec![json!({ "$treeViewId": id, "$treeItemHandle": handle })];
@@ -754,7 +779,7 @@ impl Workbench {
         let label = self.tree_item_label(item);
         // `description: true`: the resource's folder as the label service shows it, relative to the workspace.
         let description = match item.dto["description"] {
-            Value::Bool(true) => super::host_requests::uri_parts(&item.dto["resourceUri"]).ok().and_then(|(_, path)| path.parent().map(|folder| crate::quick_input::path_label(folder, self.workspace()))),
+            Value::Bool(true) => resource_path(&item.dto["resourceUri"]).and_then(|path| path.parent().map(|folder| crate::quick_input::path_label(folder, self.workspace()))),
             _ => item.description(),
         };
         let clicked = handle.clone();
@@ -784,7 +809,7 @@ impl Workbench {
             }))
             .group(row_id.clone())
             .relative()
-            .h(px(22.))
+            .h(px(ROW_HEIGHT))
             .mx(px(self.pane_row_inset()))
             .pl(px(11. + self.tree_indent() * depth as f32))
             .pr(px(12.))
@@ -829,7 +854,7 @@ impl Workbench {
     }
 
     fn tree_item_icon(&self, item: &TreeItem, foreground: gpui::Rgba) -> Option<Div> {
-        let resource = super::host_requests::uri_parts(&item.dto["resourceUri"]).ok().map(|(_, path)| path);
+        let resource = resource_path(&item.dto["resourceUri"]);
         match item.theme_icon() {
             Some("file" | "folder") | None if item.dto["icon"].is_null() => {
                 // a `folder` or `file` theme icon without a resource (a group of servers) is the codicon.
@@ -1063,6 +1088,20 @@ impl Workbench {
         self.fetch_missing_children(cx);
         cx.notify();
     }
+}
+
+/// The path of an item's resource as its icon and its folder read it (getIconClasses.ts, resources.ts `dirname`): the
+/// URI's path, without the query and the fragment a model's path keeps (`uri_parts`).
+fn resource_path(uri: &Value) -> Option<std::path::PathBuf> {
+    let (scheme, path) = super::host_requests::uri_parts(uri).ok()?;
+    if scheme == "file" {
+        return Some(path);
+    }
+    let part = |key: &str| uri[key].as_str().unwrap_or_default();
+    Some(match (part("authority"), part("path")) {
+        ("", path) => path.into(),
+        (authority, path) => format!("//{authority}{path}").into(),
+    })
 }
 
 /// The file an icon URI (`UriComponents`) names: a file URI's `path` is `/c:/dir/icon.svg` on Windows, not a path the

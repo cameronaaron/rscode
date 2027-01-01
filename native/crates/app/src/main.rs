@@ -415,6 +415,8 @@ fn main() -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&socket);
     }
     exthost::wait_for_exits();
+    // What the extensions stored in `deactivate`.
+    storage::flush_all();
     Ok(())
 }
 
@@ -949,6 +951,7 @@ fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui:
     cx.observe_window_appearance(window, |workbench, _, cx| workbench.host_color_scheme_changed(cx)).detach();
     workbench.sync_app_icon();
     workbench.apply_proxy_settings();
+    workbench.apply_extensions_request_timeout();
     let window_logs = exthost::session::window_logs_path(&user_data);
     workbench.register_window_log(window_logs.join("renderer.log"));
     let home = home_dir().unwrap_or_default();

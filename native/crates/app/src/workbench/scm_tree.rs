@@ -341,14 +341,23 @@ fn push_children(folder: &Folder, path: PathBuf, depth: usize, paths: &[PathBuf]
     let mut folders: Vec<&(String, Folder)> = folder.folders.iter().collect();
     folders.sort_by(|a, b| compare_file_names(&a.0, &b.0));
     for (name, child) in folders {
-        let mut label = name.clone();
         let mut child_path = path.join(name);
+        // PathIterator skips the leading separator. Keep it in the path used for folder actions.
+        if name == std::path::MAIN_SEPARATOR_STR {
+            push_children(child, child_path, depth, paths, compact, collapsed, rows);
+            continue;
+        }
+        let mut label = name.clone();
         let mut node = child;
         // compressedObjectTreeModel.ts: a folder whose only child is a folder joins it.
-        while compact && node.resources.is_empty() && node.folders.len() == 1 {
+        while node.resources.is_empty() && node.folders.len() == 1 {
             let (next_name, next) = &node.folders[0];
-            label = format!("{label}/{next_name}");
-            child_path = child_path.join(next_name);
+            // A Windows drive and its root separator belong to the same row even without compression.
+            if next_name != std::path::MAIN_SEPARATOR_STR {
+                if !compact { break; }
+                label = format!("{label}/{next_name}");
+            }
+            child_path.push(next_name);
             node = next;
         }
         rows.push(TreeRow::Folder { path: child_path.clone(), label, depth });
@@ -392,6 +401,33 @@ mod tests {
         );
         let collapsed = tree_rows(Path::new("/r"), &paths, true, &|path| path == Path::new("lib"));
         assert_eq!(collapsed.len(), 5);
+    }
+
+    /// mainThreadSCM.ts uses URI.file('/') for a provider without rootUri. PathIterator skips leading separators.
+    #[test]
+    fn a_provider_without_a_root_shows_only_named_folders() {
+        let paths = [PathBuf::from("/a.ts"), PathBuf::from("/src/b.ts")];
+        for compact in [false, true] {
+            let rows = tree_rows(Path::new(""), &paths, compact, &|_| false);
+            assert_eq!(rows, [
+                TreeRow::Folder { path: "/src".into(), label: "src".into(), depth: 0 },
+                TreeRow::Resource { index: 1, depth: 1 },
+                TreeRow::Resource { index: 0, depth: 0 },
+            ]);
+            let collapsed = tree_rows(Path::new(""), &paths, compact, &|path| path == Path::new("/src"));
+            assert_eq!(collapsed, [rows[0].clone(), rows[2].clone()]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_provider_without_a_root_keeps_drive_paths_absolute() {
+        let paths = [PathBuf::from("c:/src/a.ts"), PathBuf::from("d:/src/b.ts")];
+        let rows = tree_rows(Path::new(""), &paths, false, &|_| false);
+        assert_eq!(rows[0], TreeRow::Folder { path: "c:/".into(), label: "c:".into(), depth: 0 });
+        assert_eq!(rows[1], TreeRow::Folder { path: "c:/src".into(), label: "src".into(), depth: 1 });
+        let compact = tree_rows(Path::new(""), &paths, true, &|_| false);
+        assert_eq!(compact[2], TreeRow::Folder { path: "d:/src".into(), label: "d:/src".into(), depth: 0 });
     }
 
     /// resourceTree.test.ts: deleting a child does not remove a folder that has its own element.

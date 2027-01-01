@@ -494,6 +494,38 @@ fn a_folder_theme_icon_without_a_resource_draws_the_codicon(cx: &mut TestAppCont
     assert!(drawn(json!({ "themeIcon": { "id": "file" } }), cx));
 }
 
+/// getIconClasses.ts names a file by its URI's path alone: a revision's query, whose own paths hold a `/`, leaves the
+/// file its extension's icon.
+#[gpui::test]
+fn a_resource_with_a_query_draws_its_files_icon(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = workbench_with("query-icon", cx);
+    let dir = std::env::temp_dir().join(format!("rscode-tree-view-{}-query-icon-theme", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // No `file` icon: only a name that ends in `.py` draws one.
+    let icons = json!({ "iconDefinitions": { "python": { "iconPath": "./python.svg" } }, "fileExtensions": { "py": "python" } });
+    std::fs::write(dir.join("icons.json"), icons.to_string()).unwrap();
+    let theme = exthost::scan::ScannedExtension { id: "test.icons".into(), location: dir.clone(), description: json!({ "contributes": { "iconThemes": [{ "id": "python-only", "path": "./icons.json" }] } }).into() };
+    workbench.update(cx, |workbench, _| workbench.file_icons = Some(crate::file_icons::FileIconTheme::load(&[theme], "python-only").unwrap()));
+    let foreground = gpui::rgba(0xffffffff);
+    let drawn = |resource: Value, cx: &mut VisualTestContext| {
+        let item = crate::custom_tree::TreeItem { handle: "a".into(), parent: None, collapsible: crate::custom_tree::Collapsible::None, dto: json!({ "resourceUri": resource }), resolved: false };
+        workbench.read_with(cx, |workbench, _| workbench.tree_item_icon(&item, foreground).is_some())
+    };
+    let query = r#"{"ref":"4f1c","repoPath":"/repo"}"#;
+    assert!(drawn(json!({ "scheme": "file", "path": "/repo/section.py" }), cx));
+    assert!(drawn(json!({ "scheme": "gitlens", "path": "/repo/section.py", "query": query }), cx), "without an authority");
+    assert!(drawn(json!({ "scheme": "gitlens", "authority": "4f1c", "path": "/repo/section.py", "query": query }), cx), "with an authority");
+    assert!(!drawn(json!({ "scheme": "gitlens", "path": "/repo/section", "query": "from=section.py" }), cx), "the query names no file");
+    assert!(drawn(json!({ "scheme": "file", "path": "/repo/section?old.py", "query": "old.py" }), cx), "a file's name can hold a `?`");
+    // `description: true` shows the folder of the same path.
+    let folder = super::resource_path(&json!({ "scheme": "gitlens", "path": "/repo/src/section.py", "query": query })).unwrap();
+    assert_eq!(folder.parent(), Some(Path::new("/repo/src")));
+    // A notebook cell's fragment follows its query.
+    let cell = super::resource_path(&json!({ "scheme": "vscode-notebook-cell", "path": "/repo/src/section.ipynb", "query": query, "fragment": "W0sZmlsZQ" })).unwrap();
+    assert_eq!(cell, Path::new("/repo/src/section.ipynb"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// treeView.ts `URI.revive(icon)`: a file icon URI is opened through its `fsPath`, other schemes keep their `path`.
 #[test]
 fn a_file_icon_uri_is_opened_through_its_fs_path() {
@@ -506,4 +538,191 @@ fn a_file_icon_uri_is_opened_through_its_fs_path() {
     }
     assert_eq!(super::icon_file_path(&json!({ "scheme": "https", "path": "/icon.svg" })).unwrap(), "/icon.svg");
     assert_eq!(super::icon_file_path(&json!({ "scheme": "file" })), None);
+}
+
+/// A repeatable sequence of numbers below `limit` (xorshift).
+fn random(mut seed: u32) -> impl FnMut(usize) -> usize {
+    move |limit| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize % limit
+    }
+}
+
+fn show_roots(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext, count: usize) {
+    workbench.update(cx, |workbench, cx| {
+        let tree = workbench.tree_views.trees.get_mut(VIEW).unwrap();
+        tree.set_children(None, (0..count).map(|index| item(&format!("r{index}"), None, 1)).collect());
+        for index in 0..count {
+            tree.set_children(Some(&format!("r{index}")), (0..5).map(|child| item(&format!("r{index}/{child}"), Some(&format!("r{index}")), 0)).collect());
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn scroll_tree(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext, top: f32) {
+    workbench.update(cx, |workbench, cx| workbench.set_list_scroll(crate::workbench::list_scroll::ListId::Scrollable(VIEW), gpui::point(0., top), cx));
+    cx.run_until_parked();
+}
+
+fn row_top(cx: &mut VisualTestContext, handle: &str) -> Option<f32> {
+    cx.debug_bounds(super::static_id(&format!("tree-row-{handle}"))).map(|bounds| f32::from(bounds.top()))
+}
+
+/// Each row in view is painted where a list that builds every row has it: 22px after the row before, below the message.
+fn assert_rows_in_view(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext, step: &str) {
+    let (list, offset) = workbench.read_with(cx, |workbench, _| {
+        let handle = workbench.scrollable_handle(VIEW);
+        (handle.bounds(), f32::from(handle.offset().y))
+    });
+    assert!(list.size.height > gpui::px(100.), "{step}: the list shows, {list:?}");
+    let message = cx.debug_bounds("tree-message-test.tree").map_or(0., |bounds| f32::from(bounds.size.height));
+    for (index, (handle, _)) in rows(workbench, cx).into_iter().enumerate() {
+        let top = f32::from(list.top()) + offset + message + 22. * index as f32;
+        if top + 22. > f32::from(list.top()) && top < f32::from(list.bottom()) {
+            let painted = row_top(cx, &handle);
+            assert!(painted.is_some_and(|painted| (painted - top).abs() <= 1.), "{step}: {handle} at {top}, painted at {painted:?} in {list:?}");
+        }
+    }
+}
+
+/// listView.ts renders the rows in the viewport only.
+#[gpui::test]
+fn the_tree_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = shown_tree("rows-in-view", json!({}), &[], false, cx);
+    show_roots(&workbench, cx, 400);
+    assert!(row_top(cx, "r0").is_some() && row_top(cx, "r300").is_none());
+    scroll_tree(&workbench, cx, 300. * 22.);
+    assert!(row_top(cx, "r0").is_none() && row_top(cx, "r300").is_some());
+}
+
+/// The rows in view after random scrolls, messages, refreshes to another number of rows, expansions and window heights are
+/// those of a list that builds every row.
+#[gpui::test]
+fn the_rows_in_view_are_those_of_the_whole_list(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = shown_tree("random-rows", json!({}), &[], false, cx);
+    show_roots(&workbench, cx, 300);
+    let mut random = random(0x9e37_79b9);
+    for step in 0..120 {
+        let step = match random(6) {
+            0 | 1 => {
+                let top = random(8000);
+                scroll_tree(&workbench, cx, top as f32);
+                format!("{step}: scroll to {top}")
+            }
+            2 => {
+                let lines = random(30);
+                let message = (0..lines).map(|line| format!("Line {line}")).collect::<Vec<_>>().join("\n");
+                request(&workbench, cx, "$setMessage", json!([VIEW, if lines == 0 { json!("") } else { json!({ "value": message }) }]));
+                format!("{step}: a message of {lines} lines")
+            }
+            3 => {
+                let count = [2, 30, 300][random(3)];
+                show_roots(&workbench, cx, count);
+                format!("{step}: {count} roots")
+            }
+            4 => {
+                let root = random(300);
+                workbench.update(cx, |workbench, cx| {
+                    if workbench.tree_views.trees[VIEW].items.contains_key(&format!("r{root}")) {
+                        workbench.toggle_tree_item(VIEW, &format!("r{root}"), cx);
+                    }
+                });
+                cx.run_until_parked();
+                format!("{step}: toggle r{root}")
+            }
+            _ => {
+                let height = 600 + random(600);
+                cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(height as f32)));
+                cx.run_until_parked();
+                format!("{step}: a window {height}px tall")
+            }
+        };
+        assert_rows_in_view(&workbench, cx, &step);
+    }
+}
+
+/// A refresh to fewer rows leaves the list scrolled past its end; the frame that lays it out again has its rows already.
+#[gpui::test]
+fn the_first_frame_of_a_shorter_tree_has_its_rows(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = shown_tree("shorter-tree", json!({}), &[], false, cx);
+    show_roots(&workbench, cx, 300);
+    scroll_tree(&workbench, cx, 200. * 22.);
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.tree_views.trees.get_mut(VIEW).unwrap().set_children(None, vec![item("only", None, 0)]);
+            cx.notify();
+        });
+        drop(window.draw(cx));
+        assert!(workbench.read(cx).painted_hover_bounds(&("tree-hover", 0usize).into()).is_some());
+    });
+}
+
+/// panel.rs `panel_container_content` draws a lone view without laying out panes, so the size its pane had in the side bar
+/// says nothing about its list in the secondary side bar.
+#[gpui::test]
+fn a_view_moved_to_the_secondary_side_bar_fills_a_taller_window(cx: &mut TestAppContext) {
+    use crate::workbench::layout::Part;
+    let (workbench, cx, _receiver) = shown_tree("moved-rows", json!({}), &[], false, cx);
+    show_roots(&workbench, cx, 300);
+    cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(500.)));
+    let container = workbench.update(cx, |workbench, cx| {
+        let container = workbench.move_view_to_location(VIEW, Part::SideBar, cx);
+        workbench.open_view_container_of(container, VIEW, cx);
+        container
+    });
+    cx.run_until_parked();
+    assert_rows_in_view(&workbench, cx, "in the side bar");
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.move_view_container(container, Part::AuxiliaryBar, window, cx);
+        workbench.open_view_container_of(container, VIEW, cx);
+    });
+    cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(1200.)));
+    cx.run_until_parked();
+    let height = workbench.read_with(cx, |workbench, _| f32::from(workbench.scrollable_handle(VIEW).bounds().size.height));
+    assert!(height > 800., "the list is taller than the first window, {height}");
+    assert_rows_in_view(&workbench, cx, "in the secondary side bar");
+}
+
+/// The indent guides follow the depths of the whole tree: a child in view has its parent's guide with the parent out of
+/// view, a root after it none.
+#[gpui::test]
+fn the_guides_of_rows_in_view_reach_parents_out_of_view(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = shown_tree("rows-guides", json!({}), &[], false, cx);
+    workbench.update(cx, |workbench, cx| {
+        let tree = workbench.tree_views.trees.get_mut(VIEW).unwrap();
+        tree.set_children(None, std::iter::once(item("p", None, 2)).chain((0..200).map(|index| item(&format!("q{index}"), None, 0))).collect());
+        tree.set_children(Some("p"), (0..200).map(|index| item(&format!("p/{index}"), Some("p"), 0)).collect());
+        tree.selection = vec!["p".into()];
+        cx.notify();
+    });
+    cx.run_until_parked();
+    scroll_tree(&workbench, cx, 100. * 22.);
+    assert!(row_top(cx, "p").is_none() && row_top(cx, "p/100").is_some());
+    assert!(cx.debug_bounds("tree-guide").is_some());
+    scroll_tree(&workbench, cx, 300. * 22.);
+    assert!(row_top(cx, "q100").is_some());
+    assert!(cx.debug_bounds("tree-guide").is_none());
+}
+
+/// A drag outlives its row: the tree scrolled on, the row is no longer built when the drag drops on another one.
+#[gpui::test]
+fn a_dragged_row_out_of_view_still_drops(cx: &mut TestAppContext) {
+    let options = json!({ "hasHandleDrag": true, "hasHandleDrop": true, "dropMimeTypes": [format!("application/vnd.code.tree.{VIEW}")] });
+    let (workbench, cx, receiver) = shown_tree("drag-out-of-view", options, &[], false, cx);
+    show_roots(&workbench, cx, 300);
+    let start = cx.debug_bounds("tree-row-r0").unwrap().center();
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(start + gpui::point(gpui::px(0.), gpui::px(5.)), gpui::MouseButton::Left, gpui::Modifiers::none());
+    sent_with(&receiver, cx, |_, _| Value::Null);
+    scroll_tree(&workbench, cx, 100. * 22.);
+    assert!(row_top(cx, "r0").is_none());
+    let target = cx.debug_bounds("tree-row-r102").unwrap().center();
+    cx.simulate_mouse_move(target, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(target, gpui::MouseButton::Left, gpui::Modifiers::none());
+    let dropped = sent_with(&receiver, cx, |_, _| Value::Null);
+    let [("$handleDrop", args)] = dropped.as_slice() else { panic!("{dropped:?}") };
+    assert_eq!((&args[3], &args[7]), (&json!("r102"), &json!(["r0"])));
 }

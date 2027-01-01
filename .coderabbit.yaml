@@ -169,7 +169,7 @@ reviews:
         - Flag a claim that the changed code contradicts, and a command, path or symbol that does not exist.
 
   suggested_labels: true
-  # .github/labeler.yml and the review bot already set the layer, area, size and type labels. These need judgement, so they stay suggestions.
+  # The review bot already sets the layer, area, size and type labels. These need judgement, so they stay suggestions.
   auto_apply_labels: false
   labeling_instructions:
     - label: "risk:high"

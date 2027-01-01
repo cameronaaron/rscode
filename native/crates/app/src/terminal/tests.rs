@@ -542,6 +542,118 @@ fn a_task_terminal_echoes_its_command_and_records_it_as_a_command() {
     assert_eq!((command.command.as_str(), command.exit_code, command.prompt_line, command.is_trusted), ("echo hi", Some(0), Some(0), true));
 }
 
+/// 6 lines of scrollback over a screen of 4 by 20 columns: the commands keep `SMALL_OUTPUT_LIMIT` bytes of output.
+fn small_scrollback_terminal() -> TerminalInstance {
+    let launch = ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+    TerminalInstance::new(1, launch, 20, 4, Config { scrolling_history: 6, ..Config::default() }).0
+}
+
+const SMALL_OUTPUT_LIMIT: usize = 10 * 20 * OUTPUT_BYTES_PER_CELL;
+const COMMAND_START: &[u8] = b"\x1b]633;A\x07$ \x1b]633;B\x07run\r\n\x1b]633;C\x07";
+const COMMAND_END: &[u8] = b"\x1b]633;D;0\x07";
+
+/// The commands' outputs together are the end of all that the commands printed, cut at the limit alone.
+#[test]
+fn the_commands_keep_the_end_of_their_output_up_to_the_limit() {
+    let colors = dark_colors();
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |end: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % end
+    };
+    for _ in 0..20 {
+        let mut instance = small_scrollback_terminal();
+        let mut printed = String::new();
+        for finished in 1..=30 {
+            instance.process(COMMAND_START, &colors);
+            let command_start = printed.len();
+            let packets = if random(5) == 0 { 200 } else { random(20) };
+            for _ in 0..packets {
+                let packet: String = (0..random(12)).map(|_| ["\r\n", "zażółć ", "🙂", "\x1b[31mred\x1b[0m", "\rprogress", "\x1b[2A", "text "][random(7) as usize]).collect();
+                instance.process(packet.as_bytes(), &colors);
+                printed += &packet;
+                let kept = &instance.current.output;
+                assert!(printed[command_start..].ends_with(kept.as_str()));
+                assert!(kept.len() <= 2 * SMALL_OUTPUT_LIMIT + 1 && kept.len() + 3 >= SMALL_OUTPUT_LIMIT.min(printed.len() - command_start), "{} bytes", kept.len());
+            }
+            instance.process(COMMAND_END, &colors);
+            assert_eq!(instance.commands.len(), finished, "a command stays without its output");
+            let kept: String = instance.commands.iter().map(|command| command.output.as_str()).collect();
+            assert!(printed.ends_with(&kept));
+            assert_eq!(instance.finished_output, kept.len());
+            assert!(instance.commands[..instance.trimmed_commands].iter().all(|command| command.output.is_empty()));
+            assert!(kept.len() <= SMALL_OUTPUT_LIMIT && kept.len() + 3 >= SMALL_OUTPUT_LIMIT.min(printed.len()), "{} bytes", kept.len());
+        }
+    }
+}
+
+/// The macOS allocator caches the large blocks a process frees: a buffer that each trim gave back and the next output
+/// grew again kept 70 MB of them.
+#[test]
+fn a_running_command_keeps_its_buffer_across_trims() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    let line = b"18 characters long\r\n";
+    instance.process(COMMAND_START, &colors);
+    for _ in 0..2 * SMALL_OUTPUT_LIMIT / line.len() {
+        instance.process(line, &colors);
+    }
+    let capacity = instance.current.output.capacity();
+    let mut trims = 0;
+    for _ in 0..1000 {
+        let before = instance.current.output.len();
+        instance.process(line, &colors);
+        trims += usize::from(instance.current.output.len() < before);
+        assert_eq!(instance.current.output.capacity(), capacity, "after {trims} trims");
+    }
+    assert!(trims > 5, "{trims} trims");
+    instance.process(COMMAND_END, &colors);
+    let output = &instance.commands[0].output;
+    assert_eq!(output.capacity(), output.len(), "a finished command gives its spare capacity back");
+}
+
+/// terminalCommand.ts `getOutput` reads the lines the buffer still holds: a trimmed output has each of them, with
+/// a color change per word.
+#[test]
+fn a_trimmed_output_has_every_line_of_the_scrollback() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    instance.process(COMMAND_START, &colors);
+    for line in 0..500 {
+        instance.process(format!("\x1b[32mline\x1b[0m \x1b[38;5;208m{line}\x1b[0m \x1b[1;34mżółw 🙂\x1b[0m\r\n").as_bytes(), &colors);
+    }
+    instance.process(COMMAND_END, &colors);
+    let output = &instance.commands[0].output;
+    assert!(!output.contains("m0\x1b"), "the first line is gone");
+    assert_eq!(instance.term.history_size(), 6);
+    for (row, line) in (-6..3).zip(491..500) {
+        assert!(screen_line(&instance, row).starts_with(&format!("line {line}")));
+        assert!(output.contains(&format!("m{line}\x1b[0m \x1b[1;34mżółw 🙂")), "line {line} is in the buffer");
+    }
+}
+
+/// The screen of vim or less is not in the buffer that terminalCommand.ts `getOutput` reads: only what the command
+/// prints on the normal screen is kept, so it does not push the earlier commands' output out.
+#[test]
+fn the_alternate_screen_is_not_kept_as_output() {
+    let colors = dark_colors();
+    let mut instance = small_scrollback_terminal();
+    for packet in [COMMAND_START, b"earlier\r\n", COMMAND_END, COMMAND_START, b"before\r\n", b"\x1b[?1049h"] {
+        instance.process(packet, &colors);
+    }
+    let mut events = Vec::new();
+    for frame in 0..1000 {
+        events.extend(instance.process(format!("\x1b[Hframe {frame}\r\n~\r\n~").as_bytes(), &colors).shell_events);
+    }
+    assert_eq!(events.len(), 1000, "the extension host still hears every packet");
+    instance.process(b"\x1b[?1049lafter\r\n", &colors);
+    instance.process(COMMAND_END, &colors);
+    let outputs: Vec<&str> = instance.commands.iter().map(|command| command.output.as_str()).collect();
+    assert_eq!(outputs, ["earlier\r\n", "before\r\n\x1b[?1049h\x1b[?1049lafter\r\n"]);
+}
+
 /// terminalStatusList.ts `primary`: the most severe status, a later one winning a tie unless only the earlier has an icon.
 #[test]
 fn the_primary_status_is_the_most_severe() {

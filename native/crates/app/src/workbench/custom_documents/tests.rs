@@ -382,6 +382,31 @@ fn custom_text_editors_resolve_in_their_group_s_column(cx: &mut TestAppContext) 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// customEditorInput.ts `copy` needs no provider (rscode#1988): a custom text editor split while the host restarts,
+/// which disposed the providers, gets its webview, and the next host's registration resolves it.
+#[gpui::test]
+fn a_custom_text_editor_split_while_the_host_restarts_resolves_once_its_provider_returns(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let (workbench, receiver, cx) = open(cx, &dir);
+    let extension = json!({ "id": "port.test", "location": { "scheme": "file", "path": "/ext" } });
+    let args = [extension, json!("test.text"), json!({}), json!({ "supportsMove": false }), json!(false)];
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.handle_custom_editors_request("$registerTextEditorProvider", &args, window, cx));
+        drop(workbench.open_with_resolver(&resource(&dir), Some("test.text"), json!({ "pinned": true }), window, cx));
+    });
+    cx.run_until_parked();
+    answer(next(&receiver, "$resolveCustomEditor"), Value::Null, cx);
+    workbench.update(cx, |workbench, cx| workbench.stop_extension_host(cx));
+    run(&workbench, "workbench.action.splitEditorRight", cx);
+    let copied = workbench.read_with(cx, |workbench, _| workbench.webview_panels.panels.iter().filter(|panel| panel.view_type == "test.text").map(|panel| (panel.extension_id.clone(), panel.custom.as_ref().unwrap().resolved)).collect::<Vec<_>>());
+    assert_eq!(copied, [("port.test".to_owned(), true), ("port.test".to_owned(), false)], "the copy waits for the provider");
+    while receiver.try_recv().is_ok() {}
+    host_event(&workbench, "$registerTextEditorProvider", args.to_vec(), cx);
+    let resolve = next(&receiver, "$resolveCustomEditor");
+    assert_eq!(resolve.args[1], json!("custom-editor-2"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// editorResolverService.ts `doHandleConflictingDefaults`: two default editors for a.bin and no association warn once;
 /// closing the warning keeps the first and stores the editors for `*.bin`, so the next open does not ask.
 #[gpui::test]

@@ -33,11 +33,13 @@ pub struct ScmGraph {
     pub(super) filter: RefsFilter,
     /// The refs the filter resolved to (`RepositoryState.historyItemsFilter`), empty while they resolve.
     pub(super) filter_refs: Vec<HistoryItemRef>,
-    /// The provider handle and the `$onDidChangeHistoryProviderCurrentHistoryItemRefs` values the items belong to.
-    pub(super) loaded_for: Option<(u64, [Option<Value>; 3])>,
+    /// The provider handle and current ref ID the items belong to.
+    pub(super) loaded_for: Option<(u64, Option<String>)>,
     /// Bumped on every reload, so answers to an older one are dropped.
     generation: u64,
     loading: bool,
+    /// Resetting the graph drops the task and cancels its pending refs, history or merge-base requests.
+    load_task: Option<gpui::Task<()>>,
     /// Set once a page returns no items so `scm.graph.pageOnScroll` does not keep requesting past the end.
     exhausted: bool,
     pub(super) refs: CurrentRefs,
@@ -65,7 +67,13 @@ pub(super) enum RefsFilter {
 }
 
 impl ScmGraph {
-    fn reset(&mut self, loaded_for: Option<(u64, [Option<Value>; 3])>, refs: CurrentRefs) {
+    pub(super) fn invalidate_provider(&mut self, handle: u64) {
+        if self.loaded_for.as_ref().is_some_and(|(loaded, _)| *loaded == handle) {
+            self.reset(None, CurrentRefs::default());
+        }
+    }
+
+    fn reset(&mut self, loaded_for: Option<(u64, Option<String>)>, refs: CurrentRefs) {
         *self = ScmGraph { generation: self.generation + 1, loaded_for, refs, ..ScmGraph::default() };
     }
 }
@@ -86,9 +94,8 @@ pub(super) struct GraphPath {
 }
 
 impl Workbench {
-    /// Reloads the graph when the active repository or its current history item refs change (the
-    /// `historyItemRef`/`historyItemRemoteRef`/`historyItemBaseRef` autorun of `SCMHistoryViewPane`), only while the
-    /// Graph's body shows (`onDidChangeBodyVisibility`): its `git log --topo-order` walks the whole history.
+    /// SCMHistoryViewPane watches `historyItemRefId` for checkouts while the Graph is visible.
+    /// Revision changes go through `historyItemRefChanges`, which knows whether the fetch was silent.
     pub(super) fn update_scm_graph(&mut self, cx: &mut Context<Self>) {
         let Some(provider) = self.active_scm_provider().filter(|provider| provider.has_history_provider) else {
             if self.scm_graph.loaded_for.is_some() {
@@ -99,13 +106,13 @@ impl Workbench {
         if !self.is_view_visible(SCM_HISTORY_VIEW) {
             return;
         }
-        let loaded_for = (provider.handle, [provider.history_item_ref.clone(), provider.history_item_remote_ref.clone(), provider.history_item_base_ref.clone()]);
-        if self.scm_graph.loaded_for.as_ref() == Some(&loaded_for) {
+        let current_id = provider.history_item_ref.as_ref().and_then(|reference| reference["id"].as_str());
+        if self.scm_graph.loaded_for.as_ref().is_some_and(|(handle, id)| *handle == provider.handle && id.as_deref() == current_id) {
             return;
         }
         let refs = current_refs(provider);
         let (handle, key) = (provider.handle, provider_key(provider));
-        self.scm_graph.reset(Some(loaded_for), refs);
+        self.scm_graph.reset(Some((handle, current_id.map(str::to_owned))), refs);
         self.scm_graph.filter = self.refs_filter(&key);
         // `_resolveHistoryItemFilter`: 'all' and a list of refs ask the provider for the refs' latest revisions.
         let ids = match &self.scm_graph.filter {
@@ -119,7 +126,7 @@ impl Workbench {
         self.scm_graph.loading = true;
         let call = self.host.call_cancellable("ExtHostSCM", "$provideHistoryItemRefs", vec![json!(handle), ids]);
         let generation = self.scm_graph.generation;
-        cx.spawn(async move |workbench, cx| {
+        self.scm_graph.load_task = Some(cx.spawn(async move |workbench, cx| {
             let answer = call.await.ok().and_then(Result::ok).unwrap_or_default();
             let _ = workbench.update(cx, |workbench, cx| {
                 let graph = &mut workbench.scm_graph;
@@ -136,8 +143,7 @@ impl Workbench {
                 workbench.load_scm_graph_page(handle, cx);
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     /// `SCMHistoryViewPane.refresh`: the graph reloads from the top and the Outdated badge goes.
@@ -239,7 +245,7 @@ impl Workbench {
             _ => None,
         };
         let generation = graph.generation;
-        cx.spawn(async move |workbench, cx| {
+        graph.load_task = Some(cx.spawn(async move |workbench, cx| {
             let page = items.await.ok().and_then(Result::ok).unwrap_or_default();
             let merge_base = match merge_base {
                 Some(call) => call.await.ok().and_then(Result::ok).and_then(|base| base.as_str().map(str::to_string)),
@@ -251,8 +257,7 @@ impl Workbench {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn add_scm_graph_page(&mut self, page: &Value, merge_base: Option<String>) {
@@ -260,6 +265,7 @@ impl Workbench {
         let show_outgoing = self.setting("scm.graph.showOutgoingChanges") != json!(false);
         let graph = &mut self.scm_graph;
         graph.loading = false;
+        graph.load_task = None;
         let added: Vec<HistoryItem> = page.as_array().into_iter().flatten().filter_map(HistoryItem::from_dto).collect();
         if added.is_empty() {
             graph.exhausted = true;

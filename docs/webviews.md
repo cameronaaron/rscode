@@ -44,7 +44,7 @@ Keyboard focus is explicit. The host page's `did-focus` makes the view take the 
 
 ## The message path
 
-1. Page to app. `BRIDGE_SCRIPT` runs at document start in the top frame, before the host page's own script. It replaces `window.postMessage`, keeps the `MessagePort` the host page hands over with `webview-ready`, and relays each port message to the native handler as `{ channel, data }` JSON.
+1. Page to app. `BRIDGE_SCRIPT` runs at document start in the top frame, before the host page's own script. It replaces `window.postMessage` and keeps the `MessagePort` the host page hands over with `webview-ready`. It drops two reports before serialization. GPUI has no listener for the `did-mouse-move` activity that upstream's `webviewElement.ts` relays to the outer window. The workbench uses only `did-keydown` for keybindings, so the bridge skips `did-keyup`. The page still receives the original `keyup` event. All other channels, including `onmessage`, reach the native handler as `{ channel, data }` JSON.
 2. `Resources::receive` turns that text into a `app/src/webview.rs::WebviewEvent` and sends it on an unbounded channel. One task per window reads the channel (`app/src/workbench/webview_panels.rs::webview_events`) and calls `handle_webview_event` on the main thread. The welcome page's media webview has a channel and a handler of its own (`app/src/workbench/welcome_page.rs::welcome_webview_events`, `handle_welcome_webview_event`).
 3. `handle_webview_event` routes by the webview's id prefix (`extension-editor-`, `editor-inset-`, `notebook-`), else by panel handle, then by channel. The channels are upstream's `FromWebviewMessage` of `webviewMessages.d.ts`, plus the port's `webview-ready`, `find-focus` and `find-hidden`.
 4. App to extension host. `onmessage` goes out as `ExtHostWebviews.$onMessage` through `app/src/host_sync.rs::send`.
@@ -86,7 +86,7 @@ A panel outlives its webview. `WebviewPanel` holds the HTML, options and state; 
 - Hidden panel: released (`webview = None`) unless `retainContextWhenHidden`, when it is only hidden. The release happens as the editor hides (`release_hidden_webview_panels`), not at the next frame, so a reveal right after loads the page again. An editor inset keeps its webview while hidden.
 - State: `do-update-state` stores what `vscode.setState` gave in the panel, and the next `content` message hands it back to the reloaded page.
 - Dropping the `Native` removes the native view, gives the keyboard back and, on Linux and Windows, closes the proxy or the controller. Drop a `Webview` on the main thread.
-- A theme change sends `styles` again to the live webviews of panels and editor insets only (`restyle_webviews`). The welcome page makes its webview again; the notebook back layer and the extension editor get `styles` only when made.
+- A theme change sends `styles` again to the live webviews of panels and editor insets (`restyle_webviews`). The extension editor refreshes both `styles` and the rendered README or changelog with its embedded token colors (`refresh_extension_markdown`). The welcome page makes its webview again. The notebook back layer gets `styles` only when made.
 
 ## Traps
 

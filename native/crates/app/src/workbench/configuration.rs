@@ -351,6 +351,9 @@ impl Workbench {
         if ["http.proxy", "http.noProxy", "http.proxyAuthorization"].iter().any(|key| affects(change, key)) {
             self.apply_proxy_settings();
         }
+        if affects(change, exthost::stores::REQUEST_TIMEOUT_SETTING) {
+            self.apply_extensions_request_timeout();
+        }
         if affects(change, "workbench.editor.limit") && self.ensure_editor_limit(None) {
             self.editors_changed(cx);
         }
@@ -371,6 +374,12 @@ impl Workbench {
             exthost::request::set_session_proxy(proxy);
         }
         exthost::request::set_proxy_authorization(user_local("http.proxyAuthorization").and_then(|value| value.as_str().map(str::to_owned)));
+    }
+
+    /// extensionGalleryService.ts `getRequestTimeout`, which reads the setting for each request.
+    pub fn apply_extensions_request_timeout(&self) {
+        let settings = self.settings.lock().unwrap();
+        exthost::stores::set_request_timeout(settings.configuration.get_value(Some(exthost::stores::REQUEST_TIMEOUT_SETTING), &Default::default()).as_ref());
     }
 
     pub(super) fn model_creation_options(&self) -> Vec<CreationOptions> {

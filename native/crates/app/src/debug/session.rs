@@ -176,8 +176,8 @@ pub enum ReplElement {
     Output { session_id: String, value: String, severity: Severity, source: Option<(String, u32)>, count: u32 },
     /// `ReplVariableElement`: an output event with `variablesReference`.
     Variable { session_id: String, variable: Variable, severity: Severity },
-    /// `ReplEvaluationInput` and `ReplEvaluationResult`.
-    Evaluation { session_id: String, input: String, result: Option<Variable> },
+    /// `ReplEvaluationInput` and `ReplEvaluationResult`; `id` finds it when the result arrives.
+    Evaluation { id: usize, session_id: String, input: String, result: Option<Variable> },
 }
 
 /// A pending DAP request: what answers it.

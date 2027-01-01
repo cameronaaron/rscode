@@ -457,6 +457,10 @@ impl Workbench {
         self.show_code_action_list(set, Anchor::Position(position), include_disabled, false, cx);
     }
 
+    fn resolve_code_action(&self, item: &CodeActionItem) -> oneshot::Receiver<Result<Value, Value>> {
+        self.host.call_cancellable("ExtHostLanguageFeatures", "$resolveCodeAction", vec![json!(item.handle), item.action["cacheId"].clone()])
+    }
+
     /// `applyCodeAction`: the action resolves when it has no edit, its workspace edit applies (through the Refactor
     /// Preview with `preview` or an edit that needs confirmation), then its command runs unless the edit was not
     /// applied; a failed command is an error notification. With `retrigger` an automatic request follows.
@@ -467,7 +471,7 @@ impl Workbench {
     fn apply_code_action_in_save(&mut self, item: CodeActionItem, set: Rc<CodeActionSet>, (retrigger, preview): (bool, bool), window: AnyWindowHandle, close: Option<Rc<super::actions::CloseOrigin>>, cx: &mut Context<Self>) -> Task<()> {
         let supports_resolve = self.language_features.registration(item.handle).is_some_and(|registration| registration.supports_resolve);
         let resolve = match supports_resolve && item.action["edit"].is_null() && item.action["cacheId"].is_array() {
-            true => Some(self.host.call("ExtHostLanguageFeatures", "$resolveCodeAction", vec![json!(item.handle), item.action["cacheId"].clone()])),
+            true => Some(self.resolve_code_action(&item)),
             false => None,
         };
         cx.spawn(async move |workbench, cx| {
@@ -475,12 +479,7 @@ impl Workbench {
             if let Some(resolve) = resolve
                 && let Ok(Ok(resolved)) = resolve.await
             {
-                if !resolved["edit"].is_null() {
-                    action["edit"] = resolved["edit"].clone();
-                }
-                if !resolved["command"].is_null() {
-                    action["command"] = resolved["command"].clone();
-                }
+                merge_resolved_code_action(&mut action, resolved);
             }
             let applied = if let Some(guard) = &close {
                 workbench.update(cx, |w, cx| {
@@ -570,17 +569,15 @@ impl Workbench {
                 for (index, item) in set.valid.iter().enumerate().take(resolve_count) {
                     let supports_resolve = workbench.language_features.registration(item.handle).is_some_and(|registration| registration.supports_resolve);
                     if supports_resolve && item.action["edit"].is_null() {
-                        resolving.push((index, workbench.host.call("ExtHostLanguageFeatures", "$resolveCodeAction", vec![json!(item.handle), item.action["cacheId"].clone()])));
+                        resolving.push((index, workbench.resolve_code_action(item)));
                     }
                 }
                 resolving
             });
             let mut actions: Vec<Value> = set.valid.iter().map(|item| item.action.clone()).collect();
             for (index, call) in resolving.unwrap_or_default() {
-                if let Ok(Ok(resolved)) = call.await
-                    && !resolved["edit"].is_null()
-                {
-                    actions[index]["edit"] = resolved["edit"].clone();
+                if let Ok(Ok(resolved)) = call.await {
+                    merge_resolved_code_action(&mut actions[index], resolved);
                 }
             }
             let _ = sender.send(Ok(Value::Array(actions)));
@@ -1405,6 +1402,15 @@ fn keybinding_for_action(bindings: &[(String, bool, String)], action: &Value) ->
         };
     }
     best.map(|binding| binding.2.clone())
+}
+
+/// mainThreadLanguageFeatures.ts: resolving independently supplies an edit and/or a command.
+fn merge_resolved_code_action(action: &mut Value, mut resolved: Value) {
+    for field in ["edit", "command"] {
+        if !resolved[field].is_null() {
+            action[field] = resolved[field].take();
+        }
+    }
 }
 
 mod on_save;

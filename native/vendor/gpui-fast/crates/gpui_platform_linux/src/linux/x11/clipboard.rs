@@ -34,7 +34,7 @@ use std::{
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
-    connection::Connection,
+    connection::{Connection, RequestConnection},
     protocol::{
         Event,
         xproto::{
@@ -202,6 +202,18 @@ struct ClipboardData {
 
     /// The atom representing the format in which the data is encoded.
     format: Atom,
+}
+
+fn fits_change_property8(bytes: usize, limit: usize) -> bool {
+    // x11rb checks the bit count in u32 before serializing the 8-bit data.
+    if bytes > (u32::MAX / 8) as usize {
+        return false;
+    }
+    // ChangeProperty has a 24-byte header. BIG-REQUESTS adds a length word
+    // when the padded request no longer fits the normal 16-bit word count.
+    let size = 24 + bytes.next_multiple_of(4);
+    let extra = if size > u16::MAX as usize * 4 { 4 } else { 0 };
+    size + extra <= limit
 }
 
 enum ReadSelNotifyResult {
@@ -719,23 +731,27 @@ impl Inner {
             log::trace!("Handling request for (probably) the clipboard contents.");
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
-                success = match data_list.iter().find(|d| d.format == event.target) {
-                    Some(data) => {
-                        self.server
-                            .conn
-                            .change_property8(
-                                PropMode::REPLACE,
-                                event.requestor,
-                                event.property,
-                                event.target,
-                                &data.bytes,
-                            )
-                            .map_err(into_unknown)?;
-                        self.server.conn.flush().map_err(into_unknown)?;
-                        true
-                    }
-                    None => false,
-                };
+                // Refuse only this conversion with SelectionNotify(None) when the
+                // request is too large. Keep serving subsequent copies.
+                let conn = &self.server.conn;
+                success = data_list
+                    .iter()
+                    .find(|d| d.format == event.target)
+                    .is_some_and(|data| {
+                        fits_change_property8(data.bytes.len(), conn.maximum_request_bytes())
+                            && conn
+                                .change_property8(
+                                    PropMode::REPLACE,
+                                    event.requestor,
+                                    event.property,
+                                    event.target,
+                                    &data.bytes,
+                                )
+                                .inspect_err(|err| {
+                                    log::warn!("Failed to write X11 selection: {err}")
+                                })
+                                .is_ok()
+                    });
             } else {
                 // This must mean that we lost ownership of the data
                 // since the other side requested the selection.
@@ -1049,7 +1065,6 @@ impl Clipboard {
         }
     }
 
-    #[allow(unused)]
     pub(crate) fn set_image(
         &self,
         image: Image,
@@ -1059,7 +1074,7 @@ impl Clipboard {
         let format = self.image_format_atom(image.format);
         let data = vec![ClipboardData {
             bytes: image.bytes,
-            format: self.inner.atoms.PNG__MIME,
+            format,
         }];
         self.inner.write(data, selection, wait)
     }
@@ -1324,5 +1339,78 @@ impl Error {
         Error::Unknown {
             description: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_size_includes_padding_and_big_requests_length() {
+        let normal = u16::MAX as usize * 4;
+        assert!(fits_change_property8(normal - 24, normal));
+        assert!(!fits_change_property8(normal - 23, normal + 4));
+        assert!(fits_change_property8(normal - 23, normal + 8));
+        assert!(!fits_change_property8(1 << 29, usize::MAX));
+    }
+
+    #[test]
+    #[ignore = "owns the clipboard on an isolated X server (xvfb-run)"]
+    fn refusing_an_oversized_image_keeps_the_clipboard_alive() {
+        let display = std::env::var("DISPLAY").unwrap();
+        let clipboard = Clipboard::new(&display).unwrap();
+        // Another connection exercises SelectionRequest instead of reading the owner's cache.
+        let reader = XContext::new(&display).unwrap();
+        let selection = ClipboardKind::Clipboard;
+        let atoms = &clipboard.inner.atoms;
+        let read = |target| clipboard.inner.read_single(&reader, selection, target);
+        let write = |bytes| {
+            let image = Image::from_bytes(ImageFormat::Png, bytes);
+            clipboard
+                .set_image(image, selection, WaitConfig::None)
+                .unwrap();
+        };
+
+        write(vec![1, 2, 3]);
+        let targets = Inner::parse_formats(&read(atoms.TARGETS).unwrap().bytes);
+        assert!(targets.contains(&atoms.PNG__MIME));
+        assert!(!targets.contains(&atoms.UTF8_STRING));
+        assert_eq!(read(atoms.PNG__MIME).unwrap().bytes, [1, 2, 3]);
+
+        let limit = clipboard.inner.server.conn.maximum_request_bytes();
+        // With BIG-REQUESTS the extra length word alone puts this over the limit.
+        let size = if limit > u16::MAX as usize * 4 + 4 {
+            limit - 24
+        } else {
+            limit
+        };
+        write(vec![0; size]);
+        // read_single maps both a refusal and a timeout to ContentNotAvailable.
+        reader
+            .conn
+            .convert_selection(
+                reader.win_id,
+                atoms.CLIPBOARD,
+                atoms.PNG__MIME,
+                atoms.ARBOARD_CLIPBOARD,
+                Time::CURRENT_TIME,
+            )
+            .unwrap();
+        reader.conn.flush().unwrap();
+        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+        loop {
+            if let Some(Event::SelectionNotify(reply)) = reader.conn.poll_for_event().unwrap() {
+                assert_eq!(reply.target, atoms.PNG__MIME);
+                assert_eq!(reply.property, NONE);
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing SelectionNotify");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        clipboard
+            .set_text("next".into(), selection, WaitConfig::None)
+            .unwrap();
+        assert_eq!(read(atoms.UTF8_STRING).unwrap().bytes, b"next");
     }
 }

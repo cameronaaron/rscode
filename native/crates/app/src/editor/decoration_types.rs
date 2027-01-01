@@ -8,6 +8,7 @@ use std::ops::Range;
 use serde_json::Value;
 
 use super::Position;
+use super::edit_batch::EditBatch;
 use super::emoji_columns;
 use super::folding::tracked;
 use super::full_width_columns;
@@ -833,12 +834,12 @@ impl TextDecoration {
         }
     }
 
-    /// The decoration is a tracked range of the model: it moves through the replace of `start..end` by text ending
-    /// at `new_end` as its stickiness says.
-    pub(super) fn track(&mut self, start: Position, end: Position, new_end: Position) {
+    /// The decoration is a tracked range of the model: it moves through the edits as its stickiness says.
+    pub(super) fn track(&mut self, batch: &EditBatch) {
         let (start_sticks, end_sticks) = self.stickiness.sticks_to_previous();
-        self.start = track_marker(self.start, start, end, new_end, start_sticks);
-        self.end = track_marker(self.end, start, end, new_end, end_sticks).max(self.start);
+        let track = |marker, sticks| batch.track(marker, |marker, edit| track_marker(marker, edit.start, edit.end, edit.new_end, sticks));
+        self.start = track(self.start, start_sticks);
+        self.end = track(self.end, end_sticks).max(self.start);
     }
 }
 
@@ -960,6 +961,11 @@ impl super::OpenEditor {
     /// by index, so they follow the indices the others move to; `decorations` get no content: a built-in key has none,
     /// and a removed type passes none.
     pub fn replace_decorations(&mut self, key: &str, decorations: Vec<TextDecoration>) {
+        self.replace_decorations_from(key, 0, decorations);
+    }
+
+    /// `replace_decorations` that keeps the ones starting above `line`.
+    pub fn replace_decorations_from(&mut self, key: &str, line: usize, decorations: Vec<TextDecoration>) {
         let mut moved_to = Vec::with_capacity(self.text_decorations.len());
         let mut kept = 0;
         for decoration in &self.text_decorations {
@@ -970,7 +976,9 @@ impl super::OpenEditor {
                 kept += 1;
             }
         }
-        self.text_decorations.retain(|decoration| decoration.key != key);
+        self.text_decorations.retain(|decoration| decoration.key != key || decoration.start.line < line);
+        // `moved_to` counts the others alone, so they come first.
+        self.text_decorations.sort_by_key(|decoration| decoration.key == key);
         self.text_decorations.extend(decorations);
         let injections = self
             .injected_text
@@ -982,9 +990,9 @@ impl super::OpenEditor {
         self.refresh_hidden_text();
     }
 
-    pub(super) fn track_text_decorations(&mut self, start: Position, end: Position, new_end: Position) {
+    pub(super) fn track_text_decorations(&mut self, batch: &EditBatch) {
         for decoration in &mut self.text_decorations {
-            decoration.track(start, end, new_end);
+            decoration.track(batch);
         }
         place_decoration_content(&self.text_decorations, &self.model.borrow().document.lines, &mut self.injected_text);
         self.refresh_hidden_text();
@@ -1221,7 +1229,7 @@ mod tests {
         let at = |column: usize| Position::new(0, column);
         let typed = |stickiness: Stickiness, column: usize| {
             let mut decoration = TextDecoration { stickiness, ..TextDecoration::new("k", at(1), at(3)) };
-            decoration.track(at(column), at(column), at(column + 1));
+            decoration.track(&EditBatch::one(at(column), at(column), at(column + 1)));
             (decoration.start.column, decoration.end.column)
         };
         assert_eq!((typed(Stickiness::AlwaysGrowsWhenTypingAtEdges, 1), typed(Stickiness::AlwaysGrowsWhenTypingAtEdges, 3)), ((1, 4), (1, 4)));
@@ -1230,11 +1238,11 @@ mod tests {
         assert_eq!((typed(Stickiness::GrowsOnlyWhenTypingAfter, 1), typed(Stickiness::GrowsOnlyWhenTypingAfter, 3)), ((2, 4), (1, 4)));
         // `foo` replaced by `fooBar`: the decoration on its `o` stays.
         let mut decoration = TextDecoration::new("k", at(1), at(2));
-        decoration.track(at(0), at(3), at(6));
+        decoration.track(&EditBatch::one(at(0), at(3), at(6)));
         assert_eq!((decoration.start, decoration.end), (at(1), at(2)));
         // `abc` replaced by `x`: a marker past the common length goes to the end of the inserted text.
         let mut decoration = TextDecoration::new("k", at(2), at(3));
-        decoration.track(at(0), at(3), at(1));
+        decoration.track(&EditBatch::one(at(0), at(3), at(1)));
         assert_eq!((decoration.start, decoration.end), (at(1), at(1)));
     }
 

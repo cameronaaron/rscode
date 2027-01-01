@@ -171,6 +171,33 @@ fn a_host_stop_keeps_the_workbench_s_own_providers(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// mainThreadCustomEditors.ts `dispose` (rscode#1988): a stopped host's custom editor providers go with it, so the
+/// next host registers the same view type again instead of getting "Provider for ... already registered".
+#[gpui::test]
+fn a_restarted_host_registers_its_custom_editors_again(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("rscode-restart-custom-editors-{}", std::process::id()));
+    let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    let extension = json!({ "id": "port.test", "location": { "scheme": "file", "path": "/ext" } });
+    let register = |method: &str, view_type: &str, workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext| {
+        let args = [extension.clone(), json!(view_type), json!({}), json!({}), json!(false)];
+        match workbench.update_in(cx, |workbench, window, cx| workbench.handle_custom_editors_request(method, &args, window, cx)) {
+            crate::commands::Outcome::Ready(result) => result,
+            crate::commands::Outcome::Pending(_) => panic!("a registration answers at once"),
+        }
+    };
+    for (method, view_type) in [("$registerCustomEditorProvider", "test.document"), ("$registerTextEditorProvider", "test.text")] {
+        assert!(register(method, view_type, &workbench, cx).is_ok(), "the first host registers {view_type}");
+    }
+    workbench.update(cx, |workbench, cx| workbench.stop_extension_host(cx));
+    for (method, view_type) in [("$registerCustomEditorProvider", "test.document"), ("$registerTextEditorProvider", "test.text")] {
+        assert_eq!(register(method, view_type, &workbench, cx), Ok(serde_json::Value::Null), "the next host registers {view_type} again");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// abstractExtensionService.ts `_doStopExtensionHostsWithVeto`: a running debug session (debugService.ts `onWillStop`)
 /// vetoes Restart Extension Host; Cancel keeps the host, Restart Anyway stops and starts it.
 #[gpui::test]
