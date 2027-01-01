@@ -119,7 +119,7 @@ The tree-sitter work is off the main thread; TextMate's is on it, in slices. Tre
 
 ## How to measure
 
-Measure a release build. The debug profile builds the port's crates without optimization (`native/Cargo.toml`), so a debug build is much slower and points at the wrong places. The release profile links with fat LTO in one codegen unit: after an edit to `app`, a release build takes about 11 minutes on the Studio and the release test binary of the gates 16 to 21 (`port/notes.md`, "Build speed").
+Measure a release build, not `release-fast`. The debug profile builds the port's crates without optimization (`native/Cargo.toml`), so a debug build is much slower and points at the wrong places. The release profile links with fat LTO in one codegen unit: after an edit to `app`, a release build takes about 11 minutes on the Studio and the release test binary of the gates 16 to 21 (`port/notes.md`, "Build speed").
 
 - The whole app: `port/tools/perf/bench`. Its header has the method. `port/results/project/benchmark.md` has the full command and how to read the numbers.
 - The whole app on Linux, for a change to file watching or startup: [Run it on Linux](#run-it-on-linux).

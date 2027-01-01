@@ -141,6 +141,7 @@ impl Workbench {
         if self.terminal_view.editor_instances.contains(&id) {
             return;
         }
+        self.cancel_terminal_scrollbar_drag(id);
         self.terminal_view.remove_from_groups(id);
         if self.terminal_view.groups.is_empty() {
             self.hide_terminal_view_on_last_closed(cx);
@@ -151,6 +152,7 @@ impl Workbench {
     /// terminalService.ts `moveToTerminalView`: the editor closes without killing the instance, which becomes a group
     /// of its own in the shown panel.
     pub(super) fn move_terminal_to_panel(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_terminal_scrollbar_drag(id);
         self.terminal_view.editor_instances.retain(|instance| *instance != id);
         self.close_terminal_editor(id, cx);
         self.terminal_view.add_group(id);
@@ -235,6 +237,7 @@ impl Workbench {
 
     /// Closes every editor of `id`'s terminal, as `detachInstance` and the instance's disposal do.
     pub(super) fn close_terminal_editor(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.cancel_terminal_scrollbar_drag(id);
         let path = self.terminal_editor_path(id);
         for group in self.editors.group_ids_mru() {
             self.with_group(group, |workbench| {
@@ -252,6 +255,9 @@ impl Workbench {
         match terminal.or_else(|| self.active_terminal_editor()) {
             Some(id) => self.terminal_view.set_active(id),
             None => self.terminal_view.clear_active_editor(),
+        }
+        if self.cancel_hidden_terminal_scrollbar_drag() {
+            cx.notify();
         }
         let open: Vec<u32> = self.editors.all_tabs().filter_map(terminal_editor_id).collect();
         self.terminal_view.last_active_editor = self.terminal_view.last_active_editor.filter(|id| open.contains(id));
@@ -307,7 +313,7 @@ impl Workbench {
         let view = &self.terminal_view;
         let background = self.theme.color("terminal.background").unwrap_or(self.color("editor.background"));
         let shows_widgets = view.active_instance_id() == Some(id) && view.active_editor.is_some();
-        let mut pane = div().id("terminal-editor").track_focus(&view.focus).relative().flex_1().min_h_0().flex().bg(background).child(self.terminal_pane(id, false, self.color("terminal.border"), cx));
+        let mut pane = div().id("terminal-editor").track_focus(&view.focus).relative().flex_1().min_h_0().flex().bg(background).child(self.terminal_pane(id, false, self.color("terminal.border"), false, cx));
         if shows_widgets {
             pane = pane.children(self.terminal_find_widget(window, cx)).children(self.terminal_suggest_widget(window, cx));
         }

@@ -269,7 +269,7 @@ fn the_mouse_find_scroll_and_minimap_options_take_the_language_block(cx: &mut Te
         "editor.minimap.enabled": false, "editor.minimap.side": "left", "editor.minimap.autohide": "scroll", "editor.minimap.renderCharacters": false, "editor.minimap.scale": 2,
         "editor.multiCursorModifier": "ctrlCmd", "editor.scrollOnMiddleClick": true, "editor.stickyScroll.maxLineCount": 2,
         "editor.find.loop": false, "editor.find.findOnType": false, "editor.find.addExtraSpaceOnTop": false, "editor.selectedTextMatchMode": "caseSensitive",
-        "editor.mouseWheelZoom": true, "editor.columnSelection": true, "editor.doubleClickSelectsBlock": false, "editor.smoothScrolling": true,
+        "editor.mouseWheelZoom": true, "editor.cursorSurroundingLines": 3, "editor.cursorSurroundingLinesStyle": "all", "editor.columnSelection": true, "editor.doubleClickSelectsBlock": false, "editor.smoothScrolling": true,
         "editor.contextmenu": false, "editor.definitionLinkOpensInPeek": true, "editor.mouseMiddleClickAction": "openLink"
     } }"#;
     let (workbench, cx, dir) = open_plaintext(cx, "sites", settings);
@@ -291,6 +291,7 @@ fn the_mouse_find_scroll_and_minimap_options_take_the_language_block(cx: &mut Te
             ("find.addExtraSpaceOnTop", !workbench.active_editor_option(&FIND_ADD_EXTRA_SPACE_ON_TOP)),
             ("selectedTextMatchMode", workbench.active_editor_option(&SELECTED_TEXT_MATCH_MODE) == "caseSensitive"),
             ("mouseWheelZoom", workbench.active_editor_option(&MOUSE_WHEEL_ZOOM)),
+            ("cursorSurroundingLines", workbench.editors.viewport.surrounding_lines == (3, true)),
             ("columnSelection", workbench.active_editor_option(&COLUMN_SELECTION)),
             ("doubleClickSelectsBlock", !workbench.active_editor_option(&DOUBLE_CLICK_SELECTS_BLOCK)),
             ("smoothScrolling", workbench.active_editor_option(&SMOOTH_SCROLLING)),
@@ -355,6 +356,97 @@ fn ctrl_cmd_adds_a_cursor_with_the_key_of_the_os(cx: &mut TestAppContext) {
             workbench.click_text(1, 0., gpui::Modifiers::command(), false, 1, cx);
             assert_eq!(cursors(workbench), 1, "Super adds no cursor");
         }
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A configuration notification can be followed by revealRange before the next layout.
+#[gpui::test]
+fn a_reveal_uses_changed_margins_before_layout(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = open_plaintext(cx, "surrounding-reload", r#"{ "editor.stickyScroll.enabled": false }"#);
+    let file = dir.join("long.txt");
+    std::fs::write(&file, "x\n".repeat(200)).unwrap();
+    workbench.update_in(cx, |w, window, cx| w.open_file(file, true, window, cx));
+    cx.run_until_parked();
+    workbench.update_in(cx, |w, _, cx| {
+        let viewport = w.editors.viewport;
+        assert_eq!(viewport.surrounding_lines, (0, false));
+        let line = (viewport.height / viewport.line_height) as usize - 2;
+        let selection = json!({ "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 1 });
+        std::fs::write(dir.join("User/settings.json"), r#"{ "editor.stickyScroll.enabled": false, "[plaintext]": { "editor.cursorSurroundingLines": 8 } }"#).unwrap();
+        w.reload_changed_settings_files(cx);
+        assert_eq!(w.editors.viewport.surrounding_lines, (8, false));
+        w.reveal_host_range(&selection, &json!(0), cx).unwrap();
+        assert!(w.editors.active().unwrap().scroll.top > 0.);
+        w.update_setting("editor.cursorSurroundingLinesStyle", json!("all"));
+        assert_eq!(w.editors.viewport.surrounding_lines, (8, true));
+        w.set_model_language("file", &dir.join("long.txt"), "other", cx);
+        assert_eq!(w.editors.viewport.surrounding_lines, (0, true));
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// mainThreadEditors.ts can reveal again in a background editor before that group has drawn a frame.
+#[gpui::test]
+fn a_background_show_keeps_the_opened_language_margins_without_a_selection(cx: &mut TestAppContext) {
+    let settings = r#"{ "editor.stickyScroll.enabled": false, "editor.cursorSurroundingLines": 0, "[plaintext]": { "editor.cursorSurroundingLines": 8 } }"#;
+    let (workbench, cx, dir) = open_plaintext(cx, "surrounding-background", settings);
+    let file = dir.join("b.other");
+    std::fs::write(&file, "x\n".repeat(200)).unwrap();
+    let uri = crate::editor::uri_value("file", &file);
+    let original = workbench.update_in(cx, |w, window, cx| {
+        let original = w.editors.id;
+        w.try_show_text_document(&uri, &serde_json::json!({ "position": 1, "pinned": true }), window, cx).unwrap();
+        assert_ne!(original, w.editors.id);
+        original
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |w, window, cx| {
+        assert_eq!(w.editors.viewport.surrounding_lines, (8, false));
+        w.editors.active_mut().unwrap().document_mut().language_id = "other".into();
+        w.activate_group(original);
+        w.editors_changed(cx);
+        let id = w.try_show_text_document(&uri, &serde_json::json!({ "position": 1, "preserveFocus": true, "activation": 2 }), window, cx).unwrap();
+        assert_eq!(w.editors.id, original);
+        w.with_host_editor(&[id], |w| {
+            assert_ne!(w.editors.id, original);
+            let viewport = w.editors.viewport;
+            assert_eq!(viewport.surrounding_lines, (0, false));
+            let line = (viewport.height / viewport.line_height) as usize - 2;
+            let range = serde_json::json!({ "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 1 });
+            w.reveal_host_range(&range, &serde_json::json!(0), cx)?;
+            assert_eq!(w.editors.active().unwrap().scroll.top, 0.);
+            Ok(serde_json::Value::Null)
+        }).unwrap();
+        assert_eq!(w.editors.id, original);
+        assert_eq!(w.editors.viewport.surrounding_lines, (8, false));
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A document opened with a selection scrolls by its own language's `cursorSurroundingLines`, not by those of the editor
+/// that was there before.
+#[gpui::test]
+fn an_opened_selection_keeps_the_lines_of_its_own_language(cx: &mut TestAppContext) {
+    let settings = r#"{ "editor.stickyScroll.enabled": false, "editor.cursorSurroundingLines": 0, "[plaintext]": { "editor.cursorSurroundingLines": 8 } }"#;
+    let (workbench, cx, dir) = open_plaintext(cx, "surrounding-opened", settings);
+    let file = dir.join("b.other");
+    std::fs::write(&file, "x\n".repeat(200)).unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert_eq!(workbench.editors.viewport.surrounding_lines, (8, false));
+        let uri = crate::editor::uri_value("file", &file);
+        workbench.try_show_text_document(&uri, &serde_json::json!({}), window, cx).unwrap();
+        workbench.editors.active_mut().unwrap().document_mut().language_id = "other".into();
+        // The last line that fits: with lines kept below it the editor would scroll.
+        let viewport = workbench.editors.viewport;
+        let line = (viewport.height / viewport.line_height) as usize - 2;
+        let selection = serde_json::json!({ "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 1 });
+        workbench.try_show_text_document(&uri, &serde_json::json!({ "selection": selection, "selectionRevealType": 1 }), window, cx).unwrap();
+        assert_eq!(workbench.editors.active().unwrap().scroll.top, 0.);
+        // A separate reveal can arrive before another layout.
+        assert_eq!(workbench.editors.viewport.surrounding_lines, (0, false));
+        workbench.reveal_host_range(&selection, &serde_json::json!(0), cx).unwrap();
+        assert_eq!(workbench.editors.active().unwrap().scroll.top, 0.);
     });
     std::fs::remove_dir_all(dir).unwrap();
 }

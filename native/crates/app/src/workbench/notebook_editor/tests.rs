@@ -17,6 +17,32 @@ fn notebook_workbench(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut
     (workbench, cx)
 }
 
+#[gpui::test]
+fn notifications_clip_the_scrolled_notebook_webview_in_list_coordinates(cx: &mut TestAppContext) {
+    use gpui::{Bounds, px, size};
+    let cells = vec![json!({ "cellKind": 1, "language": "markdown", "source": "Preview", "outputs": [] }); 50];
+    let (workbench, cx, _) = workbench_with_cells(json!(cells), cx);
+    let tab = workbench.update(cx, |workbench, cx| {
+        let tab = workbench.active_notebook_tab().unwrap().0;
+        let placement = crate::webview::Placement::recorded(&workbench.notifications.overlay);
+        workbench.notebook_views.views.get_mut(&tab).unwrap().recorded = Some(placement);
+        workbench.set_notebook_scroll_top(tab, 150.);
+        workbench.notify_warning("Notebook message");
+        cx.notify();
+        tab
+    });
+    cx.run_until_parked();
+    let toast = cx.debug_bounds("notification-toasts").unwrap();
+    workbench.read_with(cx, |workbench, _| {
+        let view = &workbench.notebook_views.views[&tab];
+        assert!(view.scroll_top > 0.);
+        let list = view.bounds.get();
+        let clip = Bounds::new(list.origin, size(list.size.width - px(super::overview_ruler::RULER_WIDTH), list.size.height));
+        assert!(toast.intersects(&clip));
+        assert_eq!(view.recorded.as_ref().unwrap().applied_hole(), Some(toast.intersect(&clip) - clip.origin));
+    });
+}
+
 /// An untitled notebook of `cells` shown in its editor, as `vscode.openNotebookDocument` and `showNotebookDocument`.
 fn workbench_with_cells(cells: serde_json::Value, cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut VisualTestContext, std::sync::mpsc::Receiver<crate::host_sync::HostMessage>) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();

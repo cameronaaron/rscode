@@ -1965,7 +1965,7 @@ fn an_opaque_accepted_shell_during_a_theme_preview_withdraws_the_request(cx: &mu
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("User")).unwrap();
     let settings_path = dir.join("User/settings.json");
-    std::fs::write(&settings_path, r#"{ "workbench.colorTheme": "Liquid Glass", "window.glass.blur": 4 }"#).unwrap();
+    std::fs::write(&settings_path, r#"{ "workbench.colorTheme": "Liquid Glass", "window.glass.blur": 4, "workbench.experimental.modernUI": false }"#).unwrap();
     let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[("rscode.liquid-glass", &manifest)]), dir.join("User"), None)));
     let (sender, _messages) = std::sync::mpsc::channel();
     let (workbench, cx) = cx.add_window_view(|_, cx| {
@@ -1983,9 +1983,22 @@ fn an_opaque_accepted_shell_during_a_theme_preview_withdraws_the_request(cx: &mu
         let id = workbench.entity_id();
         KwinDesktop::shared().windows.iter().find(|(window, _)| window.entity_id() == id).map(|(_, want)| *want)
     };
+    assert_eq!(request(cx), Some(None), "a classic window starts without a desktop blur request");
+    assert!(!workbench.read_with(cx, |w, _| w.controls_kwin_blur()));
+    let set_modern = |cx: &mut gpui::VisualTestContext, enabled: bool| {
+        let settings = serde_json::json!({ "workbench.colorTheme": "Liquid Glass", "window.glass.blur": 4, "workbench.experimental.modernUI": enabled });
+        std::fs::write(&settings_path, settings.to_string()).unwrap();
+        workbench.update(cx, |workbench, cx| workbench.reload_changed_settings_files(cx));
+    };
+    set_modern(cx, true);
+    assert!(workbench.read_with(cx, |w, _| w.controls_kwin_blur()));
     assert_eq!(request(cx), Some(Some(4)), "the user's glass pick requests the blur");
     workbench.update(cx, |workbench, cx| workbench.set_color_theme("Dark 2026", SettingTarget::Preview, cx));
     assert_eq!(request(cx), Some(Some(4)), "a preview alone leaves the authorized request alone");
+    set_modern(cx, false);
+    assert_eq!(request(cx), Some(None), "changing only the layout withdraws a preview request");
+    set_modern(cx, true);
+    assert_eq!(request(cx), Some(Some(4)), "the accepted theme still owns the request");
     std::fs::write(&settings_path, r##"{ "workbench.colorTheme": "Liquid Glass", "window.glass.blur": 4, "workbench.colorCustomizations": { "editor.background": "#101010" } }"##).unwrap();
     workbench.update(cx, |workbench, cx| workbench.reload_changed_settings_files(cx));
     assert_eq!(request(cx), Some(Some(4)), "a customization of another color leaves the request alone");

@@ -19,6 +19,9 @@
 		"rscode/editor/comment": {
 			"blockCommentLines": "Alihkan Komentar Blok di Sekitar Baris"
 		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Tidak dapat menyalin gambar ke papan klip."
+		},
 		"rscode/update": {
 			"downloadCanceled": "Unduhan dibatalkan",
 			"downloadFailed": "Tidak dapat mengunduh pembaruan: {0}",

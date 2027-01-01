@@ -86,6 +86,11 @@ pub fn main(process_args: Vec<String>, working_dir: &Path, app_root: &Path) -> i
             }
         };
     }
+    // A rejected protocol launch has no window to release a wait marker.
+    if parsed.flag("wait") && let Err(error) = parsed.protocol_url() {
+        eprintln!("{error}");
+        return 0;
+    }
     let mut argv = args.to_vec();
     if parsed.flag("transient") {
         match add_transient_dirs(&mut argv) {

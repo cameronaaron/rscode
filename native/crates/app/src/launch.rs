@@ -151,12 +151,34 @@ pub fn listen(socket: &Path) -> Option<UnboundedReceiver<Launch>> {
     Some(receiver)
 }
 
+/// windows.ts `isHiddenWindowMode`: `--hidden-window` is honored only while running extension tests.
+pub fn is_hidden_window_mode(hidden_window: bool, extension_tests: bool) -> bool {
+    hidden_window && extension_tests
+}
+
+/// Set at startup when this instance runs in `is_hidden_window_mode`: nothing it opens may activate the application.
+pub struct HiddenWindowMode;
+
+impl gpui::Global for HiddenWindowMode {}
+
+/// launchMainService.ts `start` (`app.focus({ steal: true })`): on macOS a window focused programmatically does not
+/// activate the application, so a second instance's launch brings the app to the foreground itself. An
+/// instance in hidden-window mode never activates the app.
+fn activate_on_launch(macos: bool, hidden_window_mode: bool, activate: impl FnOnce()) {
+    if macos && !hidden_window_mode {
+        activate();
+    }
+}
+
 /// Opens each launch until the app quits.
 pub fn handle_launches(mut launches: UnboundedReceiver<Launch>, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(launch) = launches.next().await {
             let _ = cx.update(|cx| match launch {
-                Launch::Open { args, cwd, launched_from_cli } => crate::workbench::host::start_open_window(args, cwd, false, launched_from_cli, cx),
+                Launch::Open { args, cwd, launched_from_cli } => {
+                    activate_on_launch(cfg!(target_os = "macos"), cx.has_global::<HiddenWindowMode>(), || cx.activate(true));
+                    crate::workbench::host::start_open_window(args, cwd, false, launched_from_cli, cx);
+                }
                 Launch::Status(reply) => drop(reply.send(main_diagnostics(cx))),
             });
         }
@@ -253,6 +275,29 @@ mod tests {
         #[cfg(unix)]
         std::fs::remove_file(&socket).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// windows.ts `isHiddenWindowMode`: `--hidden-window` only counts while running extension tests.
+    #[test]
+    fn hidden_window_mode_needs_extension_tests() {
+        assert!(!is_hidden_window_mode(false, false));
+        assert!(!is_hidden_window_mode(true, false));
+        assert!(!is_hidden_window_mode(false, true));
+        assert!(is_hidden_window_mode(true, true));
+    }
+
+    /// launchMainService.ts `start`: a second instance's launch activates the app on macOS, unless the instance runs in
+    /// hidden-window mode.
+    #[test]
+    fn a_second_launch_activates_the_app_on_macos_unless_hidden() {
+        let calls = std::cell::Cell::new(0);
+        activate_on_launch(true, false, || calls.set(calls.get() + 1));
+        assert_eq!(calls.get(), 1);
+        for (macos, hidden) in [(true, true), (false, false), (false, true)] {
+            let calls = std::cell::Cell::new(0);
+            activate_on_launch(macos, hidden, || calls.set(calls.get() + 1));
+            assert_eq!(calls.get(), 0, "macos={macos} hidden={hidden}");
+        }
     }
 
     /// diagnosticsMainService.ts `getMainDiagnostics`: each window with its title and folders.

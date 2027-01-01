@@ -427,19 +427,19 @@ fn a_key_a_webview_takes_runs_its_keybinding_once_through_the_page(cx: &mut Test
     assert_eq!(shift_shift, [vec![], vec!["shiftCommand".to_string()]]);
 }
 
-/// webview.ts `handleKeyEvent`: the key every webview's host page hands back (`did-keydown`) runs its keybinding, the
-/// extension editor's README, an editor inset, a notebook's outputs and the welcome page's media as well as a panel. On
-/// Linux their view takes its keys from GPUI, so a host that dropped `did-keydown` lost Ctrl+P typed into it.
+/// webviewElement.ts `handleKeyEvent` dispatches keys returned by insets, notebook outputs and welcome media.
+/// A retired README cannot reach this fallback. The extension editor tests cover keys from mounted pages.
 #[gpui::test]
 fn a_key_any_webview_hands_back_runs_its_keybinding(cx: &mut TestAppContext) {
     let (workbench, cx, calls) = workbench_with(vec![kb_item("ctrl+p", "quickOpen", None)], cx);
     let event = |id: &str| crate::webview::WebviewEvent {
+        page_source: None,
         id: id.to_string(),
         channel: "did-keydown".into(),
         data: serde_json::json!({ "key": "p", "code": "KeyP", "keyCode": 80, "ctrlKey": true }),
         read: None,
     };
-    let ids = ["extension-editor-vscode.markdown-language-features".to_string(), format!("{}1", super::super::editor_insets::INSET_ID_PREFIX), format!("{}1", super::super::notebook_editor::WEBVIEW_ID_PREFIX)];
+    let ids = ["extension-editor-retired".to_string(), format!("{}1", super::super::editor_insets::INSET_ID_PREFIX), format!("{}1", super::super::notebook_editor::WEBVIEW_ID_PREFIX)];
     let mut ran = Vec::new();
     for id in &ids {
         workbench.update_in(cx, |workbench, window, cx| workbench.handle_webview_event(event(id), window, cx));
@@ -450,7 +450,7 @@ fn a_key_any_webview_hands_back_runs_its_keybinding(cx: &mut TestAppContext) {
     cx.run_until_parked();
     ran.push(("welcome".into(), calls.borrow_mut().drain(..).map(|(command, _)| command).collect()));
     let once = |id: &str| (id.to_string(), vec!["quickOpen".to_string()]);
-    assert_eq!(ran, [once(&ids[0]), once(&ids[1]), once(&ids[2]), once("welcome")]);
+    assert_eq!(ran, [(ids[0].clone(), vec![]), once(&ids[1]), once(&ids[2]), once("welcome")]);
 }
 
 /// keybindingRepeat.test.ts registers the editorActions.ts defaults and records the commands instead of moving groups.

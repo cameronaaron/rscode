@@ -12,6 +12,9 @@
 		"rscode/editor/comment": {
 			"blockCommentLines": "Přepnout komentář k bloku kolem řádků"
 		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Obrázek se nepovedlo zkopírovat do schránky."
+		},
 		"rscode/update": {
 			"downloadCanceled": "Stahování bylo zrušeno",
 			"downloadFailed": "Aktualizaci se nepovedlo stáhnout: {0}",
@@ -323,6 +326,9 @@
 		},
 		"rscode/editor/comment": {
 			"blockCommentLines": "Blockkommentar um Zeilen umschalten"
+		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Das Bild konnte nicht in die Zwischenablage kopiert werden."
 		},
 		"rscode/update": {
 			"downloadCanceled": "Der Download wurde abgebrochen",
@@ -636,6 +642,9 @@
 		"rscode/editor/comment": {
 			"blockCommentLines": "Alternar comentario de bloque alrededor de las líneas"
 		},
+		"rscode/mediaPreview": {
+			"copyImageError": "No se pudo copiar la imagen al portapapeles."
+		},
 		"rscode/update": {
 			"downloadCanceled": "La descarga se canceló",
 			"downloadFailed": "No se pudo descargar la actualización: {0}",
@@ -947,6 +956,9 @@
 		},
 		"rscode/editor/comment": {
 			"blockCommentLines": "Activer/désactiver le commentaire de bloc autour des lignes"
+		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Impossible de copier l’image dans le Presse-papiers."
 		},
 		"rscode/update": {
 			"downloadCanceled": "Le téléchargement a été annulé",
@@ -1260,6 +1272,9 @@
 		"rscode/editor/comment": {
 			"blockCommentLines": "Attiva/disattiva commento per il blocco intorno alle righe"
 		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Non è stato possibile copiare l'immagine negli Appunti."
+		},
 		"rscode/update": {
 			"downloadCanceled": "Il download è stato annullato",
 			"downloadFailed": "Non è stato possibile scaricare l'aggiornamento: {0}",
@@ -1571,6 +1586,9 @@
 		},
 		"rscode/editor/comment": {
 			"blockCommentLines": "行を囲むブロック コメントの切り替え"
+		},
+		"rscode/mediaPreview": {
+			"copyImageError": "画像をクリップボードにコピーできませんでした。"
 		},
 		"rscode/update": {
 			"downloadCanceled": "ダウンロードが取り消されました",
@@ -1884,6 +1902,9 @@
 		"rscode/editor/comment": {
 			"blockCommentLines": "줄 주위에 블록 주석 설정/해제"
 		},
+		"rscode/mediaPreview": {
+			"copyImageError": "이미지를 클립보드에 복사할 수 없습니다."
+		},
 		"rscode/update": {
 			"downloadCanceled": "다운로드가 취소되었습니다.",
 			"downloadFailed": "업데이트를 다운로드할 수 없습니다. {0}",
@@ -2195,6 +2216,9 @@
 		},
 		"rscode/editor/comment": {
 			"blockCommentLines": "Przełącz komentarz blokowy wokół wierszy"
+		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Nie można skopiować obrazu do schowka."
 		},
 		"rscode/update": {
 			"downloadCanceled": "Pobieranie zostało anulowane",
@@ -2508,6 +2532,9 @@
 		"rscode/editor/comment": {
 			"blockCommentLines": "Ativar/Desativar Comentário de Bloco ao Redor das Linhas"
 		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Não foi possível copiar a imagem para a área de transferência."
+		},
 		"rscode/update": {
 			"downloadCanceled": "O download foi cancelado",
 			"downloadFailed": "Não foi possível baixar a atualização: {0}",
@@ -2819,6 +2846,9 @@
 		},
 		"rscode/editor/comment": {
 			"blockCommentLines": "Переключить блочный комментарий вокруг строк"
+		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Не удалось скопировать изображение в буфер обмена."
 		},
 		"rscode/update": {
 			"downloadCanceled": "Скачивание отменено",
@@ -3132,6 +3162,9 @@
 		"rscode/editor/comment": {
 			"blockCommentLines": "Satırların Çevresindeki Blok Açıklamasını Aç/Kapat"
 		},
+		"rscode/mediaPreview": {
+			"copyImageError": "Görüntü panoya kopyalanamadı."
+		},
 		"rscode/update": {
 			"downloadCanceled": "İndirme iptal edildi",
 			"downloadFailed": "Güncelleştirme indirilemedi: {0}",
@@ -3444,6 +3477,9 @@
 		"rscode/editor/comment": {
 			"blockCommentLines": "切换行周围的块注释"
 		},
+		"rscode/mediaPreview": {
+			"copyImageError": "无法将图像复制到剪贴板。"
+		},
 		"rscode/update": {
 			"downloadCanceled": "下载已取消",
 			"downloadFailed": "无法下载更新: {0}",
@@ -3755,6 +3791,9 @@
 		},
 		"rscode/editor/comment": {
 			"blockCommentLines": "切換行周圍的區塊註解"
+		},
+		"rscode/mediaPreview": {
+			"copyImageError": "無法將影像複製到剪貼簿。"
 		},
 		"rscode/update": {
 			"downloadCanceled": "下載已取消",

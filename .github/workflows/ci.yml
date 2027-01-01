@@ -158,10 +158,14 @@ jobs:
         with:
           rust-cache-job: test
           upstream-mode: tests
-      # The checks job has no VS Code checkout. Require the host page here so the test cannot skip.
+      # The checks job has no VS Code checkout. Require the host page here so neither test can skip.
       - run: |
           test -f upstream/src/vs/workbench/contrib/webview/browser/pre/index.html
-          bun test port/tools/build/webview-paste.test.ts
+          bun test port/tools/build/webview-paste.test.ts port/tools/build/webview-menu.test.ts
+      # Ubuntu 24.04 blocks unprivileged user namespaces, and the inotify watch limit tests pass without running there.
+      - run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          unshare -r true
       - name: Install the Zed extension fixture target
         working-directory: native
         run: rustup target add wasm32-wasip2

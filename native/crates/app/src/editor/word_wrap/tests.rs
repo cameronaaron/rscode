@@ -317,6 +317,16 @@ fn editor(text: &str, column: usize) -> EditorGroup {
     group
 }
 
+/// viewLayout.ts `_computeContentWidth` with `isViewportWrapping`: a view zone's `minWidthInPx` does not count.
+#[test]
+fn a_wide_view_zone_does_not_scroll_a_wrapped_editor() {
+    let mut group = editor("function main()", 80);
+    let viewport = group.viewport;
+    let editor = group.active_mut().unwrap();
+    editor.add_wide_view_zone(None, 18., 900.);
+    assert_eq!(editor.scroll_width(viewport), viewport.width);
+}
+
 /// viewLine.ts: "main" after "function " (column 9) at a 7.224px space width anchors at round(65.016) = 65.
 #[test]
 fn a_widget_anchor_sits_on_the_rounded_pixel_offset() {

@@ -340,3 +340,35 @@ fn moving_down_twice_at_a_shaped_document_end_resets_the_preferred_column() {
     editor.move_vertically(false, false, 1);
     assert_eq!(editor.selection().head, Position::new(0, 1));
 }
+
+/// A layout takes time in proportion to its line, and every frame and cursor move asks for it: a very long line is
+/// laid out once, until the line or what is drawn between its chars changes.
+#[test]
+fn a_very_long_line_is_laid_out_once_until_it_changes() {
+    let mut editor = crate::editor::edit::tests::editor(&"a".repeat(200_000), "\n");
+    let first = editor.line_layout(0);
+    assert_eq!(editor.line_layout(0).visible.as_ptr(), first.visible.as_ptr(), "laid out again");
+    let hint = InjectedText { position: Position::new(0, 0), columns: 3., content: "abc".into(), wrap: WrapWidth::Chars, owner: InjectionOwner::InlayHint, id: 0, at_range_start: true };
+    editor.set_injected_text(InjectionOwner::InlayHint, vec![hint]);
+    assert_eq!(editor.line_layout(0).x(1), 4.);
+    editor.type_text("b");
+    assert_eq!(editor.line_layout(0).len(), 200_001);
+}
+
+#[test]
+fn long_layouts_bound_retained_buffers_even_when_few_lines_are_cached() {
+    let key = LayoutKey { model_version: 1, text_len: 3, tab_size: 4, injection_signature: 0, hidden: Vec::new(), shaped: None };
+    let layout = LineLayout::new("abc", 4, []);
+    let cost = layout.buffer_bytes(&key);
+    assert!(cost >= 4 * size_of::<f32>() + 3 * size_of::<usize>());
+    let mut cache = ShapedLineCache::default();
+    for line in [0, 1, 0] {
+        cache.keep_layout_with_budget(line, key.clone(), layout.clone(), cost * 2);
+    }
+    assert_eq!(cache.long_layouts.len(), 2, "replacing a layout only charges it once");
+    cache.keep_layout_with_budget(2, key.clone(), layout.clone(), cost * 2);
+    assert_eq!(cache.long_layouts.len(), 1);
+    assert!(cache.long_layout(2, &key).is_some());
+    cache.keep_layout_with_budget(2, key, layout, cost - 1);
+    assert!(cache.long_layouts.is_empty(), "an oversized replacement also retires the old entry");
+}

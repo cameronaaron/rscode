@@ -65,7 +65,9 @@ impl Workbench {
             self.commands.unregister(&format!("{SEARCH_BY_STORE}{}", store.id));
         }
         for store in self.stores.enabled() {
-            let filter = crate::extensions_model::store_filter(&store.name);
+            // A name can coincide with another store's id or with an earlier store's name.
+            let unambiguous = self.stores.find(&store.name).is_some_and(|resolved| resolved.id == store.id);
+            let filter = crate::extensions_model::store_filter(if unambiguous { &store.name } else { &store.id });
             self.commands.register(format!("{SEARCH_BY_STORE}{}", store.id), move |workbench, _, window, cx| {
                 workbench.search_extensions(&filter, window, cx);
                 Outcome::done()
@@ -458,4 +460,4 @@ fn set_enabled(entries: &mut Vec<Value>, product: &[Value], id: &str, enabled: b
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

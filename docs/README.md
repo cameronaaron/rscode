@@ -84,6 +84,7 @@ Before you write a helper, look for its home here. Each row is the one place the
 | Path label relative to the workspace | `app/src/quick_input.rs::path_label` |
 | Fuzzy match with highlight ranges | `app/src/filters.rs::matches_fuzzy`, `app/src/filters.rs::fuzzy_score` |
 | Diff of two texts | `diff/src/lib.rs::compute_diff` |
+| Print to stdout or stderr | `println!` and `eprintln!`; a crate that prints takes them from `stdio/src/lib.rs` at its root |
 
 No shared home yet: a generic button, a select box, a count badge, text measurement (`text_width`), the font constants, the UTF-16 helpers and `basename` each have a copy per feature. Use the copy nearest to your code and do not add one more. Joining the copies is a change of its own, not a side effect of a feature.
 

@@ -733,6 +733,15 @@ impl Workbench {
 
     /// Opens or activates the notebook's editor; the editor id the host knows it by.
     pub(super) fn show_notebook(&mut self, key: &str, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> NotebookResult {
+        let tab_model_id = self.open_notebook_tab(key, options, window, cx);
+        self.editors_changed(cx);
+        self.update_notebook_cell_status_bars(key, cx);
+        Ok(json!(self.host.notebooks.editor(tab_model_id).expect("synced above").id))
+    }
+
+    /// A cell document can open in a background group. Its caller restores the active group before publishing
+    /// either the notebook or the text editor delta.
+    fn open_notebook_tab(&mut self, key: &str, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> u32 {
         let path = Path::new(key);
         if !self.enter_requested_modal_group(&options["position"], window, cx) {
             self.activate_column(&options["position"], Some((NOTEBOOK_EDITOR_SCHEME, path)));
@@ -777,9 +786,7 @@ impl Workbench {
                 false => window.focus(&self.notebook_views.list_focus, cx),
             }
         }
-        self.editors_changed(cx);
-        self.update_notebook_cell_status_bars(key, cx);
-        Ok(json!(self.host.notebooks.editor(tab_model_id).expect("synced above").id))
+        tab_model_id
     }
 
     /// The notebook editor of every notebook tab; a new tab's editor focuses the first cell.
@@ -1233,7 +1240,7 @@ impl Workbench {
     }
 
     /// Opening a cell's URI as an editor shows its notebook (`vscode.open`, `showTextDocument` of a cell document).
-    pub(super) fn show_notebook_of_cell(&mut self, cell_uri: &Value, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> Option<NotebookResult> {
+    pub(super) fn show_notebook_of_cell(&mut self, cell_uri: &Value, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         let (model, index) = self.host.notebooks.cell(cell_uri)?;
         let key = model.uri_string();
         let mut options = options.clone();
@@ -1241,10 +1248,8 @@ impl Workbench {
         if options.get("pinned").is_none() {
             options["pinned"] = json!(true);
         }
-        Some(self.show_notebook(&key, &options, window, cx).map(|_| {
-            // The focused cell's model is what the active code editor edits.
-            self.editors.active().filter(|cell| cell.document().scheme == CELL_SCHEME).map_or(Value::Null, |cell| json!(crate::host_sync::snapshot_id(cell)))
-        }))
+        self.open_notebook_tab(&key, &options, window, cx);
+        Some(key)
     }
 }
 

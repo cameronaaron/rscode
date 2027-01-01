@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 use crate::zip::write_stored;
 
@@ -234,4 +236,73 @@ fn skips_an_invalid_extension() {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("package.json"), r#"{"name":"bad","publisher":"port","version":"1.0.0","engines":{"vscode":"^9.0.0"},"main":"x"}"#).unwrap();
     assert!(fixture.extensions.scan().unwrap().is_empty());
+}
+
+#[test]
+fn the_installer_runs_jobs_in_order_on_its_own_thread_and_wakes_the_session() {
+    let fixture = Fixture::new("installer-order");
+    let inbox = crate::Inbox::default();
+    let installer = Installer::new(fixture.extensions.clone_for_profile(), Vec::new(), inbox.waker());
+    installer.queue(Job::InstallFolder(fixture.root.join("missing")), 1);
+    installer.queue(Job::Delta(Vec::new(), vec!["a.b".into()]), 2);
+    let done = finished_jobs(&installer, 2);
+    assert_eq!(done.iter().map(|(_, reply)| *reply).collect::<Vec<_>>(), [1, 2]);
+    assert!(done[0].0.is_err(), "a missing folder does not install");
+    assert_eq!(done[1].0.as_ref().unwrap().1, ["a.b"]);
+    assert!(matches!(inbox.receiver.recv_timeout(Duration::from_secs(10)), Ok(crate::Incoming::Wake)));
+}
+
+/// Waits for `count` jobs of `installer`.
+fn finished_jobs(installer: &Installer<i32>, count: usize) -> Vec<(DiskResult, i32)> {
+    (0..count).map(|_| installer.done.recv_timeout(Duration::from_secs(10)).expect("the installer answers each job")).collect()
+}
+
+fn named_vsix(fixture: &Fixture, name: &str, metadata: Value) -> Job {
+    let manifest = json!({ "name": name, "publisher": "port", "version": "1.0.0", "engines": { "vscode": "^1.80.0" }, "__metadata": metadata }).to_string();
+    let file = fixture.root.join(format!("{name}.vsix"));
+    std::fs::write(&file, write_stored(&[("extension/package.json", manifest.as_bytes())])).unwrap();
+    Job::InstallVsix(file)
+}
+
+#[test]
+fn a_package_with_invalid_metadata_fails_and_the_next_job_installs() {
+    let fixture = Fixture::new("installer-metadata");
+    let installer = Installer::new(fixture.extensions.clone_for_profile(), Vec::new(), crate::Inbox::default().waker());
+    installer.queue(named_vsix(&fixture, "number", json!(1)), 1);
+    installer.queue(named_vsix(&fixture, "null", Value::Null), 2);
+    let done = finished_jobs(&installer, 2);
+    assert_eq!(done[0].0.as_ref().unwrap_err().to_string(), "The __metadata of package.json is not an object.");
+    assert!(done[1].0.is_ok());
+    assert_eq!(fixture.profile_ids(), [("port.null".to_owned(), "port.null-1.0.0".to_owned())]);
+}
+
+#[test]
+fn jobs_queued_when_the_session_ends_still_install() {
+    let fixture = Fixture::new("installer-dropped");
+    let installer = Installer::new(fixture.extensions.clone_for_profile(), Vec::new(), crate::Inbox::default().waker());
+    let jobs: Vec<Job> = ["one", "two", "three"].map(|name| named_vsix(&fixture, name, json!({}))).into();
+    // Each job holds a sender until the installer has tried to return its result.
+    let (reply, done) = channel::<()>();
+    for job in jobs {
+        installer.queue(job, reply.clone());
+    }
+    drop(reply);
+    drop(installer);
+    assert_eq!(done.recv_timeout(Duration::from_secs(10)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    assert_eq!(fixture.profile_ids().len(), 3);
+}
+
+/// The installer of an ended session can still run beside the one of the next session or another window.
+#[test]
+fn installers_of_one_folder_keep_each_others_extensions() {
+    let fixture = Fixture::new("installer-shared");
+    let installers = [0, 1].map(|_| Installer::new(fixture.extensions.clone_for_profile(), Vec::new(), crate::Inbox::default().waker()));
+    let jobs: Vec<Job> = (0..40).map(|index| named_vsix(&fixture, &format!("sample{index}"), json!({}))).collect();
+    for (index, job) in jobs.into_iter().enumerate() {
+        installers[index % 2].queue(job, 0);
+    }
+    for installer in &installers {
+        assert!(finished_jobs(installer, 20).iter().all(|(result, _)| result.is_ok()));
+    }
+    assert_eq!(fixture.profile_ids().len(), 40);
 }

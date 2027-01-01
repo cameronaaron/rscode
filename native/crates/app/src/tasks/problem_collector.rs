@@ -50,6 +50,10 @@ pub struct ProblemCollector {
     has_started: bool,
     /// Output not ended by a line break yet.
     partial_line: String,
+    /// No line break of `partial_line` before this byte ends a line.
+    scanned: usize,
+    /// The byte after the last line break of `partial_line` that was read: an OSC title was open there.
+    open_title: Option<usize>,
     /// A watch pattern already consumed the pending line unless the next read confirms a wrap.
     watch_reported: bool,
 }
@@ -85,6 +89,8 @@ impl ProblemCollector {
             active_background: BTreeSet::new(),
             has_started: false,
             partial_line: String::new(),
+            scanned: 0,
+            open_title: None,
             watch_reported: false,
         };
         if !collector.is_watching() {
@@ -119,46 +125,55 @@ impl ProblemCollector {
     pub fn process_output(&mut self, data: &str, conpty: Option<(usize, usize)>, markers: &dyn Markers, changes: &mut Vec<MarkerChange>) -> Vec<CollectorEvent> {
         self.partial_line.push_str(data);
         let mut events = Vec::new();
-        let mut start = 0;
-        let repaint = conpty.filter(|&(_, rows)| rows > 1 && self.partial_line.contains('\r')).map(|(cols, rows)| (cols, format!("\r\n\x1b[{};{cols}H", rows - 1)));
-        while let Some(offset) = self.partial_line[start..].find(['\n', '\r']) {
-            let index = start + offset;
+        let mut line_start = 0;
+        let repaint = conpty.filter(|&(_, rows)| rows > 1 && self.partial_line[self.scanned..].contains('\r')).map(|(cols, rows)| (cols, format!("\r\n\x1b[{};{cols}H", rows - 1)));
+        loop {
+            let Some(offset) = self.partial_line[self.scanned..].find(['\n', '\r']) else {
+                self.scanned = self.partial_line.len();
+                break;
+            };
+            let index = self.scanned + offset;
             // An OSC title can contain line breaks and span PTY reads.
-            if let Some((_, title)) = self.partial_line[..index].rsplit_once("\x1b]")
-                && !title.contains('\x07') && !title.contains("\x1b\\")
-            {
-                start = index + 1;
+            let unread = &self.partial_line[self.open_title.unwrap_or(line_start)..index];
+            let title = unread.rsplit_once("\x1b]").map(|(_, title)| title).or(self.open_title.and(Some(unread)));
+            if title.is_some_and(|title| !title.contains('\x07') && !title.contains("\x1b\\")) {
+                self.scanned = index + 1;
+                self.open_title = Some(index + 1);
                 continue;
             }
             let end = &self.partial_line[index..];
             let mut pending = false;
             // On scroll ConPTY moves back to the previous row's last column and rewrites that cell.
-            if let Some((cols, repaint)) = &repaint && index >= *cols {
+            if let Some((cols, repaint)) = &repaint && index - line_start >= *cols {
                 if let Some(next) = end.strip_prefix(repaint)
                     && let Some(cell) = next.chars().next()
-                    && self.partial_line[..index].ends_with(cell)
+                    && self.partial_line[line_start..index].ends_with(cell)
                 {
                     self.partial_line.drain(index..index + repaint.len() + cell.len_utf8());
                     self.watch_reported = false;
-                    start = index;
+                    self.scanned = index;
                     continue;
                 }
                 pending = repaint.starts_with(end);
             }
-            let line = strip_ansi(&self.partial_line[..index]);
+            let line = strip_ansi(&self.partial_line[line_start..index]);
             if pending {
                 // A quiet watcher must signal now, but its prefix can still be part of a wrapped diagnostic.
                 if !self.watch_reported && self.is_watching() {
                     self.watch_reported = self.try_begin(&line, markers, changes, &mut events) || self.try_finish(&line, markers, changes, &mut events);
                 }
                 self.reset_current_resource(changes);
+                self.scanned = index;
                 break;
             }
-            let after = index + if end.starts_with("\r\n") { 2 } else { 1 };
-            self.partial_line.drain(..after);
-            start = 0;
+            line_start = index + if end.starts_with("\r\n") { 2 } else { 1 };
+            self.scanned = line_start;
+            self.open_title = None;
             events.extend(self.process_line(&line, markers, changes));
         }
+        self.partial_line.drain(..line_start);
+        self.scanned -= line_start;
+        self.open_title = self.open_title.map(|from| from - line_start);
         events
     }
 
@@ -195,6 +210,8 @@ impl ProblemCollector {
     pub fn done(&mut self, markers: &dyn Markers, changes: &mut Vec<MarkerChange>) {
         if !self.partial_line.is_empty() {
             let line = strip_ansi(&std::mem::take(&mut self.partial_line));
+            self.scanned = 0;
+            self.open_title = None;
             self.process_line(line.trim_end_matches(['\r', '\n']), markers, changes);
         }
         if self.is_watching() {
@@ -382,6 +399,9 @@ impl ProblemCollector {
 
 /// `removeAnsiEscapeCodes`: CSI and OSC sequences and other escapes out of the output.
 pub fn strip_ansi(text: &str) -> String {
+    if !text.contains('\x1b') {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(char) = chars.next() {
@@ -455,6 +475,115 @@ mod tests {
         assert_eq!(changes[1], MarkerChange::Set { owner: "go".into(), resource: "/b.go".into(), markers: vec![json!({ "severity": 8, "startLineNumber": 3, "startColumn": 1, "endLineNumber": 3, "endColumn": (1u64 << 31) - 1, "message": "z" })] });
         assert_eq!(changes[2], MarkerChange::Remove { owner: "go".into(), resources: vec!["/old.go".into()] });
         assert_eq!(collector.number_of_matches, 3);
+    }
+
+    /// `process_output` when it read the pending line from its start on every packet.
+    fn process_output_from_the_start(collector: &mut ProblemCollector, data: &str, conpty: Option<(usize, usize)>, markers: &dyn Markers, changes: &mut Vec<MarkerChange>) -> Vec<CollectorEvent> {
+        collector.partial_line.push_str(data);
+        let mut events = Vec::new();
+        let mut start = 0;
+        let repaint = conpty.filter(|&(_, rows)| rows > 1 && collector.partial_line.contains('\r')).map(|(cols, rows)| (cols, format!("\r\n\x1b[{};{cols}H", rows - 1)));
+        while let Some(offset) = collector.partial_line[start..].find(['\n', '\r']) {
+            let index = start + offset;
+            if let Some((_, title)) = collector.partial_line[..index].rsplit_once("\x1b]")
+                && !title.contains('\x07') && !title.contains("\x1b\\")
+            {
+                start = index + 1;
+                continue;
+            }
+            let end = &collector.partial_line[index..];
+            let mut pending = false;
+            if let Some((cols, repaint)) = &repaint && index >= *cols {
+                if let Some(next) = end.strip_prefix(repaint)
+                    && let Some(cell) = next.chars().next()
+                    && collector.partial_line[..index].ends_with(cell)
+                {
+                    collector.partial_line.drain(index..index + repaint.len() + cell.len_utf8());
+                    collector.watch_reported = false;
+                    start = index;
+                    continue;
+                }
+                pending = repaint.starts_with(end);
+            }
+            let line = strip_ansi(&collector.partial_line[..index]);
+            if pending {
+                if !collector.watch_reported && collector.is_watching() {
+                    collector.watch_reported = collector.try_begin(&line, markers, changes, &mut events) || collector.try_finish(&line, markers, changes, &mut events);
+                }
+                collector.reset_current_resource(changes);
+                break;
+            }
+            let after = index + if end.starts_with("\r\n") { 2 } else { 1 };
+            collector.partial_line.drain(..after);
+            start = 0;
+            events.extend(collector.process_line(&line, markers, changes));
+        }
+        events
+    }
+
+    /// The lines read from `packets` that match no pattern, after both ways to read them agree on every packet.
+    fn lines(matcher: &ProblemMatcher, packets: &[&str], conpty: Option<(usize, usize)>) -> Vec<String> {
+        let service = Service { existing: vec![PathBuf::from("/old.go")] };
+        let [mut collector, mut expected] = [(); 2].map(|()| {
+            let mut collector = ProblemCollector::new(vec![matcher.clone()], &service);
+            collector.buffer_length = usize::MAX;
+            collector
+        });
+        let (mut changes, mut expected_changes) = (Vec::new(), Vec::new());
+        for packet in packets {
+            let events = collector.process_output(packet, conpty, &service, &mut changes);
+            assert_eq!(events, process_output_from_the_start(&mut expected, packet, conpty, &service, &mut expected_changes), "{packets:?}");
+            assert_eq!(changes, expected_changes, "{packets:?}");
+            assert_eq!(collector.buffer, expected.buffer, "{packets:?}");
+            assert_eq!((&collector.partial_line, collector.watch_reported), (&expected.partial_line, expected.watch_reported), "{packets:?}");
+        }
+        collector.done(&service, &mut changes);
+        expected.done(&service, &mut expected_changes);
+        assert_eq!((&collector.buffer, changes), (&expected.buffer, expected_changes), "{packets:?}");
+        collector.buffer
+    }
+
+    #[test]
+    fn a_packet_boundary_at_any_byte_keeps_the_lines() {
+        let matcher = matcher(&Registry::new(&[]), true);
+        let output = "start\r\na\rb\n\u{e9}\x1b]0;t\r\nu\n\x07c\x1b]0;v\nw\x1b\\\r\nabc\r\n\x1b[2;3Hcdef\nend\r\ng";
+        assert_eq!(lines(&matcher, &[output], None), ["a", "b", "\u{e9}c", "abc", "cdef", "g"]);
+        assert_eq!(lines(&matcher, &[output], Some((3, 3))), ["a", "b", "\u{e9}c", "abcdef", "g"]);
+        assert_eq!(lines(&matcher, &["a\r", "\nb"], None), ["a", "", "b"], "a CRLF in two packets is two breaks");
+        let boundaries: Vec<usize> = (0..=output.len()).filter(|&index| output.is_char_boundary(index)).collect();
+        for (position, &first) in boundaries.iter().enumerate() {
+            for &second in &boundaries[position..] {
+                for conpty in [None, Some((3, 3))] {
+                    lines(&matcher, &[&output[..first], &output[first..second], &output[second..]], conpty);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_packets_give_the_lines_of_a_read_from_the_start() {
+        let matcher = matcher(&Registry::new(&[]), true);
+        let pieces = ["a", "b", "\u{e9}", "\n", "\r", "\r\n", "\x1b]", "\x07", "\x1b\\", "\x1b", "]", "\\", "\x1b[31m", "\r\n\x1b[2;3H", "start\r\n", "end\r\n"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % limit as u64) as usize
+        };
+        for _ in 0..5000 {
+            let mut packets = vec![String::new()];
+            for _ in 0..below(40) {
+                for char in pieces[below(pieces.len())].chars() {
+                    if below(4) == 0 {
+                        packets.push(String::new());
+                    }
+                    packets.last_mut().unwrap().push(char);
+                }
+            }
+            let packets: Vec<&str> = packets.iter().map(String::as_str).collect();
+            lines(&matcher, &packets, [None, Some((3, 3))][below(2)]);
+        }
     }
 
     #[test]

@@ -172,7 +172,7 @@ fn collapse() {
 
 /// Applies an edit to `text` and moves the model's regions with it, as the text model's decorations do.
 fn edit(model: &mut FoldingModel, text: &mut Vec<String>, start: Position, end: Position, inserted: &str) {
-    model.accept_edit(start, end, end_of(start, inserted), text[start.line].chars().count());
+    model.accept_edits(&EditBatch::one(start, end, end_of(start, inserted)), |_| text[start.line].chars().count());
     let mut joined = text.join("\n");
     let offset = |position: Position| text[..position.line].iter().map(|line| line.len() + 1).sum::<usize>() + text[position.line].char_indices().nth(position.column).map_or(text[position.line].len(), |(index, _)| index);
     joined.replace_range(offset(start)..offset(end), inserted);

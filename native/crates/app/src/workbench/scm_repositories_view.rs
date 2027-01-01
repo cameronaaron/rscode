@@ -210,8 +210,8 @@ impl Workbench {
             if workbench.open_moved_view(SCM_REPOSITORIES_VIEW, cx) {
                 return Outcome::done();
             }
-            workbench.side_bar_view = super::search_view::SideBarView::Scm;
-            workbench.set_part_hidden(super::layout::Part::SideBar, false, cx);
+            // `openView`: the Source Control container opens where it is, also when it moved as a whole.
+            workbench.show_view_container(super::view_locations::SCM_CONTAINER, cx);
             workbench.expand_pane(PaneContainer::Scm, SCM_REPOSITORIES_VIEW, cx);
             window.focus(&workbench.scm.repositories.focus.clone(), cx);
             Outcome::done()

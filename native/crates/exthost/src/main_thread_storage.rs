@@ -83,20 +83,21 @@ impl MainThreadStorage {
             Some(Arg::Json(value)) => value,
             _ => &Value::Null,
         };
-        let shared = arg(0).as_bool() == Some(true);
-        let mut profile = self.profile.lock().unwrap();
-        let mut workspace = self.workspace.lock().unwrap();
-        let storage = if shared { &mut *profile } else { &mut *workspace };
+        // Only the storage the call names is locked, and never while a state becomes text: the UI thread takes both locks.
+        let storage = if arg(0).as_bool() == Some(true) { &self.profile } else { &self.workspace };
         match method {
             "$initializeExtensionStorage" => {
                 let Some(extension_id) = arg(1).as_str() else { return Reply::Empty };
-                storage.get(extension_id).map_or(Reply::Empty, |raw| Reply::Json(Value::String(raw.to_owned())))
+                storage.lock().unwrap().get(extension_id).map_or(Reply::Empty, |raw| Reply::Json(Value::String(raw.to_owned())))
             }
             "$setValue" => {
                 let Some(extension_id) = arg(1).as_str() else { return Reply::Empty };
                 match arg(2) {
-                    Value::Null => storage.delete(extension_id),
-                    state => storage.set(extension_id, state.to_string()),
+                    Value::Null => storage.lock().unwrap().delete(extension_id),
+                    state => {
+                        let raw = state.to_string();
+                        storage.lock().unwrap().set(extension_id, raw);
+                    }
                 }
                 Reply::Empty
             }
@@ -105,7 +106,7 @@ impl MainThreadStorage {
                 let Some(id) = extension["id"].as_str() else { return Reply::Empty };
                 let id = id.to_lowercase();
                 let key = format!("extensionKeys/{id}@{}", extension["version"].as_str().unwrap_or_default());
-                profile.set(&key, arg(1).to_string());
+                self.profile.lock().unwrap().set(&key, arg(1).to_string());
                 Reply::Empty
             }
             _ => Reply::Empty,
@@ -156,6 +157,50 @@ mod tests {
         assert_eq!(other.workspace.lock().unwrap().get(key), None, "another empty window has its own");
         let unknown = MainThreadStorage::open(&paths, &global, None).unwrap();
         assert_eq!(unknown.workspace.lock().unwrap().path(), None, "no id: in memory");
+        let _ = std::fs::remove_dir_all(&user_data);
+    }
+
+    /// `globalState` and `workspaceState` of one extension: a write takes only the lock of the storage it goes to, a
+    /// read right after it answers it, and a dropped session leaves both in their files.
+    #[test]
+    fn an_extension_state_write_locks_its_own_storage_and_survives_the_session() {
+        let user_data = std::env::temp_dir().join(format!("exthost-extension-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&user_data);
+        let paths = SessionPaths { app_root: Path::new("/app"), user_data: &user_data, workspace: None };
+        let global = user_data.join("User/globalStorage");
+        let open = || MainThreadStorage::open(&paths, &global, Some("1")).unwrap();
+        let args = |shared: bool, state: Value| [Arg::Json(json!(shared)), Arg::Json(json!("pub.ext")), Arg::Json(state)];
+        let stored = |storage: &mut MainThreadStorage, shared: bool| match storage.serve("$initializeExtensionStorage", &args(shared, Value::Null)) {
+            Reply::Json(raw) => Some(raw),
+            _ => None,
+        };
+
+        let mut storage = open();
+        for shared in [true, false] {
+            let other = if shared { storage.workspace.clone() } else { storage.profile.clone() };
+            let held = other.lock().unwrap();
+            let (written, answered) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    storage.serve("$setValue", &args(shared, json!({ "old": 1 })));
+                    storage.serve("$setValue", &args(shared, json!({ "shared": shared })));
+                    written.send(()).unwrap();
+                });
+                let served = answered.recv_timeout(std::time::Duration::from_secs(5));
+                drop(held);
+                served.expect("the write does not wait for the other storage");
+            });
+        }
+        assert_eq!(stored(&mut storage, true), Some(json!(r#"{"shared":true}"#)));
+        assert_eq!(stored(&mut storage, false), Some(json!(r#"{"shared":false}"#)));
+        drop(storage);
+
+        let mut storage = open();
+        assert_eq!(stored(&mut storage, true), Some(json!(r#"{"shared":true}"#)));
+        assert_eq!(stored(&mut storage, false), Some(json!(r#"{"shared":false}"#)));
+        storage.serve("$setValue", &args(true, Value::Null));
+        drop(storage);
+        assert_eq!(stored(&mut open(), true), None, "a removed state stays removed");
         let _ = std::fs::remove_dir_all(&user_data);
     }
 }

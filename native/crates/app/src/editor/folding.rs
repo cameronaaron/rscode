@@ -5,6 +5,7 @@
 use std::ops::Range;
 
 use super::cursor::{Position, Selection};
+use super::edit_batch::EditBatch;
 use super::indent_level;
 
 pub const MAX_FOLDING_REGIONS: usize = 0xFFFF;
@@ -766,16 +767,23 @@ impl FoldingModel {
         changed
     }
 
-    /// Moves each region's lines with an edit of `start..end` into text ending at `new_end`, as the decoration the
-    /// region keeps does: collapsed and manual ones grow when typing at their edges. `start_line_len` is the length
-    /// of the start line before the edit, the one column that decides where a decoration at a line's end goes.
-    pub fn accept_edit(&mut self, start: Position, end: Position, new_end: Position, start_line_len: usize) {
+    /// Moves each region's lines with the edits, as the decoration the region keeps does: collapsed and manual ones
+    /// grow when typing at their edges. `start_line_len` is the length of an edit's start line before it, the one column
+    /// that decides where a decoration at a line's end goes.
+    pub(crate) fn accept_edits(&mut self, batch: &EditBatch, start_line_len: impl Fn(usize) -> usize) {
         if self.regions.len() == 0 {
             return;
         }
-        let line_end = |line: usize| Position::new(line, if line == start.line { start_line_len } else if line == end.line { end.column } else { 0 });
+        let whole_line = |line: usize| [Position::new(line, 0), Position::new(line, usize::MAX)];
+        let line_after = |line: usize, stick_to_previous: bool| {
+            let moved = batch.track_range(whole_line(line), |[Position { line, .. }, _], edit| {
+                let line_end = if line == edit.start.line { start_line_len(edit.index) } else if line == edit.end.line { edit.end.column } else { 0 };
+                Some(whole_line(tracked(Position::new(line, line_end), edit.start, edit.end, edit.new_end, stick_to_previous).line))
+            });
+            moved.expect("no step drops a line")[0].line
+        };
         let mut hidden_until = 0;
-        let mut ranges = self.regions.ranges.clone();
+        let mut ranges = std::mem::take(&mut self.regions.ranges);
         for range in ranges.iter_mut() {
             let is_hidden = range.end <= hidden_until;
             if range.collapsed && range.end > hidden_until {
@@ -783,8 +791,8 @@ impl FoldingModel {
             }
             // `AlwaysGrowsWhenTypingAtEdges` sticks the start to the char before, `NeverGrows...` the end.
             let grows = !is_hidden && (range.collapsed || range.source != FoldSource::Provider);
-            range.start = tracked(line_end(range.start - 1), start, end, new_end, grows).line + 1;
-            range.end = tracked(line_end(range.end - 1), start, end, new_end, !grows).line + 1;
+            range.start = line_after(range.start - 1, grows) + 1;
+            range.end = line_after(range.end - 1, !grows) + 1;
         }
         self.regions = FoldingRegions::new(ranges);
         // The view model's hidden areas are decorations too: they move with the edit as the regions do.

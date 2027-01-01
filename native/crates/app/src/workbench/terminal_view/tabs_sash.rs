@@ -78,9 +78,12 @@ pub(super) fn has_action_bar(width: f32) -> bool {
 
 impl Workbench {
     /// terminalGroup.ts `layout`: the view may have moved out of its original container.
+    pub(super) fn terminal_in_panel(&self, part: EntityId) -> bool {
+        self.part_views.get(&CachedPart::Grid(Part::Panel)).is_some_and(|panel| panel.entity_id() == part)
+    }
+
     fn terminal_tabs_storage(&self, part: EntityId) -> (&'static str, f32) {
-        let in_panel = self.part_views.get(&CachedPart::Grid(Part::Panel)).is_some_and(|panel| panel.entity_id() == part);
-        if in_panel && self.arrangement().panel.is_horizontal() {
+        if self.terminal_in_panel(part) && self.arrangement().panel.is_horizontal() {
             (WIDTH_HORIZONTAL_KEY, DEFAULT_WIDTH)
         } else {
             (WIDTH_VERTICAL_KEY, NARROW_VIEW_WIDTH)

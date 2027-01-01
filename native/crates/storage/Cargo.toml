@@ -17,6 +17,7 @@ rusqlite = { version = "0.44", features = ["backup"] }
 tempfile = "3"
 serde.workspace = true
 serde_json.workspace = true
+stdio = { path = "../stdio" }
 
 # Bundle SQLite like upstream's @vscode/sqlite3. Windows has no SQLite library to link,
 # and older macOS releases lack sqlite3_set_clientdata, which rusqlite calls on startup.

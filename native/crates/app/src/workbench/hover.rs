@@ -16,7 +16,6 @@ use serde_json::Value;
 
 use super::Workbench;
 use super::context_menu::{LayoutAnchorPosition, layout2d};
-use super::list_scroll::SCROLLBAR_SIZE;
 use super::markdown_view::{MarkdownActions, MarkdownStyle};
 use crate::markdown::{Block, MarkdownString, Span, parse};
 
@@ -294,6 +293,7 @@ enum LinkTitle {
 struct ShownHover {
     target: HoverTarget,
     text: String,
+    has_markdown_link: bool,
     fade_in: bool,
     serial: usize,
     /// `IHoverOptions.trapFocus`: Tab stays in the hover.
@@ -311,6 +311,8 @@ struct ShownHover {
     measured: Rc<Cell<Option<Size<f32>>>>,
     /// The contents' scroll position while the hover is cut to its maximum height.
     scroll: ScrollHandle,
+    /// Where the last frame drew the hover in its window, none while it measures: the native webviews it covers hide.
+    drawn: Cell<Option<Bounds<Pixels>>>,
 }
 
 #[derive(Default)]
@@ -527,6 +529,11 @@ impl Workbench {
     }
 
     /// hoverService.ts `showManagedHover` (`list.showHover`): the target's hover at once, placed by its bounds.
+    /// Where the hover showing in the main window was drawn last.
+    pub(super) fn drawn_hover_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.hovers.shown.as_ref().filter(|_| self.auxiliary_windows.active().is_none())?.drawn.get()
+    }
+
     pub(super) fn show_managed_hover(&mut self, id: impl Into<ElementId>, content: HoverContent, options: HoverOptions, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.hovers.target = Some(HoverTarget { id: id.into(), content, options, bounds, mouse_x: None });
         self.hovers.dismissed = false;
@@ -558,7 +565,8 @@ impl Workbench {
         if let HoverContent::TreeItem { view, handle } = &target.content {
             self.resolve_tree_item_hover(view, handle.clone(), target.id.clone(), window, cx);
         }
-        self.hovers.shown = Some(ShownHover { target, text, fade_in, serial: self.hovers.shown_count, trap_focus: false, return_focus: None, focused_link: None, hovered_link: 0, link_title: None, last_scroll_y: Cell::default(), measured: Rc::default(), scroll: ScrollHandle::new() });
+        let has_markdown_link = markdown_has_link(&target.content, &text);
+        self.hovers.shown = Some(ShownHover { target, text, has_markdown_link, fade_in, serial: self.hovers.shown_count, trap_focus: false, return_focus: None, focused_link: None, hovered_link: 0, link_title: None, last_scroll_y: Cell::default(), measured: Rc::default(), scroll: ScrollHandle::new(), drawn: Cell::new(None) });
         cx.notify();
     }
 
@@ -579,6 +587,7 @@ impl Workbench {
         shown.hovered_link = 0;
         shown.link_title = None;
         shown.measured = Rc::default();
+        shown.has_markdown_link = markdown_has_link(&content, &text);
         shown.text = text;
         shown.target.content = content.clone();
         self.hovers.last = Some(shown.target.clone());
@@ -799,7 +808,7 @@ impl Workbench {
         let max_height = f32::from(viewport.height) * hover.target.options.max_height_ratio;
         let height = content_height + 2. * PADDING_Y + HOVER_BORDER_WIDTH;
         let scrolls = is_markdown && !measuring && height > max_height;
-        let scrollbar = if scrolls { SCROLLBAR_SIZE } else { 0. };
+        let scrollbar = if scrolls { self.default_scrollbar_size() } else { 0. };
         let size = Size { width: (content_width + 2. * padding_x + scrollbar).min(MAX_WIDTH - HOVER_BORDER_WIDTH) + HOVER_BORDER_WIDTH, height: if scrolls { max_height } else { height } };
         // A tooltip shown by itself has no hovered target: it points at where the entry was laid out.
         let target = if update { self.update_entry_bounds()? } else { hover.target.bounds };
@@ -813,6 +822,11 @@ impl Workbench {
         let gear = self.app_root.join("node_modules/@vscode/codicons/src/icons/gear.svg");
         // The measuring frame lays the contents out at the window's origin, where nothing narrows them.
         let origin = if measuring { point(0., 0.) } else { layout.origin };
+        // The webviews under the hover hide from the next frame (`update_webview_panels`).
+        let drawn = (!measuring).then(|| Bounds { origin: point(px(origin.x), px(origin.y)), size: Size { width: px(size.width), height: px(size.height) } });
+        if hover.drawn.replace(drawn) != drawn {
+            super::part_view::redraw_after_frame(window, cx);
+        }
         let panel = div()
             .id("workbench-hover")
             .debug_selector(|| "workbench-hover".into())
@@ -823,8 +837,9 @@ impl Workbench {
             .when(measuring, |panel| panel.invisible())
             .when(!measuring, |panel| panel.w(px(size.width)))
             .when(!update && !measuring, |panel| panel.h(px(size.height)))
-            // The wheel over a scrolling hover moves its contents, not what is under it.
+            // Only a scrolling hover takes the wheel. Short linked hovers shield their links from covered targets.
             .when(scrolls, |panel| panel.occlude())
+            .when(!scrolls && !measuring && hover.has_markdown_link, |panel| panel.block_mouse_except_scroll())
             .px(px(padding_x))
             .py(px(PADDING_Y))
             .border_1()
@@ -1141,6 +1156,11 @@ fn section_values(markdown: &Value) -> Vec<&Value> {
         Value::Array(sections) => sections.iter().filter(|section| !crate::markdown::is_empty(section)).collect(),
         _ => vec![markdown],
     }
+}
+
+/// hoverWidget.ts checks the raw Markdown for these link markers when deciding hideOnHover.
+fn markdown_has_link(content: &HoverContent, text: &str) -> bool {
+    matches!(content, HoverContent::Markdown(_)) && (text.contains("](") || text.contains("</a>"))
 }
 
 fn markdown_value(markdown: &Value) -> String {

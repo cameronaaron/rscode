@@ -5,6 +5,7 @@ pub(super) mod grid;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod ime;
 mod pty_turn;
+pub(super) use self::pty_turn::yield_once;
 mod tabs_sash;
 #[cfg(test)]
 pub(super) mod tests;
@@ -84,6 +85,30 @@ enum SelectionDrag {
     Canceled,
 }
 
+/// A task terminal can get a new process under the same id during a read or a prompt.
+#[derive(Clone, Copy)]
+struct PasteTarget {
+    id: u32,
+    launched: std::time::Instant,
+    queued: bool,
+}
+
+impl PasteTarget {
+    fn new(instance: &TerminalInstance, queued: bool) -> Self {
+        Self { id: instance.id, launched: instance.launched, queued }
+    }
+
+    fn current(self, view: &TerminalView) -> bool {
+        view.instance(self.id).is_some_and(|instance| {
+            #[cfg(any(target_os = "linux", test))]
+            if self.queued && instance.paste_overflowed() {
+                return false;
+            }
+            instance.launched == self.launched && instance.exit_code.is_none() && !instance.waiting_on_exit
+        })
+    }
+}
+
 /// A resolved `tabs.title` and every input it was resolved from, so a keystroke or a render reuses it instead
 /// of resolving again: resolving a `${cwdFolder}` title canonicalizes paths, which is filesystem work.
 struct CachedTitle {
@@ -104,6 +129,9 @@ struct CachedTitle {
 
 pub struct TerminalView {
     pub(super) focus: FocusHandle,
+    /// A preceding _paste can focus the terminal while another command waits on the same queue.
+    #[cfg(any(target_os = "linux", test))]
+    paste_focus_revision: u64,
     #[cfg(target_os = "macos")]
     ime_blur: Option<(ime::Owner, [gpui::Subscription; 2])>,
     pub(super) instances: Vec<TerminalInstance>,
@@ -287,6 +315,8 @@ impl TerminalView {
         }
         TerminalView {
             focus: cx.focus_handle().tab_stop(true),
+            #[cfg(any(target_os = "linux", test))]
+            paste_focus_revision: 0,
             #[cfg(target_os = "macos")]
             ime_blur: None,
             instances: Vec::new(),
@@ -402,17 +432,17 @@ impl TerminalView {
     }
 
     // Panel tabs and splits share a focus handle. A hidden pane may not paint again until it is active.
-    fn reset_ime(&mut self) {
-        #[cfg(target_os = "macos")]
+    fn reset_input(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "linux", test))]
         if let Some(instance) = self.active_instance_mut() {
-            instance.reset_ime();
+            instance.reset_input();
         }
     }
 
     /// A text editor or the panel can take over without another paint of the outgoing terminal editor.
     pub(super) fn clear_active_editor(&mut self) {
         if self.active_editor.is_some() {
-            self.reset_ime();
+            self.reset_input();
             self.active_editor = None;
         }
     }
@@ -420,7 +450,7 @@ impl TerminalView {
     /// `setActiveInstance`: the group holding `id` and its pane become active.
     pub(super) fn set_active(&mut self, id: u32) {
         if self.active_instance_id() != Some(id) {
-            self.reset_ime();
+            self.reset_input();
         }
         self.active_editor = self.editor_instances.contains(&id).then_some(id);
         self.last_active_editor = self.active_editor;
@@ -463,7 +493,7 @@ impl TerminalView {
             }
         }
         if previous != self.active_instance_id() && let Some(instance) = previous.and_then(|id| self.instance_mut(id)) {
-            instance.reset_ime();
+            instance.reset_input();
         }
     }
 
@@ -475,7 +505,7 @@ impl TerminalView {
             self.last_active_editor = None;
         }
         if self.active_editor.is_none() {
-            self.reset_ime();
+            self.reset_input();
         }
         self.groups.push(Group { instances: vec![id], active: 0 });
         self.active_group = self.groups.len() - 1;
@@ -716,8 +746,11 @@ impl Workbench {
         self.commands.register("workbench.action.terminal.pasteSelection", |workbench, _, window, cx| {
             // An empty selection clipboard is the empty string, which `_paste` still pastes and focuses for.
             let Some(id) = workbench.terminal_view.active_instance_id() else { return Outcome::done() };
+            if let Some(outcome) = workbench.request_selection_paste(id, true, false, window, cx) {
+                return outcome;
+            }
             let text = cx.read_from_primary().and_then(|item| item.text()).unwrap_or_default();
-            workbench.paste_into_terminal(id, text, window, cx)
+            workbench.paste_ready_text(id, text, false, window, cx)
         });
         self.commands.register("workbench.action.terminal.selectAll", |workbench, _, _, cx| {
             if let Some(instance) = workbench.terminal_view.active_instance_mut() {
@@ -763,7 +796,7 @@ impl Workbench {
             self.commands.register(command, move |workbench, _, window, cx| {
                 let view = &mut workbench.terminal_view;
                 if view.groups.len() > 1 {
-                    view.reset_ime();
+                    view.reset_input();
                     view.active_group = (view.active_group as isize + step).rem_euclid(view.groups.len() as isize) as usize;
                 }
                 workbench.open_terminal_view(window, cx);
@@ -774,7 +807,7 @@ impl Workbench {
             self.commands.register(command, move |workbench, _, window, cx| {
                 let view = &mut workbench.terminal_view;
                 if view.groups.get(view.active_group).is_some_and(|group| group.instances.len() > 1) {
-                    view.reset_ime();
+                    view.reset_input();
                     let group = &mut view.groups[view.active_group];
                     group.active = (group.active as isize + step).rem_euclid(group.instances.len() as isize) as usize;
                 }
@@ -875,7 +908,7 @@ impl Workbench {
     /// `viewsService.closeView(TERMINAL_VIEW_ID)`: the terminals keep running.
     pub(super) fn close_terminal_view(&mut self, cx: &mut Context<Self>) {
         if self.terminal_view.active_editor.is_none() {
-            self.terminal_view.reset_ime();
+            self.terminal_view.reset_input();
         }
         self.close_panel_view(TERMINAL_VIEW_ID, cx);
     }
@@ -1007,7 +1040,7 @@ impl Workbench {
             match group {
                 Some(index) => {
                     if view.active_editor.is_none() {
-                        view.reset_ime();
+                        view.reset_input();
                     }
                     let group = &mut view.groups[index];
                     let parent = group.instances.iter().position(|&instance| Some(instance) == split_from).expect("the group holds the parent");
@@ -1032,6 +1065,7 @@ impl Workbench {
         self.terminal_view.cancel_smooth_scroll(id);
         self.clear_terminal_notifications(id, window, cx);
         self.prepare_terminal_launch(&mut launch);
+        self.terminal_view.quick_fixes.clear(id);
         self.terminal_view.sync_output_timers.remove(&id);
         let colors = TerminalColors::new(&self.theme);
         let Some(instance) = self.terminal_view.instance_mut(id) else { return };
@@ -1270,7 +1304,9 @@ impl Workbench {
     fn apply_terminal_data(&mut self, id: u32, bytes: &[u8], colors: &TerminalColors, auto_replies: &Value, window: &mut Window, cx: &mut Context<Self>) -> AppliedTerminalData {
         let Some(instance) = self.terminal_view.instance_mut(id) else { return AppliedTerminalData::default() };
         let sequence_before = instance.sequence_title.clone();
+        let previous_command = instance.last_nonempty_command;
         let processed = instance.process(bytes, colors);
+        let nonempty_command_finished = instance.last_nonempty_command != previous_command;
         let sequence_changed = instance.sequence_title != sequence_before;
         let input_changed = processed.input_changed;
         let render_hold_released = processed.render_hold_released;
@@ -1286,7 +1322,6 @@ impl Workbench {
         instance.bell = false;
         self.task_output(id, &processed.text, cx);
         self.record_terminal_history(id, &processed.shell_events);
-        let finished = processed.shell_events.iter().any(|event| matches!(event, crate::terminal::shell_integration::ShellEvent::CommandFinished(_)));
         // A running command's output (`ExecutionData`) goes to the host alone; a command's start or end decorates.
         let command_changed = processed.shell_events.iter().any(|event| !matches!(event, crate::terminal::shell_integration::ShellEvent::ExecutionData(_)));
         self.terminal_output_to_host(id, processed);
@@ -1295,7 +1330,7 @@ impl Workbench {
         if sequence_changed {
             self.sync_terminals_to_host();
         }
-        if finished {
+        if nonempty_command_finished {
             self.terminal_command_finished_quick_fixes(id, cx);
         }
         let notifications = self.terminal_view.instance(id).is_some_and(|instance| !instance.osc99_sequences.is_empty());
@@ -1389,11 +1424,14 @@ impl Workbench {
     /// with it the view when it was the last one and `terminal.integrated.hideOnLastClosed` is on.
     pub(super) fn dispose_terminal(&mut self, id: u32, exit_reason: u8, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_terminal_notifications(id, window, cx);
+        self.cancel_terminal_scrollbar_drag(id);
         let view = &mut self.terminal_view;
         let had_focus = view.focus.is_focused(window);
         let Some(index) = view.instances.iter().position(|instance| instance.id == id) else { return };
         view.cancel_smooth_scroll(id);
-        let instance = view.instances.remove(index);
+        let mut instance = view.instances.remove(index);
+        instance.reset_input();
+        view.quick_fixes.clear(id);
         view.pane_bounds.remove(&id);
         view.sync_output_timers.remove(&id);
         let in_editor = view.editor_instances.contains(&id);
@@ -2255,13 +2293,174 @@ impl Workbench {
     /// terminal.clipboard.contribution.ts `paste`: the clipboard's text, else the path of the first resource copied to
     /// it when that is a file, else the empty string, which `_paste` still focuses the terminal for.
     fn paste_clipboard_into_terminal(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        #[cfg(target_os = "linux")]
+        if let Some(outcome) = self.request_selection_paste(id, false, false, window, cx) {
+            return outcome;
+        }
         let mut text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
         if text.is_empty()
             && let Some(path) = crate::clipboard::first_file_resource(cx)
         {
             text = path.to_string_lossy().into_owned();
         }
-        self.paste_into_terminal(id, text, window, cx)
+        self.paste_ready_text(id, text, false, window, cx)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn request_selection_paste(&mut self, id: u32, primary: bool, middle: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<Outcome> {
+        if !self.terminal_view.instance(id)?.can_queue_paste() {
+            return Some(Outcome::error("Too many pending terminal pastes"));
+        }
+        let read = cx.read_selection_async(primary, (!primary).then_some(crate::clipboard::FILE_FORMAT))?;
+        if middle {
+            self.sync_terminals_to_host();
+        }
+        Some(self.await_terminal_paste(id, read, middle, window, cx))
+    }
+
+    fn paste_ready_text(&mut self, id: u32, text: String, middle_selection: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let Some(instance) = self.terminal_view.instance(id) else { return Outcome::done() };
+        #[cfg(any(target_os = "linux", test))]
+        if instance.has_pending_paste() {
+            if text.len() > gpui::MAX_CLIPBOARD_SELECTION_BYTES {
+                return Outcome::error("Terminal paste is too large to queue");
+            }
+            let read = gpui::Task::ready(Some(gpui::ClipboardSelection::Text(text).into()));
+            return self.await_terminal_paste(id, read, middle_selection, window, cx);
+        }
+        self.paste_into_terminal(PasteTarget::new(instance, false), text, middle_selection, window, cx)
+    }
+
+    /// An X11 owner (including GTK in this process) may need our event loop to answer.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn await_terminal_paste(&mut self, id: u32, read: gpui::Task<Option<gpui::ClipboardOffer>>, middle_selection: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.await_terminal_paste_with(id, read, middle_selection, gpui::ClipboardOffer::revalidate, window, cx)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn await_terminal_paste_with(
+        &mut self,
+        id: u32,
+        read: gpui::Task<Option<gpui::ClipboardOffer>>,
+        middle_selection: bool,
+        revalidate: impl FnOnce(gpui::ClipboardOffer, &gpui::BackgroundExecutor) -> gpui::Task<Option<gpui::ClipboardOffer>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Outcome {
+        use futures::future::{Either, abortable, select};
+
+        let Some(instance) = self.terminal_view.instance_mut(id).filter(|instance| instance.exit_code.is_none() && !instance.waiting_on_exit) else { return Outcome::done() };
+        if !instance.can_queue_paste() {
+            return Outcome::error("Too many pending terminal pastes");
+        }
+        let target = PasteTarget::new(instance, true);
+        // Start the timer at submission. Even if an X server call itself stalls, later
+        // input cannot be held indefinitely. A confirmation prompt has no timeout.
+        let executor = cx.background_executor().clone();
+        let deadline = executor.now() + gpui::CLIPBOARD_SELECTION_TIMEOUT;
+        let timeout = executor.timer(deadline.saturating_duration_since(executor.now()));
+        // Both I/O phases can be interrupted. The turn itself is never skipped,
+        // even on cancellation, so only the head can release buffered input.
+        let (mut canceled, cancel) = abortable(std::future::pending::<()>());
+        let turn = instance.queue_paste(cancel.clone());
+        let focus = window.focused(cx);
+        let revision = self.terminal_view.paste_focus_revision;
+        let blurred = cancel.clone();
+        let blur = focus.as_ref().map(|handle| cx.on_blur(handle, window, move |workbench, window, _| {
+            if workbench.terminal_view.paste_focus_revision == revision || !workbench.terminal_view.focus.is_focused(window) {
+                blurred.abort();
+            }
+        }));
+        // A preceding paste may transfer focus from the original handle to the terminal.
+        // Leaving the terminal after that transfer still cancels the outstanding read.
+        let terminal_blur = (turn.is_some() && !self.terminal_view.focus.is_focused(window)).then(|| {
+            let blurred = cancel.clone();
+            cx.on_blur(&self.terminal_view.focus, window, move |_, _, _| blurred.abort())
+        });
+        let inactive = cancel.clone();
+        let activation = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() {
+                inactive.abort();
+            }
+        });
+        let (done, pending) = oneshot::channel();
+        cx.spawn_in(window, async move |workbench, cx| {
+            let offer = match select(select(timeout, &mut canceled), read).await {
+                Either::Left(_) => None,
+                Either::Right((offer, _)) => offer,
+            };
+            let offer = if let Some(turn) = turn {
+                let ready = executor.now();
+                let Ok(confirmations) = turn.await else {
+                    let _ = done.send(Ok(Value::Null));
+                    return;
+                };
+                // Earlier reads and owner checks consume the same deadline. Exclude
+                // only the time this already-read offer waited for user confirmation.
+                let paused: Duration = confirmations.into_iter()
+                    .map(|prompt| prompt.end.saturating_duration_since(prompt.start.max(ready)))
+                    .sum();
+                let remaining = (deadline + paused).saturating_duration_since(executor.now());
+                match offer {
+                    Some(offer) if !cancel.is_aborted() && !remaining.is_zero() => {
+                        match select(select(executor.timer(remaining), canceled), revalidate(offer, &executor)).await {
+                            Either::Left(_) => None,
+                            Either::Right((offer, _)) => offer,
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                offer
+            };
+            let (selection, reservation) = match offer {
+                Some(offer) => (Some(offer.selection), offer.still_owned),
+                None => (None, None),
+            };
+            let outcome = workbench.update_in(cx, |workbench, window, cx| {
+                drop((blur, terminal_blur, activation));
+                let same_focus = if workbench.terminal_view.paste_focus_revision == revision {
+                    window.focused(cx) == focus
+                } else {
+                    workbench.terminal_view.focus.is_focused(window)
+                };
+                if cancel.is_aborted() || !window.is_window_active() || !same_focus
+                    || workbench.terminal_view.active_instance_id() != Some(id)
+                    || !target.current(&workbench.terminal_view)
+                {
+                    return Outcome::done();
+                }
+                let text = match selection {
+                    Some(gpui::ClipboardSelection::Text(text)) => text,
+                    Some(gpui::ClipboardSelection::Fallback(files)) => crate::clipboard::first_file_in(&files).map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
+                    None => return Outcome::done(),
+                };
+                workbench.paste_into_terminal(target, text, middle_selection, window, cx)
+            });
+            let mut confirmation = None;
+            let result = match outcome {
+                Ok(Outcome::Ready(result)) => result,
+                Ok(Outcome::Pending(answer)) => {
+                    let opened = executor.now();
+                    let result = answer.await.unwrap_or(Ok(Value::Null));
+                    confirmation = Some(opened..executor.now());
+                    result
+                }
+                Err(_) => Ok(Value::Null),
+            };
+            drop(reservation);
+            let _ = workbench.update(cx, |workbench, cx| {
+                if let Some(instance) = workbench.terminal_view.instance_mut(id)
+                    && instance.launched == target.launched && instance.finish_paste(confirmation)
+                {
+                    workbench.sync_terminals_to_host();
+                    workbench.notify_terminal_parts(id, cx);
+                }
+            });
+            let _ = done.send(result);
+        })
+        .detach();
+        Outcome::Pending(pending)
     }
 
     /// terminal.clipboard.contribution.ts `_paste` after the checks: `this._ctx.instance.focus()` makes the paste's
@@ -2269,16 +2468,25 @@ impl Workbench {
     /// host (mainThreadTerminalService.ts `$acceptActiveTerminalChanged`) before the text is pasted, bracketed unless
     /// `terminal.integrated.ignoreBracketedPasteMode`. The input clears the selection (xterm `SelectionService.
     /// clearSelection` fires `onSelectionChange` -> `$acceptTerminalSelection`), so the host is synced again after it.
-    fn deliver_paste(&mut self, id: u32, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal_view.instance(id).is_none() {
+    fn deliver_paste(&mut self, target: PasteTarget, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !target.current(&self.terminal_view) {
             return;
         }
+        let id = target.id;
         self.terminal_view.set_active(id);
+        #[cfg(any(target_os = "linux", test))]
+        if target.queued && !self.terminal_view.focus.is_focused(window) {
+            self.terminal_view.paste_focus_revision = self.terminal_view.paste_focus_revision.wrapping_add(1);
+        }
         window.focus(&self.terminal_view.focus, cx);
         self.sync_terminals_to_host();
         let ignore_bracketed = self.setting("terminal.integrated.ignoreBracketedPasteMode") == true;
         if let Some(instance) = self.terminal_view.instance_mut(id) {
-            instance.paste(text, ignore_bracketed);
+            if target.queued {
+                instance.paste_at_front(text, ignore_bracketed);
+            } else {
+                instance.paste(text, ignore_bracketed);
+            }
         }
         self.sync_terminals_to_host();
         cx.notify();
@@ -2287,17 +2495,33 @@ impl Workbench {
     /// terminal.clipboard.contribution.ts `_paste`: `shouldPasteTerminalText` may ask first (Paste, Paste as one
     /// line, Cancel, and "Do not ask me again" turning the warning to `never`), then the terminals take the focus and
     /// terminal `id` gets the text. Pending until the prompt is answered, as `_paste` awaits it.
-    fn paste_into_terminal(&mut self, id: u32, text: String, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let Some(bracketed) = self.terminal_view.instance(id).map(|instance| instance.term.mode().contains(TermMode::BRACKETED_PASTE)) else { return Outcome::done() };
+    fn paste_into_terminal(&mut self, target: PasteTarget, text: String, middle_selection: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        if middle_selection {
+            // Chromium's native PRIMARY paste only fires for nonempty text. Paste
+            // and Paste Selection still call _paste("") and focus the terminal.
+            if !text.is_empty() {
+                self.deliver_paste(target, &text, window, cx);
+            }
+            return Outcome::done();
+        }
+        let Some(bracketed) = self.terminal_view.instance(target.id).map(|instance| instance.term.mode().contains(TermMode::BRACKETED_PASTE)) else { return Outcome::done() };
         let (count, preview) = match crate::terminal::check_paste(&text, bracketed, &self.setting("terminal.integrated.enableMultiLinePasteWarning")) {
             crate::terminal::PasteCheck::Paste(text) => {
-                self.deliver_paste(id, &text, window, cx);
+                self.deliver_paste(target, &text, window, cx);
                 return Outcome::done();
             }
             crate::terminal::PasteCheck::Ask { count, preview } => (count, preview),
         };
         let (message, detail) = crate::terminal::paste_prompt(count, &preview);
-        let answer = crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, gpui::PromptLevel::Warning, &message, Some(&detail), &crate::terminal::paste_buttons().each_ref().map(|label| label.as_ref()), Some(&crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/clipboard/browser/terminalClipboard#doNotAskAgain"), "Do not ask me again")), cx);
+        let buttons = crate::terminal::paste_buttons();
+        let checkbox = crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/clipboard/browser/terminalClipboard#doNotAskAgain"), "Do not ask me again");
+        // A native GTK dialog deactivates the parent window. Keep this confirmation in
+        // the workbench so a real FocusOut can still cancel the queued X11 reads.
+        let answer = if target.queued && !self.skip_dialogs {
+            self.show_custom_message_box(gpui::PromptLevel::Warning, message, Some(detail), buttons.map(|label| label.into_owned()).into(), Some((checkbox.into_owned(), false)), cx)
+        } else {
+            crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, gpui::PromptLevel::Warning, &message, Some(&detail), &buttons.each_ref().map(|label| label.as_ref()), Some(&checkbox), cx)
+        };
         let (done, pending) = oneshot::channel();
         cx.spawn_in(window, async move |workbench, cx| {
             let text = match answer.await {
@@ -2307,10 +2531,13 @@ impl Workbench {
             };
             if let Some((text, checked)) = text {
                 let _ = workbench.update_in(cx, |workbench, window, cx| {
+                    if !target.current(&workbench.terminal_view) {
+                        return;
+                    }
                     if checked {
                         workbench.update_setting("terminal.integrated.enableMultiLinePasteWarning", json!("never"));
                     }
-                    workbench.deliver_paste(id, &text, window, cx);
+                    workbench.deliver_paste(target, &text, window, cx);
                 });
             }
             let _ = done.send(Ok(Value::Null));
@@ -2357,12 +2584,14 @@ impl Workbench {
     /// The view below its title: the active group's panes and, at `terminal.integrated.tabs.location`, the tabs list.
     pub(super) fn terminal_body(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let view = &self.terminal_view;
+        // padding.css scopes block padding to .part.panel, even when the whole container moves.
+        let padded = self.modern_ui() && self.terminal_in_panel(window.current_view());
         let background = self.theme.color("terminal.background").unwrap_or(self.color("panel.background"));
         let border = self.color("terminal.border");
         let mut panes = div().relative().flex_1().min_w_0().h_full().flex();
         if let Some(group) = view.groups.get(view.active_group) {
             for (index, &id) in group.instances.iter().enumerate() {
-                panes = panes.child(self.terminal_pane(id, index > 0, border, cx));
+                panes = panes.child(self.terminal_pane(id, index > 0, border, padded, cx));
             }
         }
         if view.active_editor.is_none() {
@@ -2387,7 +2616,7 @@ impl Workbench {
             })
     }
 
-    pub(super) fn terminal_pane(&self, id: u32, border_left: bool, border: gpui::Rgba, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn terminal_pane(&self, id: u32, border_left: bool, border: gpui::Rgba, padded: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let entity = cx.entity();
         // terminalInstance.ts `TerminalInstanceDragAndDropController` takes drops in the panel's terminals only: a terminal
         // editor's go to editorDropTarget.ts's overlay, and the Test Results output is a `DetachedTerminal`, which has none.
@@ -2404,15 +2633,24 @@ impl Workbench {
                 .group_drag_over::<ExternalPaths>(drop_group.clone(), |style| style.opacity(1.))
                 .group_drag_over::<DraggedItems>(drop_group.clone(), |style| style.opacity(1.))
         });
+        // xterm.css and terminalLink.ts: an active link takes precedence over mouse reporting.
+        let mouse_cursor = if self.terminal_link_underline(id).is_some() {
+            gpui::CursorStyle::PointingHand
+        } else if self.terminal_view.instance(id).is_some_and(|instance| instance.term.is_mouse_tracking()) {
+            gpui::CursorStyle::Arrow
+        } else {
+            gpui::CursorStyle::IBeam
+        };
         div()
             .id(("terminal-pane", id as usize))
+            .cursor(mouse_cursor)
             .group(drop_group)
             .flex_1()
             .min_w_0()
             .h_full()
             .relative()
             .when(border_left, |pane| pane.border_l_1().border_color(border))
-            .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| entity.update(cx, |workbench, cx| workbench.paint_terminal_pane(id, bounds, window, cx))).size_full())
+            .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| entity.update(cx, |workbench, cx| workbench.paint_terminal_pane(id, bounds, padded, window, cx))).size_full())
             .child(self.terminal_scrollbar(id, cx))
             .children(self.terminal_sticky_scroll_hit_area(id, cx))
             .children(self.terminal_resize_overlay(id))
@@ -2448,7 +2686,7 @@ impl Workbench {
     }
 
     /// Lays out and paints one pane: the instance takes the columns and rows its pane fits (`_evaluateColsAndRows`).
-    fn paint_terminal_pane(&mut self, id: u32, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn paint_terminal_pane(&mut self, id: u32, bounds: Bounds<Pixels>, padded: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_metrics(window);
         let metrics = self.terminal_view.pane_metrics(id).expect("measured above");
         let scrollbar_width = self.terminal_scrollbar_width();
@@ -2498,7 +2736,6 @@ impl Workbench {
         let fixed_cols = self.terminal_view.instance(id).and_then(|instance| instance.fixed_cols);
         // `_evaluateColsAndRows`: a fixed width leaves 5px for its horizontal scroll bar.
         let scroll_bar_height = if fixed_cols.is_some() { 5. } else { 0. };
-        let padded = self.setting("workbench.experimental.modernUI") == true && !self.terminal_view.editor_instances.contains(&id) && !detached;
         let padding_block = if padded { grid::PADDING_BLOCK } else { 0. };
         let pane_height = f32::from(bounds.size.height);
         let (fitted_cols, rows) = metrics.grid_size(f32::from(bounds.size.width) - GUTTER - scrollbar_width, pane_height - 2. * padding_block - scroll_bar_height);
@@ -2554,7 +2791,7 @@ impl Workbench {
     }
 
     pub(super) fn terminal_scrollbar_width(&self) -> f32 {
-        if self.setting("workbench.experimental.modernUI") == true { SCROLLBAR_WIDTH_MODERN } else { SCROLLBAR_WIDTH }
+        if self.modern_ui() { SCROLLBAR_WIDTH_MODERN } else { SCROLLBAR_WIDTH }
     }
 
     /// The xterm.js options the settings set: `scrollback`, `wordSeparator`, `vtExtensions.kittyKeyboard` and
@@ -2728,8 +2965,14 @@ impl Workbench {
         if event.button == MouseButton::Middle {
             if self.setting("terminal.integrated.middleClickBehavior") == "paste" {
                 drop(self.paste_clipboard_into_terminal(id, window, cx));
-            } else if let Some(text) = selection_clipboard_text(cx) {
-                self.deliver_paste(id, &text, window, cx);
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if self.request_selection_paste(id, true, true, window, cx).is_some() {
+                return;
+            }
+            if let Some(text) = selection_clipboard_text(cx) {
+                drop(self.paste_ready_text(id, text, true, window, cx));
             } else {
                 // terminalInstance.ts `focus()` tells the host about the active terminal.
                 self.sync_terminals_to_host();
@@ -2962,6 +3205,7 @@ impl Workbench {
     /// Split and Kill actions on hover once the list is wide enough, only the icons while it is narrow.
     fn terminal_tabs_list(&self, at_left: bool, width: f32, part: gpui::EntityId, cx: &mut Context<Self>) -> impl IntoElement {
         let view = &self.terminal_view;
+        let radius = if self.modern_ui() { 4. } else { 0. };
         let foreground = self.foreground_or("foreground");
         let active_id = view.group_active_instance_id();
         // terminal.css `.tabs-list-container`: `padding-top: var(--vscode-spacing-size40)`.
@@ -2987,14 +3231,14 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .mx(px(self.pane_row_inset()))
-                    .rounded(px(4.))
+                    .rounded(px(radius))
                     .text_size(px(13.))
                     .cursor_pointer()
                     .text_color(foreground)
                     .when(active, |row| row.bg(self.color("list.inactiveSelectionBackground")).text_color(self.foreground_or("list.inactiveSelectionForeground")))
                     .when(!active, |row| row.hover(|row| row.bg(self.color("list.hoverBackground"))))
                     // `.is-active::before`, cut by the row's rounded corners.
-                    .when(active, |row| row.child(div().absolute().inset_0().rounded(px(4.)).border_l_1().border_color(self.color("terminal.tab.activeBorder"))))
+                    .when(active, |row| row.child(div().absolute().inset_0().rounded(px(radius)).border_l_1().border_color(self.color("terminal.tab.activeBorder"))))
                     // terminalTabsList.ts labels the tab `${prefix}$(icon) title`, one line of text: spaces, not a gap, around the icon.
                     .when(!prefix.is_empty(), |row| row.child(div().debug_selector(|| "terminal-tab-prefix".into()).flex_none().whitespace_nowrap().child(format!("{prefix} "))))
                     .map(|row| {
@@ -3008,7 +3252,7 @@ impl Workbench {
                         }
                         let description = self.terminal_description(instance);
                         // modernUI tabs.css: a .terminal-tabs-entry with text is padded 8px, not terminal.css's 10px.
-                        row.px(px(8.))
+                        row.px(px(if self.modern_ui() { 8. } else { 10. }))
                             .child(self.terminal_instance_icon(instance, foreground).debug_selector(|| "terminal-tab-icon".into()))
                             .child(
                                 // iconlabel.css `.label-description`: margin-left .5em, opacity .7, font-size .9em.

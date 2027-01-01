@@ -1071,7 +1071,7 @@ impl Workbench {
                 let editor = self.with_group(group, |workbench| workbench.editors.take_editor(index));
                 self.insert_moved_editor(editor);
                 if !keep_group {
-                    self.close_group_if_empty(group);
+                    self.close_group_if_empty(group, cx);
                 }
             }
             let (_, index) = self.webview_editor_group(&handle).expect("the panel's editor is open");
@@ -1247,11 +1247,17 @@ impl Workbench {
         if let Some(panel) = self.webview_panels.panels.iter().find(|panel| panel.editor == Some(tab) && panel.view_type == view_type) {
             return Ok(panel.handle.clone());
         }
+        let provider = &self.webview_panels.custom_editors.providers[view_type];
+        let settings = (provider.extension.clone(), provider.options["retainContextWhenHidden"] == true, provider.options["enableFindWidget"] == true);
+        self.push_custom_text_editor(tab, view_type, custom, settings)
+    }
+
+    /// A webview for the custom text editor of `tab`, with the provider's extension, `retainContextWhenHidden` and
+    /// `enableFindWidget`.
+    fn push_custom_text_editor(&mut self, tab: u32, view_type: &str, custom: CustomEditor, (extension, retain, find_enabled): (Value, bool, bool)) -> Result<String, Value> {
         self.detach_custom_text_editors(|panel| panel.editor == Some(tab));
         let (scheme, path) = uri_parts(&custom.resource)?;
         let (scheme, title) = (scheme.to_owned(), path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
-        let provider = &self.webview_panels.custom_editors.providers[view_type];
-        let (extension, retain, find_enabled) = (provider.extension.clone(), provider.options["retainContextWhenHidden"] == true, provider.options["enableFindWidget"] == true);
         let handle = self.next_custom_editor_handle();
         let mut panel = WebviewPanel::new(handle.clone(), scheme, path, view_type, title, &extension, Value::Null, retain, Some(custom));
         panel.editor = Some(tab);
@@ -1266,8 +1272,10 @@ impl Workbench {
         let Some(panel) = self.webview_panels.panels.iter().find(|panel| panel.editor == Some(source)) else { return };
         let resource = panel.custom.as_ref().expect("a custom text editor's panel").resource.clone();
         let custom = CustomEditor { resource, resolved: false, backup_id: None, navigation: Navigation::None, outline: None, diff: None };
+        // `CustomEditorInput.copy` needs no provider: a copy made while the host restarts resolves once it registers.
+        let settings = (json!({ "id": panel.extension_id }), panel.retain_context_when_hidden, panel.find_enabled);
         let view_type = panel.view_type.clone();
-        self.attach_custom_text_editor(copy, &view_type, custom).expect("the resource of an open panel");
+        self.push_custom_text_editor(copy, &view_type, custom, settings).expect("the resource of an open panel");
     }
 
     /// customEditorDiffInput.ts `copy`: a split custom editor diff gets webviews of its own.
@@ -1283,12 +1291,13 @@ impl Workbench {
                 let custom = side.custom.as_ref().expect("a diff side");
                 let part = custom.diff.as_ref().expect("a diff side");
                 let diff = DiffPart { side: part.side, original: part.original.clone(), modified: part.modified.clone(), joint: part.joint, tab: copy };
-                (side.scheme.clone(), side.path.clone(), side.view_type.clone(), side.title.clone(), side.find_enabled, custom.resource.clone(), diff)
+                let extension = json!({ "id": side.extension_id });
+                (side.scheme.clone(), side.path.clone(), side.view_type.clone(), side.title.clone(), side.find_enabled, extension, side.retain_context_when_hidden, custom.resource.clone(), diff)
             })
             .collect();
-        for (scheme, path, view_type, title, find_enabled, resource, diff) in sides {
+        // The sides' own extension and options, as for a copied custom text editor: no provider needs to be registered.
+        for (scheme, path, view_type, title, find_enabled, extension, retain, resource, diff) in sides {
             let custom = CustomEditor { resource, resolved: false, backup_id: None, navigation: Navigation::None, outline: None, diff: Some(diff) };
-            let (extension, retain) = self.custom_editor_provider(&view_type).expect("the provider of an open diff");
             let mut panel = WebviewPanel::new(self.next_custom_editor_handle(), scheme, path, &view_type, title, &extension, Value::Null, retain, Some(custom));
             panel.find_enabled = find_enabled;
             self.webview_panels.panels.push(panel);
@@ -1421,6 +1430,18 @@ impl Workbench {
             Ok(_) => self.host.send("ExtHostCustomEditors", "$disposeCustomTextEditorNavigation", vec![json!(handle)]),
             Err(error) => eprintln!("[custom editor] navigation: {error}"),
         }
+    }
+
+    /// mainThreadCustomEditors.ts `dispose`, when the host stops: its providers go, and with them the navigation and
+    /// outline of their editors, so the next host registers its view types again. Nothing is sent: the host that
+    /// resolved them is gone.
+    pub(super) fn dispose_custom_editor_providers(&mut self, cx: &mut Context<Self>) {
+        self.webview_panels.custom_editors.providers.clear();
+        for custom in self.webview_panels.panels.iter_mut().filter_map(|panel| panel.custom.as_mut()) {
+            custom.navigation = Navigation::None;
+            custom.outline = None;
+        }
+        self.outline_providers_changed(cx);
     }
 
     /// The provider's disposables end the navigation of its editors (`MainThreadCustomTextEditorNavigation.dispose`).

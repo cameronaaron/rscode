@@ -144,7 +144,7 @@ impl Workbench {
                         let mut request = config.window_request(FilesToOpen::default());
                         request.workspace = Some(config::workspace::Workspace::folder_uri(uri));
                         if config.force_new_window {
-                            super::host::open_window_request(None, request, cx);
+                            super::host::open_window_request(None, request, super::host::FocusMode::Transfer, cx);
                             return Outcome::done();
                         }
                         return workbench.relaunch_with(ShutdownReason::Load, request.workspace, FilesToOpen::default(), &config, window, cx);
@@ -276,7 +276,7 @@ impl Workbench {
             && let Some(files) = files.take()
         {
             match files_in_new_window {
-                true => super::host::open_window_request(None, config.window_request(files), cx),
+                true => super::host::open_window_request(None, config.window_request(files), super::host::FocusMode::Transfer, cx),
                 false => self.open_command_line_files(files, None, window, cx),
             }
         }
@@ -290,7 +290,7 @@ impl Workbench {
             } else if folder_in_new_window || super::host::window_on(&path, Some(window.window_handle()), cx).is_some() {
                 // `doOpen`: a window already on the workspace takes the files and comes to the front, even when this
                 // one would be reused.
-                super::host::open_window_request(Some(Openable::Workspace(path)), config.window_request(files.take().unwrap_or_default()), cx);
+                super::host::open_window_request(Some(Openable::Workspace(path)), config.window_request(files.take().unwrap_or_default()), super::host::FocusMode::Transfer, cx);
             } else {
                 self.relaunch_with(ShutdownReason::Load, Some(config::workspace::Workspace::unread(path)), files.take().unwrap_or_default(), &config, window, cx);
             }

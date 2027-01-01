@@ -145,6 +145,17 @@ test('a launch configuration becomes the adapter request arguments', () => {
 	expect(sessionKey({ name: 'Run', type: 'Delve' })).not.toBe(sessionKey({ name: 'Run', type: 'CodeLLDB' }));
 });
 
+test('same-named debug launches keep their resolved adapters in separate workspace folders', () => {
+	const launch = { name: 'Run', type: 'Delve' };
+	const resolved = new Map([
+		[sessionKey(launch, '/w/api'), 'api-adapter'],
+		[sessionKey(launch, '/w/worker'), 'worker-adapter'],
+	]);
+	expect(resolved.get(sessionKey(launch, '/w/api'))).toBe('api-adapter');
+	expect(resolved.get(sessionKey(launch, '/w/worker'))).toBe('worker-adapter');
+	expect(resolved.has(sessionKey(launch))).toBe(false);
+});
+
 test('a value that comes too late is undefined', async () => {
 	expect(await within(Promise.resolve([null]), 100)).toEqual([null]);
 	expect(await within(new Promise(resolve => setTimeout(resolve, 200, 'late')), 10)).toBeUndefined();

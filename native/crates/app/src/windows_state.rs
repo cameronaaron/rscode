@@ -41,7 +41,7 @@ impl WindowState {
     }
 }
 
-/// `IWindowUIState`: the mode, and the bounds in points from the top left of the display.
+/// `IWindowUIState`: the mode and GPUI bounds in points, relative to the virtual desktop on Windows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UiState {
     pub mode: u64,
@@ -228,7 +228,7 @@ pub fn is_minimized(window: &Window) -> bool {
 pub fn window_bounds(ui: UiState, cx: &App) -> Option<(DisplayId, WindowBounds)> {
     let display = cx.find_display(DisplayId::new(ui.display?))?;
     let bounds = Bounds::new(point(px(ui.x as f32), px(ui.y as f32)), size(px(ui.width as f32), px(ui.height as f32)));
-    if !Bounds::new(point(px(0.), px(0.)), display.bounds().size).intersects(&bounds) {
+    if !on_display(crate::keybindings::OS, display.bounds(), bounds) {
         return None;
     }
     let window_bounds = match ui.mode {
@@ -237,6 +237,12 @@ pub fn window_bounds(ui: UiState, cx: &App) -> Option<(DisplayId, WindowBounds)>
         _ => WindowBounds::Windowed(bounds),
     };
     Some((display.id(), window_bounds))
+}
+
+fn on_display(os: Os, display: Bounds<Pixels>, bounds: Bounds<Pixels>) -> bool {
+    // Windows' WM_MOVE and WindowsDisplay use the same desktop origin. AppKit reports display-relative bounds.
+    let origin = if os == Os::Windows { display.origin } else { point(px(0.), px(0.)) };
+    Bounds::new(origin, display.size).intersects(&bounds)
 }
 
 pub(crate) fn storage_file(user_data: &Path) -> PathBuf {
@@ -360,6 +366,15 @@ mod tests {
         assert_eq!(take_exact_restore(&dir), Some(ExactRestore { hide_application: true }));
         assert_eq!(take_exact_restore(&dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_restores_a_window_on_a_display_above_the_primary() {
+        let display = Bounds::new(point(px(-1038.), px(-1080.)), size(px(1920.), px(1080.)));
+        let window = |x, y| Bounds::new(point(px(x), px(y)), size(px(800.), px(600.)));
+        assert!(on_display(Os::Windows, display, window(-900., -1000.)));
+        assert!(!on_display(Os::Windows, display, window(100., 100.)));
+        assert!(on_display(Os::Macintosh, display, window(100., 100.)));
     }
 
     #[test]

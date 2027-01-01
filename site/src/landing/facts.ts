@@ -16,7 +16,7 @@ export const areas = [
   ["Workbench features", 68, 5],
   ["Platform services", 65, 4],
   ["Workbench services", 62, 5],
-  ["Extension API", 57, 2],
+  ["Extension API", 56, 3],
   ["Editor features", 57, 0],
   ["Window parts", 9, 3],
   ["Extension host", 6, 1],

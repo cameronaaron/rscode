@@ -152,31 +152,41 @@ pub fn resolve_language(packs: &Map<String, Value>, locale: &str) -> Option<Stri
     }
 }
 
+/// The messages of a manifest: what its `%key%` placeholders take, and the `package.nls.json` a translation replaced.
+pub struct ManifestMessages {
+    pub messages: Map<String, Value>,
+    /// None when nothing is translated, so `messages` are the originals.
+    pub originals: Option<Map<String, Value>>,
+}
+
 /// `getLocalizedMessages`: the messages `%key%` placeholders take, the defaults of package.nls.json overlaid with
 /// the language pack's `contents.package` for this id, else with `package.nls.<locale>.json` (trying shorter locales).
-pub fn localized_messages(folder: &Path, id: &str, nls: &Nls) -> Option<Map<String, Value>> {
+pub fn localized_messages(folder: &Path, id: &str, nls: &Nls) -> Option<ManifestMessages> {
     let read = |path: &Path| std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok());
     let defaults_path = folder.join("package.nls.json");
     let translation = nls.translations.get(id).and_then(Value::as_str);
     if let Some(translation) = translation {
-        let mut messages = read(&defaults_path).unwrap_or_default();
+        let originals = read(&defaults_path).unwrap_or_default();
+        let mut messages = originals.clone();
         let bundle = read(Path::new(translation)).unwrap_or_default();
         if let Some(package) = bundle.get("contents").and_then(|contents| contents.get("package")).and_then(Value::as_object) {
             messages.extend(package.clone());
         }
-        return Some(messages);
+        return Some(ManifestMessages { messages, originals: Some(originals) });
     }
     let mut messages = read(&defaults_path)?;
+    let mut originals = None;
     let mut locale = nls.language.as_str();
     loop {
         if let Some(localized) = read(&folder.join(format!("package.nls.{locale}.json"))) {
+            originals = Some(messages.clone());
             messages.extend(localized);
             break;
         }
         let Some(index) = locale.rfind('-') else { break };
         locale = &locale[..index];
     }
-    Some(messages)
+    Some(ManifestMessages { messages, originals })
 }
 
 /// `MainThreadLocalization.$fetchBuiltInBundleUri`: the active pack's translation file of a built-in extension.

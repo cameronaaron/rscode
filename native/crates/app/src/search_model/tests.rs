@@ -3,6 +3,23 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::editor::utf16_column;
+
+/// xorshift: the same cases in every run.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % end as u64) as usize
+    }
+
+    fn text(&mut self, parts: &[&str], count: usize) -> String {
+        (0..count).map(|_| parts[self.below(parts.len())]).collect()
+    }
+}
 
 fn one_line(line: usize, start: usize, end: usize) -> SearchRange {
     SearchRange { start_line: line, start_column: start, end_line: line, end_column: end }
@@ -72,6 +89,9 @@ fn the_same_match_is_added_once() {
     result.add(0, Path::new("/root/1"), &[text_search_match("preview 1", one_line(1, 1, 4))]);
     result.add(0, Path::new("/root/1"), &[text_search_match("preview 1", one_line(1, 1, 4))]);
     assert_eq!(result.count(), 1);
+    // The file changed between two reports: another text at the same place is another match.
+    result.add(0, Path::new("/root/1"), &[text_search_match("pREVIEW 1", one_line(1, 1, 4)), text_search_match("preview 1", one_line(1, 1, 4))]);
+    assert_eq!(result.count(), 2);
 }
 
 #[test]
@@ -305,6 +325,213 @@ fn matches_follow_model_and_dismissed_stay_out() {
     result.files[0].update_from_lines(&lines, &params);
     assert_eq!(result.files[0].matches.len(), 3);
     assert_eq!(result.count(), 3);
+}
+
+/// `text.substring(start, end)` in UTF-16 units.
+fn substring(text: &str, start: usize, end: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let end = end.min(units.len());
+    String::from_utf16_lossy(&units[start.min(end)..end])
+}
+
+/// `lcut` as it was: every word boundary from the start.
+fn lcut_from_the_start(text: &str, n: usize, prefix: &str) -> String {
+    let trimmed: Vec<u16> = text.trim_start().encode_utf16().collect();
+    let is_word = |index: usize| trimmed.get(index).is_some_and(|&unit| unit < 128 && is_word_char(unit as u8 as char));
+    let boundary = |index: usize| (index > 0 && is_word(index - 1)) != is_word(index);
+    let cut = (0..=trimmed.len()).filter(|&index| boundary(index)).take_while(|&index| trimmed.len() - index >= n).last().unwrap_or(0);
+    match trimmed.len() < n || cut == 0 {
+        true => String::from_utf16_lossy(&trimmed),
+        false => format!("{prefix}{}", String::from_utf16_lossy(&trimmed[cut..]).trim_start()),
+    }
+}
+
+#[test]
+fn lcut_from_the_end_cuts_where_it_did_from_the_start() {
+    let mut random = Random(7);
+    for _ in 0..5_000 {
+        let count = random.below(30);
+        let text = random.text(&["a", "bc", " ", "  ", ".", "_", "é", "\u{1F4BB}"], count);
+        let n = random.below(12);
+        assert_eq!(super::lcut(&text, n, "\u{2026}"), lcut_from_the_start(&text, n, "\u{2026}"), "{text:?} {n}");
+    }
+}
+
+/// `update_from_lines` as it was: each match with a copy of the lines it spans, its columns counted from their start.
+fn matches_with_own_lines(lines: &[String], params: &SearchParams) -> Vec<Match> {
+    let end = Position::new(lines.len() - 1, lines[lines.len() - 1].chars().count());
+    let own_lines = |found: FindMatch| {
+        let (start, end) = (found.range.start, found.range.end);
+        let (start_column, end_column) = (utf16_column(&lines[start.line], start.column), utf16_column(&lines[end.line], end.column));
+        let preview = SearchRange { start_line: 0, start_column, end_line: end.line - start.line, end_column };
+        Match::new(lines[start.line..=end.line].to_vec(), preview, SearchRange { start_line: start.line, end_line: end.line, ..preview })
+    };
+    find_matches(lines, params, Position::default()..end, false, DEFAULT_MAX_SEARCH_RESULTS).into_iter().map(own_lines).collect()
+}
+
+#[test]
+fn matches_that_share_their_lines_are_those_with_their_own_copy() {
+    let searches = [("needle", false), ("needle(?=.?.?-)", true), ("(?<=c )(needle|x)", true), ("-\\W", true), ("(n?eedle)\\n", true), ("needle\nneedle", false)];
+    let mut random = Random(11);
+    let mut multiline = 0;
+    for _ in 0..25 {
+        let lines: Vec<String> = (0..1 + random.below(4))
+            .map(|_| {
+                let [start, end] = [0; 2].map(|_| ["", "needle"][random.below(2)]);
+                let filler = [0; 6].map(|_| {
+                    let count = random.below(400);
+                    random.text(&["ab", "c ", "é", "\u{1F4BB}", "-", "x", "\t"], count)
+                });
+                format!("{start}{}{end}", filler.join("needle"))
+            })
+            .collect();
+        for (search_string, is_regex) in searches {
+            let params = SearchParams { search_string, is_regex, match_case: false, word_separators: None };
+            let mut file = FileMatch::default();
+            file.update_from_lines(&lines, &params);
+            assert!(file.matches == matches_with_own_lines(&lines, &params), "{search_string:?}");
+            for found in &file.matches {
+                let (range, line) = (found.range, &lines[found.range.start_line]);
+                let end = if range.start_line == range.end_line { range.end_column } else { usize::MAX };
+                let match_string = substring(line, range.start_column, end);
+                assert_eq!(found.match_string(), match_string);
+                let before = lcut_from_the_start(&substring(line, 0, range.start_column), 26, "\u{2026}");
+                let inside = substring(&match_string, 0, MAX_PREVIEW_CHARS.saturating_sub(utf16_len(&before)));
+                let after = substring(&substring(line, end, usize::MAX), 0, MAX_PREVIEW_CHARS.saturating_sub(utf16_len(&before) + utf16_len(&inside)));
+                let preview = found.preview();
+                assert_eq!((preview.before, preview.inside, preview.after), (before, inside, after), "{range:?} of {line:?}");
+                multiline += usize::from(range.start_line != range.end_line);
+            }
+        }
+    }
+    assert!(multiline > 0);
+}
+
+#[test]
+fn the_matches_of_a_long_line_share_one_copy_of_it() {
+    let lines = [format!("needle{} needle needle", "x".repeat(5_000))];
+    let mut file = FileMatch::default();
+    file.update_from_lines(&lines, &SearchParams { search_string: "needle", is_regex: false, match_case: false, word_separators: None });
+    let columns: Vec<_> = file.matches.iter().map(|found| (found.range.start_column, found.range.end_column)).collect();
+    assert_eq!(columns, [(0, 6), (5_007, 5_013), (5_014, 5_020)]);
+    assert_same_line(file.matches[0].text(), &lines[0]);
+    assert!(file.matches.iter().all(|found| std::ptr::eq(found.text(), file.matches[0].text())));
+    assert!(file.matches.iter().all(|found| found.match_string() == "needle"));
+}
+
+/// The line of an open file after Replace All, which writes each replacement over the whole range of its match.
+fn replaced_in_open_file(line: &str, search: &str, is_regex: bool, replace: &str, preserve_case: bool) -> String {
+    let mut file = FileMatch::default();
+    file.update_from_lines(&[line.to_string()], &SearchParams { search_string: search, is_regex, match_case: false, word_separators: None });
+    let (mut replaced, mut end) = (String::new(), 0);
+    for found in &file.matches {
+        replaced += &substring(line, end, found.range.start_column);
+        replaced += &found.replace_string(&pattern(replace, search, is_regex), preserve_case);
+        end = found.range.end_column;
+    }
+    replaced + &substring(line, end, usize::MAX)
+}
+
+/// Without a dump of both lines.
+#[track_caller]
+fn assert_same_line(replaced: &str, expected: &str) {
+    let same = replaced.chars().zip(expected.chars()).take_while(|(one, other)| one == other).count();
+    assert!(replaced == expected, "{} UTF-16 units, expected {}, the first {same} chars are the same", utf16_len(replaced), utf16_len(expected));
+}
+
+#[test]
+fn a_replacement_in_an_open_file_keeps_the_end_of_a_long_regex_match() {
+    let line: String = (0..5_000).map(|index| format!("{index:04} ")).collect();
+    assert_same_line(&replaced_in_open_file(&line, "^(.*)$", true, "$1;", false), &format!("{line};"));
+    // The second match is the longer one.
+    let (one, other) = ("a".repeat(12_000), "b".repeat(15_000));
+    assert_same_line(&replaced_in_open_file(&format!("{one} {other} c"), "(\\w+)", true, "$1;", false), &format!("{one}; {other}; c;"));
+}
+
+#[test]
+fn a_replacement_in_an_open_file_keeps_a_surrogate_pair_at_the_preview_limit() {
+    for before in 9_998..=10_000 {
+        let line = format!("{}\u{1F4BB}{}", "x".repeat(before), "y".repeat(5_000));
+        assert_same_line(&replaced_in_open_file(&line, "^(.*)$", true, "$1;", false), &format!("{line};"));
+        let line = format!("{}\u{1F4BB}", "x".repeat(before));
+        assert_same_line(&replaced_in_open_file(&line, "^(.*)$", true, "$1;", false), &format!("{line};"));
+    }
+}
+
+#[test]
+fn a_replacement_in_an_open_file_keeps_the_case_of_a_long_plain_match() {
+    let search = "needle ".repeat(200);
+    let line = format!("< {}>", search.to_uppercase());
+    assert_same_line(&replaced_in_open_file(&line, &search, false, "other", true), "< OTHER>");
+}
+
+#[test]
+fn a_replacement_in_an_open_file_reads_what_a_long_line_has_around_the_match() {
+    let filler = "-".repeat(20_000);
+    let at_limit = "x".repeat(9_998);
+    let cases = [
+        (format!("foo{filler}bar"), "(foo)(?=.*bar)", "$1;", format!("foo;{filler}bar")),
+        (format!("{at_limit}right{filler}"), "(x+)(?=right)", "$1;", format!("{at_limit};right{filler}")),
+        (format!("{filler}left foo\u{1F4BB}right{filler}"), "(?<=left )(foo)(.)(?=right)", "$2$1", format!("{filler}left \u{1F4BB}fooright{filler}")),
+    ];
+    let failed: Vec<_> = cases
+        .iter()
+        .map(|(line, search, replace, expected)| (search, replaced_in_open_file(line, search, true, replace, false), expected))
+        .filter(|(_, replaced, expected)| replaced != *expected)
+        .map(|(search, replaced, expected)| format!("{search}: {} UTF-16 units, expected {}, starts {:?}", utf16_len(&replaced), utf16_len(expected), substring(&replaced, 0, 8)))
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The second match starts on the line the first one ends on: a lookahead must not find the first one again.
+#[test]
+fn a_replacement_in_an_open_file_reads_the_lines_of_its_own_match() {
+    let lines = ["a1", "b a2", "b!"].map(str::to_string);
+    let search = "(a\\d)\\nb(?=[ !])";
+    let mut file = FileMatch::default();
+    file.update_from_lines(&lines, &SearchParams { search_string: search, is_regex: true, match_case: false, word_separators: None });
+    let replaced: Vec<_> = file.matches.iter().map(|found| found.replace_string(&pattern("$1", search, true), false)).collect();
+    assert_eq!(replaced, ["a1", "a2"]);
+}
+
+/// `SearchResult::add` as it was: every file and every match of the file compared.
+fn add_by_scan(files: &mut Vec<FileMatch>, folder: usize, path: &Path, new: Match) {
+    let index = files.iter().position(|file| file.path == path).unwrap_or_else(|| {
+        let file = FileMatch { path: path.to_path_buf(), folder, ..FileMatch::default() };
+        let index = files.partition_point(|known| compare_file_matches(known, &file) != Ordering::Greater);
+        files.insert(index, file);
+        index
+    });
+    let matches = &mut files[index].matches;
+    if !matches.iter().any(|known| known.range == new.range && known.match_string() == new.match_string()) {
+        let index = matches.partition_point(|known| compare_starts(&known.range, &new.range) != Ordering::Greater);
+        matches.insert(index, new);
+    }
+}
+
+#[test]
+fn results_in_any_order_are_added_as_by_a_scan() {
+    let mut random = Random(23);
+    for _ in 0..200 {
+        let (mut result, mut scanned) = (SearchResult::default(), SearchResult::default());
+        for _ in 0..120 {
+            if random.below(8) == 0 && !scanned.is_empty() {
+                let file = random.below(scanned.file_count());
+                match random.below(3) {
+                    0 => [&mut result, &mut scanned].map(|results| results.remove_file(file)),
+                    _ => [&mut result, &mut scanned].map(|results| results.remove_match(file, 0)),
+                };
+            }
+            let folder = random.below(2);
+            let path = format!("/{}/{}/{}", ["w", "other"][folder], ["src", "Src", "lib9", "lib10"][random.below(4)], ["a.ts", "A.ts", "a01.ts", "b/a.ts"][random.below(4)]);
+            let preview = ["foo bar", "fao bar"][random.below(2)];
+            let start = random.below(3);
+            let range = one_line(random.below(2), start, start + 1 + random.below(2));
+            result.add(folder, Path::new(&path), &[text_search_match(preview, range)]);
+            add_by_scan(&mut scanned.files, folder, Path::new(&path), Match::new(vec![preview.to_string()], one_line(0, range.start_column, range.end_column), range));
+            assert_eq!(result.files, scanned.files);
+        }
+    }
 }
 
 /// searchHelpers.test.ts `getTextSearchMatchWithModelContext`: a model of 100 lines, each its 1-based number.

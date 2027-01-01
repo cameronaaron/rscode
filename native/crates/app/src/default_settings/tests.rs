@@ -141,6 +141,30 @@ fn setting_links_lose_their_hashes_only_when_closed() {
 }
 
 #[test]
+fn modern_ui_settings_use_the_upstream_language_pack_descriptions() {
+    let registry = Registry::core();
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/workbench/browser/workbench.contribution": {
+            "modernUI": "Nowoczesny interfejs",
+            "modernUIEditorTabStyle": "Styl kart",
+            "modernUIUppercaseViewHeaders": "Wielkie litery",
+            "modernUIFrostedGlass": "Rozmycie tła",
+            "windowDensityLayout": "Gęstość układu"
+        }
+    }));
+    for (key, expected) in [
+        ("workbench.experimental.modernUI", "Nowoczesny interfejs"),
+        ("workbench.experimental.modernUIEditorTabStyle", "Styl kart"),
+        ("workbench.experimental.modernUIUppercaseViewHeaders", "Wielkie litery"),
+        ("workbench.modernUIFrostedGlass", "Rozmycie tła"),
+        ("window.density.layout", "Gęstość układu"),
+    ] {
+        let setting = super::parse_setting(key, registry.property(key).unwrap(), Target::UserLocal).unwrap();
+        assert_eq!(setting.description, [expected], "{key}");
+    }
+}
+
+#[test]
 fn localized_core_settings_keep_enum_order_and_untranslated_options() {
     let registry = Registry::core();
     let key = "editor.lineNumbers";

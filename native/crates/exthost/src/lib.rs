@@ -1,6 +1,10 @@
 //! Parent side of the extension host connection: starts the host process on Bun or Node,
 //! speaks `PersistentProtocol` over a Unix socket (a named pipe on Windows), and runs the Ready / init data / Initialized handshake.
 
+#[cfg(not(test))]
+#[macro_use(eprintln)]
+extern crate stdio;
+
 pub mod activation_events;
 pub mod console;
 pub mod extension_development;

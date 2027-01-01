@@ -1485,7 +1485,7 @@ mod tests {
         run(cx, "test.web.focus", Vec::new());
         let post = |cx: &mut gpui::VisualTestContext, channel: &str| {
             let events = workbench.update_in(cx, |workbench, window, cx| workbench.webview_events(window, cx));
-            events.unbounded_send(crate::webview::WebviewEvent { id: "webview-view-1".into(), channel: channel.into(), data: Value::Null, read: None }).unwrap();
+            events.unbounded_send(crate::webview::WebviewEvent { page_source: None, id: "webview-view-1".into(), channel: channel.into(), data: Value::Null, read: None }).unwrap();
             cx.run_until_parked();
         };
         let state = |cx: &mut gpui::VisualTestContext| {

@@ -395,6 +395,30 @@ fn a_recorded_lone_modifier_is_replaced_by_the_next_key() {
     assert_eq!(chords, [cmd_k, ctrl_j], "the second chord replaces the incomplete one");
 }
 
+/// KeybindingsSearchWidget._onKeyDown only records a key pressed in the search box.
+#[gpui::test]
+fn record_keys_tracks_a_modifier_held_on_focus_without_recording_it(cx: &mut TestAppContext) {
+    let (workbench, cx, _file) = keybindings_editor_window(cx, "record-modifier-snapshot", "");
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-k secondary-s"));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("keybindings.editor.recordSearchKeys", Vec::new(), window, cx)));
+    cx.run_until_parked();
+    let recorded = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.keybindings_editor.search.value.clone());
+
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_modifiers_snapshot(gpui::Modifiers::control());
+    assert_eq!(recorded(cx), "");
+    // A repeat of the same state cannot turn the held Ctrl into a new press.
+    cx.simulate_modifiers_change(gpui::Modifiers::control());
+    assert_eq!(recorded(cx), "");
+    cx.simulate_modifiers_snapshot(gpui::Modifiers::none());
+    cx.simulate_modifiers_change(gpui::Modifiers::control());
+    assert_eq!(recorded(cx), "\"ctrl\"");
+}
+
 /// A modifier going down comes as a modifiers change: the define widget shows it as an incomplete chord, the key
 /// pressed with it replaces it, and a modifier going up records nothing.
 #[gpui::test]
@@ -408,6 +432,9 @@ fn the_define_widget_records_a_held_modifier_until_the_next_key(cx: &mut TestApp
     let recorded = |workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext| {
         workbench.read_with(cx, |workbench, _| crate::keybindings::user_settings_label(&workbench.keybindings_editor.define.as_ref().unwrap().chords))
     };
+    cx.simulate_modifiers_snapshot(gpui::Modifiers::shift());
+    cx.simulate_modifiers_change(gpui::Modifiers::none());
+    assert_eq!(recorded(&workbench, cx), "", "Shift was already held when focus returned");
     cx.simulate_modifiers_change(gpui::Modifiers::control());
     assert_eq!(recorded(&workbench, cx), "ctrl");
     cx.simulate_modifiers_change(gpui::Modifiers { control: true, shift: true, ..Default::default() });

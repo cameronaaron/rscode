@@ -85,6 +85,41 @@ fn submenus_open_beside_their_item() {
     assert_eq!(submenu_layout(viewport, submenu, entry(100., 750.)), point(px(400.), px(682.)));
 }
 
+#[cfg(target_os = "windows")]
+#[gpui::test]
+fn webview_cutout_follows_alt_title_and_shadow(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx));
+    workbench.update_in(cx, |workbench, window, cx| {
+        let action = MenuAction::Command {
+            id: "copy".into(), title: "Copy".into(), enabled: true, checked: false,
+            alt: Some(("copyPath".into(), "Copy the Full Path of the Selected Resource".into())),
+        };
+        let anchor = Bounds { origin: point(px(100.), px(100.)), size: size(px(0.), px(0.)) };
+        workbench.show_context_menu_actions(vec![action], &Default::default(), anchor, vec![], window, cx);
+    });
+    cx.run_until_parked();
+    let cutout = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| {
+        let menu = workbench.context_menu.as_ref().unwrap();
+        let cutouts = menu.cutouts.borrow();
+        let owner = cutouts.window.unwrap();
+        assert!(cutouts.for_window(gpui::WindowId::from(owner.as_u64() ^ 1)).is_empty());
+        let bounds = cutouts.for_window(owner);
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(bounds[0].origin, menu.levels[0].origin - point(px(18.), px(18.)));
+        bounds[0]
+    });
+    let normal = cutout(cx);
+    workbench.update_in(cx, |workbench, _, cx| {
+        workbench.context_menu.as_mut().unwrap().alt = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cutout(cx).size.width > normal.size.width);
+}
+
 /// menu.ts `SubmenuMenuActionViewItem`: hover opens after 250ms, another item closes it after 750ms, Right and
 /// Enter open it with its first item focused, Left and Escape close only it, its items run their command.
 #[gpui::test]
