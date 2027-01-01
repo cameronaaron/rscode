@@ -169,10 +169,23 @@ impl Resource {
 
     /// `extUri.dirname`.
     pub fn dirname(&self) -> Resource {
+        self.dirname_on(cfg!(windows))
+    }
+
+    fn dirname_on(&self, windows: bool) -> Resource {
         let trimmed = self.path.trim_end_matches('/');
+        if windows && self.scheme == "file" && is_windows_drive_root(trimmed) {
+            return Resource { path: format!("{trimmed}/"), ..self.clone() };
+        }
         let parent = match trimmed.rfind('/') {
             Some(0) | None => "/",
-            Some(index) => &trimmed[..index],
+            Some(index) => {
+                let prefix = &trimmed[..index];
+                if windows && self.scheme == "file" && is_windows_drive_root(prefix) {
+                    return Resource { path: format!("{prefix}/"), ..self.clone() };
+                }
+                prefix
+            }
         };
         Resource { path: parent.into(), ..self.clone() }
     }
@@ -201,6 +214,14 @@ impl Resource {
         path == ancestor || path.strip_prefix(&ancestor).is_some_and(|rest| rest.starts_with('/'))
     }
 }
+
+/// `is_windows_drive_root`: `/c:` or `/C:` inside a `file` URI path.
+fn is_windows_drive_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() == 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
+}
+
+pub use config::workspace::{path_is_equal_or_parent, paths_equal, strip_prefix_platform, strip_verbatim_prefix};
 
 /// `IStat`; times in milliseconds since the epoch.
 #[derive(Debug, Clone, PartialEq)]
@@ -849,6 +870,35 @@ mod tests {
         assert!(!git(r#"{"ref":"~"}"#).is_equal(&git(r#"{"ref":"HEAD"}"#), false));
         assert!(git(r#"{"ref":"~"}"#).is_equal_or_below(&git("").dirname(), false));
         assert_eq!(git("x").dirname().query, "x");
+    }
+
+    #[test]
+    fn dirname_preserves_windows_drive_root() {
+        assert_eq!(Resource::file("/c:/foo/bar").dirname_on(true).path, "/c:/foo");
+        assert_eq!(Resource::file("/c:/foo").dirname_on(true).path, "/c:/");
+        assert_eq!(Resource::file("/c:/").dirname_on(true).path, "/c:/");
+        assert_eq!(Resource::file("/C:").dirname_on(true).path, "/C:/");
+        assert_eq!(Resource::file("/c:/foo").dirname_on(false).path, "/c:");
+        assert_eq!(Resource { scheme: "memfs".into(), authority: String::new(), path: "/c:/foo".into(), query: String::new() }.dirname_on(true).path, "/c:");
+        assert_eq!(Resource::file("/foo/bar").dirname().path, "/foo");
+        assert_eq!(Resource::file("/foo").dirname().path, "/");
+    }
+
+    #[test]
+    fn platform_path_helpers_handle_case_and_verbatim_prefix() {
+        assert!(paths_equal(std::path::Path::new("/a/b"), std::path::Path::new("/a/b")));
+        assert!(path_is_equal_or_parent(std::path::Path::new("/a/b/c"), std::path::Path::new("/a/b")));
+        assert_eq!(strip_prefix_platform(std::path::Path::new("/a/b/c"), std::path::Path::new("/a/b")), Some(std::path::PathBuf::from("c")));
+        #[cfg(windows)]
+        {
+            assert!(paths_equal(std::path::Path::new(r"\\?\C:\Users\Dev"), std::path::Path::new(r"c:/users/dev")));
+            assert!(path_is_equal_or_parent(std::path::Path::new(r"\\?\c:\Users\Dev\repo"), std::path::Path::new(r"C:\users\dev")));
+            assert_eq!(
+                strip_prefix_platform(std::path::Path::new(r"\\?\c:\Users\Dev\repo\src"), std::path::Path::new(r"C:\users\dev")),
+                Some(std::path::PathBuf::from(r"repo\src"))
+            );
+            assert_eq!(strip_verbatim_prefix(std::path::Path::new(r"\\?\UNC\server\share")), std::path::Path::new(r"\\?\UNC\server\share"));
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub(crate) fn io_error(err: std::io::Error, syscall: &str, path: &Path) -> crate
         Some(17) => ("EEXIST", FILE_EXISTS, "file already exists"),
         Some(1) => ("EPERM", NO_PERMISSIONS, "operation not permitted"),
         Some(13) => ("EACCES", NO_PERMISSIONS, "permission denied"),
+        Some(16) => ("EBUSY", UNKNOWN, "resource busy or locked"),
         Some(66) => ("ENOTEMPTY", UNKNOWN, "directory not empty"),
         _ => return provider_error(UNKNOWN, format!("{err}, {syscall} '{}'", path.display())),
     };
@@ -44,8 +45,12 @@ pub(crate) fn io_error(err: std::io::Error, syscall: &str, path: &Path) -> crate
 }
 
 /// The errno libuv's `uv_translate_sys_error` gives a Win32 error, as the numbers `io_error` matches: a missing
-/// parent (`ERROR_PATH_NOT_FOUND`) is ENOENT too, access denied is EPERM.
+/// parent (`ERROR_PATH_NOT_FOUND`) is ENOENT too, access denied is EPERM, and sharing/lock violations are EBUSY.
 fn windows_errno(err: &std::io::Error) -> Option<i32> {
+    if matches!(err.raw_os_error(), Some(32 | 33)) {
+        // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION map to EBUSY in libuv (Unknown in diskFileSystemProvider.ts).
+        return Some(16);
+    }
     Some(match err.kind() {
         ErrorKind::NotFound => 2,
         ErrorKind::IsADirectory => 21,
@@ -515,5 +520,36 @@ mod tests {
         }
         assert_eq!(std::fs::read(&file).unwrap(), b"image");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn windows_errno_maps_sharing_and_lock_violations_to_ebusy() {
+        assert_eq!(windows_errno(&std::io::Error::from_raw_os_error(32)), Some(16));
+        assert_eq!(windows_errno(&std::io::Error::from_raw_os_error(33)), Some(16));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_removes_readonly_files_and_folders() {
+        let root = std::env::temp_dir().join(format!("rscode-disk-readonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let obj_dir = root.join(".git/objects/00");
+        std::fs::create_dir_all(&obj_dir).unwrap();
+        let pack_file = obj_dir.join("abcdef");
+        std::fs::write(&pack_file, b"pack").unwrap();
+        let mut permissions = std::fs::metadata(&pack_file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&pack_file, permissions).unwrap();
+
+        let single_file = root.join("single.txt");
+        std::fs::write(&single_file, b"x").unwrap();
+        let mut file_perms = std::fs::metadata(&single_file).unwrap().permissions();
+        file_perms.set_readonly(true);
+        std::fs::set_permissions(&single_file, file_perms).unwrap();
+
+        Disk.delete(&Resource::from_fs_path(&single_file), false, false).unwrap();
+        assert!(!single_file.exists());
+        Disk.delete(&Resource::from_fs_path(&root), true, false).unwrap();
+        assert!(!root.exists());
     }
 }

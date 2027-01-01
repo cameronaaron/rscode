@@ -952,18 +952,64 @@ fn write_file(path: &Path, content: &str) -> std::io::Result<()> {
     std::fs::write(path, content)
 }
 
+/// Short bounded backoff for transient Windows rename conflicts (at most 8 ms total, keeping synchronous
+/// settings updates well under one 60 Hz frame while recovering from brief AV/indexer sharing locks).
+const RENAME_RETRY_DELAYS_MS: [u64; 3] = [1, 2, 5];
+
+/// Retries an atomic rename briefly on Windows when another process (antivirus, indexer, another window)
+/// momentarily holds the target open (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`).
+pub fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_with_retry_using(cfg!(windows), || std::fs::rename(from, to), std::thread::sleep)
+}
+
+fn is_retryable_rename_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+fn rename_with_retry_using(
+    windows: bool,
+    mut rename: impl FnMut() -> std::io::Result<()>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match rename() {
+            Ok(()) => return Ok(()),
+            Err(error) if windows && attempt < RENAME_RETRY_DELAYS_MS.len() && is_retryable_rename_error(&error) => {
+                sleep(std::time::Duration::from_millis(RENAME_RETRY_DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// fileUserDataProvider.ts `enforceAtomicWriteFile` (`.vsctmp`) through diskFileSystemProvider.ts `doWriteFileAtomic`:
 /// a temporary file renamed over the target; a symbolic link is written in place (`canWriteFileAtomic`).
 pub fn write_user_data_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_user_data_file_using(path, content, |tmp, bytes| std::fs::write(tmp, bytes), rename_with_retry)
+}
+
+fn write_user_data_file_using(
+    path: &Path,
+    content: &[u8],
+    write: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return std::fs::write(path, content);
+        return write(path, content);
     }
+    // diskFileSystemProvider.ts `createResourceLock`: two windows that save one file share its temporary file.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let temporary = PathBuf::from(format!("{}.vsctmp", path.display()));
-    std::fs::write(&temporary, content)?;
-    std::fs::rename(&temporary, path).inspect_err(|_| {
+    write(&temporary, content).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })?;
+    rename(&temporary, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&temporary);
     })
 }
@@ -1567,5 +1613,114 @@ mod tests {
         both.folders.push(WorkspaceFolder::file(vfs.clone(), "local".into()));
         fixture.settings = Settings::load(Registry::with_extensions(&[]), root.join("User"), Some(both));
         assert_eq!(fixture.settings.create_settings_if_not_exists(Target::WorkspaceFolder, Some(&vfs)), Some(Ok(vfs.join(".vscode/settings.json"))));
+    }
+
+    #[test]
+    fn write_user_data_file_cleans_up_temp_file_on_rename_failure() {
+        let dir = std::env::temp_dir().join(format!("config-atomic-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target_dir = dir.join("existing_dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        assert!(write_user_data_file(&target_dir, b"{}").is_err());
+        let leftover: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().ends_with(".vsctmp")).collect();
+        assert!(leftover.is_empty());
+        let file = dir.join("settings.json");
+        write_user_data_file(&file, b"{\"ok\":true}").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"{\"ok\":true}");
+
+        let write_fail_target = dir.join("partial.json");
+        let write_result = write_user_data_file_using(
+            &write_fail_target,
+            b"{\"partial\":true}",
+            |temp, data| {
+                std::fs::write(temp, data)?;
+                Err(std::io::Error::other("simulated write failure"))
+            },
+            |_, _| unreachable!("rename must not run after write failure"),
+        );
+        assert!(write_result.is_err());
+        assert!(!PathBuf::from(format!("{}.vsctmp", write_fail_target.display())).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_writes_of_one_file_each_publish_their_own_bytes() {
+        let dir = std::env::temp_dir().join(format!("config-atomic-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("settings.json");
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for content in [b"first", b"other"] {
+                let (file, start) = (&file, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    write_user_data_file_using(
+                        file,
+                        content,
+                        |temporary, bytes| {
+                            std::fs::write(temporary, bytes)?;
+                            // Without the lock the other write replaces the temporary file here.
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            Ok(())
+                        },
+                        |temporary, target| {
+                            assert_eq!(std::fs::read(temporary)?, content);
+                            std::fs::rename(temporary, target)
+                        },
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rename_with_retry_recovers_from_transient_windows_errors_and_stops_when_exhausted() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let recovered = rename_with_retry_using(
+            true,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            },
+            |delay| sleeps.push(delay),
+        );
+        assert!(recovered.is_ok());
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, vec![std::time::Duration::from_millis(1), std::time::Duration::from_millis(2)]);
+
+        let mut non_windows_attempts = 0usize;
+        let mut non_windows_sleeps = Vec::new();
+        let non_windows = rename_with_retry_using(
+            false,
+            || {
+                non_windows_attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            },
+            |delay| non_windows_sleeps.push(delay),
+        );
+        assert!(non_windows.is_err());
+        assert_eq!(non_windows_attempts, 1);
+        assert!(non_windows_sleeps.is_empty());
+
+        let mut exhausted_attempts = 0usize;
+        let mut exhausted_sleeps = Vec::new();
+        let exhausted = rename_with_retry_using(
+            true,
+            || {
+                exhausted_attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            },
+            |delay| exhausted_sleeps.push(delay),
+        );
+        assert!(exhausted.is_err());
+        assert_eq!(exhausted_attempts, RENAME_RETRY_DELAYS_MS.len() + 1);
+        assert_eq!(exhausted_sleeps.len(), RENAME_RETRY_DELAYS_MS.len());
     }
 }

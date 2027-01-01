@@ -1119,6 +1119,8 @@ impl Workbench {
     /// its model once it is still gone 100 ms later (#13665), or closes its clean editors with
     /// `workbench.editor.closeOnFileDelete`; a file added back ends the orphan state.
     pub(super) fn files_changed(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
+        let (rescans, mut changes): (Vec<Change>, Vec<Change>) = changes.into_iter().partition(|change| change.kind == ChangeType::Rescan);
+        changes.extend(self.rescanned_files(&rescans));
         self.search_editor_files_changed(&changes, cx);
         // explorerService.ts `onDidChangeFiles`: the tree reads the disk as it draws, so a file added to or deleted
         // from a folder it shows draws it again; so does a shown folder deleted or added itself, a workspace folder
@@ -1126,6 +1128,10 @@ impl Workbench {
         if let Some(tree) = self.folder.as_ref() {
             // A `.gitignore` edit or a folder's change lists the rows again for `key_context` too.
             tree.invalidate_rows();
+            if !rescans.is_empty() {
+                tree.refresh();
+                cx.notify();
+            }
             let shown = |folder: &Path| tree.is_expanded(folder) || tree.workspace.folders.iter().any(|root| root.fs_path() == folder);
             if changes.iter().any(|change| change.kind != ChangeType::Updated && (shown(&change.path) || change.path.parent().is_some_and(shown))) {
                 cx.notify();
@@ -1168,9 +1174,24 @@ impl Workbench {
                     })
                     .detach();
                 }
-                ChangeType::Deleted => {}
+                ChangeType::Deleted | ChangeType::Rescan => {}
             }
         }
+    }
+
+    /// A change for each open file at or below a rescanned path: the watcher lost the events there.
+    fn rescanned_files(&self, rescans: &[Change]) -> Vec<Change> {
+        if rescans.is_empty() {
+            return Vec::new();
+        }
+        let editors = self.editors.all_editors().filter(|editor| on_disk(&editor.document().scheme)).map(|editor| editor.document().path.clone());
+        let open: HashSet<PathBuf> = editors.chain(self.search_editors.values().filter_map(|editor| editor.backing_file.clone())).collect();
+        let lost = open.into_iter().filter(|path| rescans.iter().any(|rescan| files::path_is_equal_or_parent(path, &rescan.path)) && files::unc::check_unc_access(path).is_ok());
+        lost.filter_map(|path| {
+            let kind = if path.try_exists().ok()? { ChangeType::Updated } else { ChangeType::Deleted };
+            Some(Change { path, kind })
+        })
+        .collect()
     }
 
     fn file_deleted(&mut self, scheme: &str, path: PathBuf, cx: &mut Context<Self>) {

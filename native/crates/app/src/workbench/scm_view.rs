@@ -610,7 +610,7 @@ impl Workbench {
         let Ok((_, root)) = super::host_requests::uri_parts(&provider.root_uri) else { return provider.label.clone() };
         let root = root.as_path();
         let scheme = provider.root_uri["scheme"].as_str().unwrap_or("file");
-        if let Some(folder) = self.workspace().and_then(|workspace| workspace.folders.iter().find(|folder| folder.uri().scheme == scheme && folder.fs_path() == root)) {
+        if let Some(folder) = self.workspace().and_then(|workspace| workspace.folders.iter().find(|folder| folder.uri().scheme == scheme && is_same_path(scheme, folder.fs_path(), root))) {
             return folder.name.clone();
         }
         root.file_name().map_or_else(|| provider.label.clone(), |name| name.to_string_lossy().into_owned())
@@ -704,7 +704,7 @@ impl Workbench {
 
     /// `active_editor_scm_resource() == resource` without a copy, as it runs each frame.
     fn active_editor_scm_resource_is(&self, resource: Option<&(String, std::path::PathBuf)>) -> bool {
-        let is = |scheme: &str, path: &std::path::Path| resource.is_some_and(|(other_scheme, other_path)| other_scheme == scheme && other_path == path);
+        let is = |scheme: &str, path: &std::path::Path| resource.is_some_and(|(other_scheme, other_path)| other_scheme == scheme && is_same_path(scheme, other_path, path));
         if self.editors.active_multi_diff().is_some() {
             return resource.is_none();
         }
@@ -722,7 +722,7 @@ impl Workbench {
     /// `expand_collapsed` expands the collapsed repository, group and folders above it, else such a resource is skipped.
     fn reveal_scm_resource(&mut self, uri: &(String, std::path::PathBuf), expand_collapsed: bool) {
         let matches = |resource: &Resource| {
-            let is_uri = |value: &Value| uri_parts(value).is_ok_and(|(scheme, path)| scheme == uri.0 && path == uri.1);
+            let is_uri = |value: &Value| uri_parts(value).is_ok_and(|(scheme, path)| scheme == uri.0 && is_same_path(scheme, &path, &uri.1));
             is_uri(&resource.uri) || resource.multi_diff_modified.as_ref().is_some_and(is_uri)
         };
         if let Some((provider, group, Some(resource))) = self.scm.selected
@@ -737,8 +737,8 @@ impl Workbench {
         'providers: for provider in providers {
             for group in provider.groups.iter().rev() {
                 let Some(resource) = group.resources.iter().find(|resource| matches(resource)) else { continue };
-                let root = std::path::PathBuf::from(provider.root_uri["path"].as_str().unwrap_or_default());
-                let path = std::path::PathBuf::from(resource.uri["path"].as_str().unwrap_or_default());
+                let root = uri_parts(&provider.root_uri).map(|(_, root)| root).unwrap_or_default();
+                let path = super::scm_tree::rooted_path(&root, resource);
                 let relative = path.strip_prefix(&root).unwrap_or(&path);
                 let folders: Vec<_> = match tree {
                     true => self.scm.collapsed_folders.iter().filter(|(p, g, folder)| (*p, *g) == (provider.handle, group.handle) && relative != folder.as_path() && relative.starts_with(folder)).cloned().collect(),
@@ -771,8 +771,8 @@ impl Workbench {
             .model
             .providers
             .iter()
-            .filter_map(|provider| uri_parts(&provider.root_uri).ok().filter(|(root_scheme, root)| *root_scheme == scheme && path.starts_with(root)).map(|(_, root)| (provider, root)))
-            .max_by_key(|(_, root)| root.as_os_str().len())
+            .filter_map(|provider| uri_parts(&provider.root_uri).ok().filter(|(root_scheme, root)| *root_scheme == scheme && if scheme == "file" { files::path_is_equal_or_parent(path, root) } else { path.starts_with(root) }).map(|(_, root)| (provider, root)))
+            .max_by_key(|(_, root)| root.components().count())
             .map(|(provider, _)| provider)
     }
 
@@ -799,8 +799,8 @@ impl Workbench {
         // URI's last segment only has to start it.
         let name = document.path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         let is_resource = |resource: &Resource| {
-            resource.uri["path"].as_str().and_then(|path| path.rsplit('/').next()).is_some_and(|segment| name.starts_with(segment))
-                && uri_parts(&resource.uri).is_ok_and(|(scheme, path)| scheme == document.scheme && path == document.path)
+            resource.uri["path"].as_str().and_then(|path| path.rsplit('/').next()).is_some_and(|segment| name.get(..segment.len()).is_some_and(|start| start.eq_ignore_ascii_case(segment)))
+                && uri_parts(&resource.uri).is_ok_and(|(scheme, path)| scheme == document.scheme && is_same_path(scheme, &path, &document.path))
         };
         let has_changes = provider.groups.iter().any(|group| group.resources.iter().any(is_resource));
         *active = Some(ActiveResource { scheme: document.scheme.clone(), path: document.path.clone(), revisions: revisions().collect(), has_changes });
@@ -1657,7 +1657,7 @@ impl Workbench {
         // scmViewPane.ts `ResourceRenderer`: `hidePath` in tree mode.
         let folder = match tree_depth {
             Some(_) => String::new(),
-            None => path.parent().and_then(|parent| parent.strip_prefix(&root).ok()).map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default(),
+            None => path.parent().and_then(|parent| files::strip_prefix_platform(parent, &root)).map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default(),
         };
         let args = vec![Self::resource_arg(provider, group, resource)];
         let decoration = self.file_decoration(&path, false);
@@ -1935,6 +1935,11 @@ fn without_command(actions: Vec<crate::menus::MenuAction>, id: &str) -> Vec<crat
 pub(super) fn stop_action_mouse_down(_: &MouseDownEvent, window: &mut Window, cx: &mut gpui::App) {
     window.prevent_default();
     cx.stop_propagation();
+}
+
+/// uriIdentityService.ts `extUri.isEqual`: only a `file` path ignores case, on Windows.
+fn is_same_path(scheme: &str, a: &std::path::Path, b: &std::path::Path) -> bool {
+    if scheme == "file" { files::paths_equal(a, b) } else { a == b }
 }
 
 fn insert_scm_context(context: &mut crate::contextkey::KeyContext, provider: &Provider, group: Option<&Group>, resource: Option<&Resource>) {

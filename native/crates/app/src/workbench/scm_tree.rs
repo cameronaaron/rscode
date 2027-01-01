@@ -125,7 +125,8 @@ impl Workbench {
     /// `RepositoryPaneActionRunner.runAction`: a folder's resources. It reads every change of the group, so a row asks
     /// for them when its actions show or its menu opens, not in each frame.
     fn folder_args(provider: &Provider, group: &Group, folder: &Path) -> Vec<Value> {
-        let paths: Vec<PathBuf> = group.resources.iter().map(resource_path).collect();
+        let root = super::host_requests::uri_parts(&provider.root_uri).map(|(_, path)| path).unwrap_or_default();
+        let paths: Vec<PathBuf> = group.resources.iter().map(|resource| rooted_path(&root, resource)).collect();
         folder_resources(folder, &paths).into_iter().map(|index| Self::resource_arg(provider, group, &group.resources[index])).collect()
     }
 
@@ -159,7 +160,7 @@ impl Workbench {
             if !mode.tree {
                 return list_rows(&group.resources, &mode.sort_key);
             }
-            let paths: Vec<PathBuf> = group.resources.iter().map(resource_path).collect();
+            let paths: Vec<PathBuf> = group.resources.iter().map(|resource| rooted_path(root, resource)).collect();
             tree_rows(root, &paths, mode.compact, &|_| false)
         })
     }
@@ -258,6 +259,16 @@ pub(super) fn visible_row_indices<'a>(rows: &'a [TreeRow], collapsed: &'a dyn Fn
 
 fn resource_path(resource: &Resource) -> PathBuf {
     super::host_requests::uri_parts(&resource.uri).map(|(_, path)| path).unwrap_or_default()
+}
+
+/// A resource's path with `root` spelled as the provider spells it: resourceTree.ts `extUri.relativePath` ignores the
+/// case of a Windows root on disk, then keys the folders below by their exact names.
+pub(super) fn rooted_path(root: &Path, resource: &Resource) -> PathBuf {
+    let path = resource_path(resource);
+    if resource.uri["scheme"] != "file" {
+        return path;
+    }
+    files::strip_prefix_platform(&path, root).map_or(path, |relative| root.join(relative))
 }
 
 /// `ResourceTree.collect` of the folder at `folder`: its resources depth first, each node's children in the order
@@ -479,6 +490,18 @@ mod tests {
         let paths: Vec<PathBuf> = resources.iter().map(resource_path).collect();
         assert_eq!(folder_resources(Path::new("/r/src"), &paths), [0, 1, 4, 3]);
         assert_eq!(folder_resources(Path::new("/r/src/deep"), &paths), [1, 4]);
+    }
+
+    #[test]
+    fn a_resource_takes_the_spelling_of_its_providers_root() {
+        let resource = |path: &str| Resource { uri: json!({ "scheme": "file", "path": path }), ..Resource::default() };
+        let (root, other) = if cfg!(windows) { (Path::new(r"C:\Repo"), "/c:/repo/Src/a.ts") } else { (Path::new("/Repo"), "/repo/Src/a.ts") };
+        let below = if cfg!(windows) { root.join(r"Src\a.ts") } else { PathBuf::from(other) };
+        assert_eq!(rooted_path(root, &resource(other)), below);
+        let virtual_resource = Resource { uri: json!({ "scheme": "memfs", "path": "/repo/src/b" }), ..Resource::default() };
+        assert_eq!(rooted_path(Path::new("/Repo"), &virtual_resource), Path::new("/repo/src/b"));
+        let parent = if cfg!(windows) { "/c:/repo/src/../lib/a.ts" } else { "/Repo/src/../lib/a.ts" };
+        assert_eq!(folder_resources(&root.join("src/../lib"), &[rooted_path(root, &resource(parent))]), [0]);
     }
 
     #[test]

@@ -295,7 +295,7 @@ impl Workbench {
             .editors
             .iter()
             .map(|editor| editor.document().path.clone())
-            .filter(|path| !folders.iter().any(|folder| path.starts_with(folder)))
+            .filter(|path| !folders.iter().any(|folder| files::path_is_equal_or_parent(path, folder)))
             .map(|path| FileEntry { relative_path: path.to_string_lossy().into_owned(), path })
             .collect();
         let rg = search::ripgrep::rg_path(&self.app_root);
@@ -423,7 +423,7 @@ impl Workbench {
     /// `applyTextEditorOptions` with a `selectionRevealType`.
     pub(super) fn select_range_revealed(&mut self, path: &Path, range: TextRange, reveal: VerticalReveal, cx: &mut Context<Self>) {
         let viewport = self.editors.viewport;
-        let Some(editor) = self.editors.active_mut().filter(|editor| editor.document().path == path) else { return };
+        let Some(editor) = self.editors.active_mut().filter(|editor| files::paths_equal(&editor.document().path, path)) else { return };
         let document = editor.document();
         let lines = &document.lines;
         let validate = |line: usize, column: usize| {

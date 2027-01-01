@@ -669,3 +669,28 @@ fn save_as_over_a_file_open_in_another_group(cx: &mut TestAppContext) {
     assert_eq!(tabs, vec![(target.clone(), "new one".to_owned(), false); 2]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// An overflow of `ReadDirectoryChangesW` drops the events of a folder: its open files follow the disk again.
+#[gpui::test]
+fn a_rescan_reloads_reopens_and_orphans_the_open_files_below_it(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("rescan", "{}", cx);
+    let (changed, missing, deleted) = (dir.join("changed.txt"), dir.join("missing.txt"), dir.join("deleted.txt"));
+    std::fs::write(&changed, "before").unwrap();
+    std::fs::write(&deleted, "kept").unwrap();
+    for file in [&deleted, &changed, &missing] {
+        open(&workbench, file, cx);
+    }
+    std::fs::write(&changed, "after rescan").unwrap();
+    std::fs::write(&missing, "back").unwrap();
+    std::fs::remove_file(&deleted).unwrap();
+    workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: dir.clone(), kind: ChangeType::Rescan }], cx));
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let text = |path: &Path| workbench.editors.model("file", path).unwrap().document().lines.join("\n");
+        assert_eq!(text(&changed), "after rescan");
+        assert_eq!(text(&missing), "back");
+        assert!(workbench.text_files.orphaned.contains(&deleted));
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
