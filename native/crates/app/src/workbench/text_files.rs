@@ -96,6 +96,11 @@ struct PendingSave {
     copy: Option<Arc<AtomicBool>>,
 }
 
+thread_local! {
+    /// Shared by all windows, which run on one thread and can save the same file.
+    static PENDING_SAVES: RefCell<Vec<PendingSave>> = const { RefCell::new(Vec::new()) };
+}
+
 impl PendingSave {
     // As in close_destination, resolve names only when two disk saves actually overlap.
     fn targeting(path: &Path) -> impl Fn(&Self) -> bool + '_ {
@@ -140,7 +145,6 @@ impl PendingSave {
 #[derive(Default)]
 pub(super) struct TextFiles {
     pub(super) stats: HashMap<(String, PathBuf), Stat>,
-    pending_files: Vec<PendingSave>,
     closing_drafts: Vec<Weak<CloseOrigin>>,
     /// The untitled models that were reverted, once for each time.
     reverted_drafts: Vec<Weak<RefCell<TextModel>>>,
@@ -768,14 +772,16 @@ impl Workbench {
     }
 
     fn track_pending_save(&mut self, path: &Path, copy: Option<Arc<AtomicBool>>) -> Rc<PathBuf> {
-        self.text_files.pending_files.retain(|save| save.path.strong_count() > 0);
         let save = Rc::new(path.to_path_buf());
-        self.text_files.pending_files.push(PendingSave { path: Rc::downgrade(&save), copy });
+        PENDING_SAVES.with_borrow_mut(|saves| {
+            saves.retain(|save| save.path.strong_count() > 0);
+            saves.push(PendingSave { path: Rc::downgrade(&save), copy });
+        });
         save
     }
 
     pub(super) fn track_media_copy(&mut self, path: &Path) -> Option<(Rc<PathBuf>, Arc<AtomicBool>)> {
-        if self.text_files.pending_files.iter().any(PendingSave::targeting(path)) {
+        if PENDING_SAVES.with_borrow(|saves| saves.iter().any(PendingSave::targeting(path))) {
             return None;
         }
         let claimed = Arc::new(AtomicBool::new(false));
@@ -787,16 +793,18 @@ impl Workbench {
     /// a successful one even if the cancelled provider has not replied yet.
     pub(super) fn supersede_media_copy(&mut self, path: &Path) -> bool {
         let targets = PendingSave::targeting(path);
-        for save in &mut self.text_files.pending_files {
-            let Some(copy) = &save.copy else { continue };
-            if targets(save) {
-                if copy.swap(true, Ordering::Relaxed) {
-                    return false;
+        PENDING_SAVES.with_borrow_mut(|saves| {
+            for save in saves {
+                let Some(copy) = &save.copy else { continue };
+                if targets(save) {
+                    if copy.swap(true, Ordering::Relaxed) {
+                        return false;
+                    }
+                    save.path = Weak::new();
                 }
-                save.path = Weak::new();
             }
-        }
-        true
+            true
+        })
     }
 
     fn close_destination(&self, path: &Path) -> Option<CloseDestination> {
@@ -817,7 +825,7 @@ impl Workbench {
             on_disk(&doc.scheme) && (same_uri(&doc.path)
                 || (editor.is_dirty() || doc.scheme != "file") && compared.insert(Rc::as_ptr(&editor.model)) && same_disk(&doc.path))
         });
-        let saving = self.text_files.pending_files.iter().filter_map(|save| save.path.upgrade()).any(|other| same_uri(&other) || same_disk(&other));
+        let saving = PENDING_SAVES.with_borrow(|saves| saves.iter().filter_map(|save| save.path.upgrade()).any(|other| same_uri(&other) || same_disk(&other)));
         if occupied || saving {
             return None;
         }

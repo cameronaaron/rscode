@@ -1290,7 +1290,7 @@ pub(super) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn save_as_workbench(cx: &mut gpui::Context<Workbench>) -> Workbench {
+    pub(in crate::workbench) fn save_as_workbench(cx: &mut gpui::Context<Workbench>) -> Workbench {
         let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
         let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
         let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();

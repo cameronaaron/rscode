@@ -244,10 +244,10 @@ fn close_save_as_preserves_a_dirty_hard_link_destination(cx: &mut TestAppContext
 }
 
 /// The provider has not replied when the user explicitly saves the destination.
-/// The worker must discard its temporary file even when the save used another name.
+/// The worker must discard its temporary file even when the save used another name or another window.
 #[gpui::test]
 fn a_delayed_media_copy_cannot_replace_a_later_text_save(cx: &mut TestAppContext) {
-    for case in ["target", "hard-link", "different", #[cfg(unix)] "dangling"] {
+    for case in ["target", "window", "hard-link", "different", #[cfg(unix)] "dangling"] {
         let s = untitled(&format!("save-media-race-{case}"), "{}", cx);
         let image = s.dir.join("a.png");
         let target = s.dir.join("target.txt");
@@ -274,6 +274,13 @@ fn a_delayed_media_copy_cannot_replace_a_later_text_save(cx: &mut TestAppContext
             w.open_file(path.clone(), true, window, cx);
             w.open_file(image.clone(), true, window, cx);
         });
+        let saver = if case == "window" {
+            let other = s.cx.add_window(|_, cx| crate::workbench::media_preview::tests::save_as_workbench(cx));
+            other.update(s.cx, |w, window, cx| w.open_file(path.clone(), true, window, cx)).unwrap();
+            other.root(s.cx).unwrap()
+        } else {
+            s.workbench.clone()
+        };
         s.cx.run_until_parked();
         // Complete the preview's initial file stat, leaving only the Git read below pending.
         s.host.try_iter().filter_map(|message| message.files).for_each(|job| job.run(&mut files::disk::Disk));
@@ -291,7 +298,7 @@ fn a_delayed_media_copy_cannot_replace_a_later_text_save(cx: &mut TestAppContext
         s.cx.run_until_parked();
         let read = s.host.try_iter().find_map(|message| message.files).expect("pending git read");
         for text in ["saved!", "latest"] {
-            let save = s.workbench.update(s.cx, |w, cx| {
+            let save = saver.update(s.cx, |w, cx| {
                 w.update_model("file", &path, text, false, cx);
                 w.save_model_with("file".into(), path.clone(), crate::workbench::auto_save::SaveReason::Explicit, super::SaveOptions::default(), cx)
             });
